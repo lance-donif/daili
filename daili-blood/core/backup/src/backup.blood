@@ -1,0 +1,40 @@
+namespace daili_backup
+
+@derive(Eq, Show, std.Json)
+pub struct SnapshotMeta {
+    pub id: str,
+    pub created_unix: u64,
+    pub bytes: u64,
+    pub config_version: u64,
+    pub note: str,
+}
+
+pub fn should_prune(total_count: u64, max_keep: u64) -> u64 {
+    if total_count <= max_keep {
+        0
+    } else {
+        total_count - max_keep
+    }
+}
+
+pub fn total_bytes(items: Vec<SnapshotMeta>) -> u64 {
+    let acc: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        acc = acc + items[i].bytes
+        continue(i + 1)
+    }
+    acc
+}
+
+pub fn latest_version(items: Vec<SnapshotMeta>) -> u64 {
+    let best: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if items[i].config_version > best {
+            best = items[i].config_version
+        }
+        continue(i + 1)
+    }
+    best
+}
