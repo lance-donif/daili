@@ -9,6 +9,13 @@ pub struct SnapshotMeta {
     pub note: str,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct BackupIndex {
+    pub version: u64,
+    pub max_keep: u64,
+    pub items: Vec<SnapshotMeta>,
+}
+
 pub fn should_prune(total_count: u64, max_keep: u64) -> u64 {
     if total_count <= max_keep {
         0
@@ -37,4 +44,59 @@ pub fn latest_version(items: Vec<SnapshotMeta>) -> u64 {
         continue(i + 1)
     }
     best
+}
+
+pub fn prune_index(index: BackupIndex) -> BackupIndex {
+    if index.max_keep == 0 {
+        return BackupIndex { version: index.version, max_keep: 0, items: [] }
+    }
+    let ordered: Vec<SnapshotMeta> = index.items.clone()
+    ordered.sort_by { a, b =>
+        if a.created_unix < b.created_unix {
+            .Less
+        } else if a.created_unix > b.created_unix {
+            .Greater
+        } else if a.config_version < b.config_version {
+            .Less
+        } else if a.config_version > b.config_version {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let n: u64 = ordered.len()
+    let drop_count: u64 = should_prune(n, index.max_keep)
+    let kept: Vec<SnapshotMeta> = []
+    loop (i: u64 = drop_count) {
+        if i >= n { break }
+        kept.push(ordered[i].clone())
+        continue(i + 1)
+    }
+    BackupIndex { version: index.version, max_keep: index.max_keep, items: kept }
+}
+
+pub fn add_snapshot(index: BackupIndex, snap: SnapshotMeta) -> BackupIndex {
+    let next_items: Vec<SnapshotMeta> = index.items.clone()
+    next_items.push(snap.clone())
+    let next_version: u64 = if snap.config_version > index.version { snap.config_version } else { index.version }
+    let updated: BackupIndex = BackupIndex {
+        version: next_version,
+        max_keep: index.max_keep,
+        items: next_items,
+    }
+    prune_index(updated)
+}
+
+pub fn encode_index(index: BackupIndex) -> str {
+    std.json.encode<BackupIndex>(index)
+}
+
+pub fn decode_index_checked(raw: str) -> BackupIndex fails { std.json.Bad } {
+    std.json.decode<BackupIndex>(raw)?
+}
+
+pub fn decode_index(raw: str) -> BackupIndex {
+    decode_index_checked(raw) catch {
+        std.json.Bad { .. } => BackupIndex { version: 0, max_keep: 0, items: [] }
+    }
 }
