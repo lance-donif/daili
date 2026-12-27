@@ -1,0 +1,14 @@
+Package {
+    name: "daili_profile"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
+        Dep { name: "daili_config", source: .Path { path: "../config" }, caps: [] },
+    ]
+    windows: Windows {
+        product: "daili"
+        description: "Clash Verge Rev rewritten in Blood (profile manager and config persistence)"
+        company: "daili"
+    }
+}
