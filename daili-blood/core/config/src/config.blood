@@ -1,0 +1,62 @@
+namespace daili_config
+
+pub struct DraftState {
+    pub active: daili_types.ClientConfig,
+    pub previous: Option<daili_types.ClientConfig>,
+    pub revisions_applied: u64,
+    pub rollbacks: u64,
+}
+
+pub fn init_draft(initial: daili_types.ClientConfig) -> DraftState fails { daili_types.ConfigError } {
+    daili_types.validate_config(initial)?
+    DraftState {
+        active: initial.clone(),
+        previous: .None,
+        revisions_applied: 1,
+        rollbacks: 0,
+    }
+}
+
+pub fn apply_revision(mut state: DraftState, candidate: daili_types.ClientConfig) fails { daili_types.ConfigError } {
+    daili_types.validate_config(candidate)?
+    let old = state.active.clone()
+    state.previous = .Some(old)
+    state.active = candidate.clone()
+    state.revisions_applied += 1
+}
+
+pub fn apply_raw_json(mut state: DraftState, raw: str) fails { daili_types.ConfigError } {
+    if raw.trim().is_empty() {
+        fail .EmptyConfig
+    }
+    let parsed = std.json.decode<daili_types.ClientConfig>(raw) catch {
+        _ => fail .EmptyConfig
+    }
+    apply_revision(mut state, parsed)?
+}
+
+pub fn rollback(mut state: DraftState) -> bool {
+    let restored: Option<daili_types.ClientConfig> = match state.previous {
+        .Some(prev) => .Some(prev.clone())
+        .None => .None
+    }
+    let .Some(next_active) = restored else {
+        return false
+    }
+    state.active = next_active
+    state.previous = .None
+    state.rollbacks += 1
+    true
+}
+
+pub fn has_forbidden_legacy_field(raw_yaml_or_json: str) -> bool {
+    raw_yaml_or_json.contains("allowInsecure: true")
+        || raw_yaml_or_json.contains("allowInsecure\":true")
+        || raw_yaml_or_json.contains("allowInsecure\": true")
+        || raw_yaml_or_json.contains("allowinsecure: true")
+        || raw_yaml_or_json.contains("allowinsecure\":true")
+        || raw_yaml_or_json.contains("allowinsecure\": true")
+        || raw_yaml_or_json.contains("allow_insecure: true")
+        || raw_yaml_or_json.contains("allow_insecure\":true")
+        || raw_yaml_or_json.contains("allow_insecure\": true")
+}
