@@ -1,0 +1,10 @@
+Package {
+    name: "daili_types"
+    version: "0.1.0"
+    caps: []
+    windows: Windows {
+        product: "daili"
+        description: "Clash Verge Rev rewritten in Blood (Windows x64)"
+        company: "daili"
+    }
+}
