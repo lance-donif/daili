@@ -445,3 +445,47 @@ pub mod i18n {
 
     pub use crate::daili_i18n_t as t;
 }
+
+/// Parses a `Subscription-Userinfo` header via Blood `core/subscription` (`daili-cli sub-userinfo`).
+pub fn subscription_userinfo(header: &str, now_unix: u64) -> Option<String> {
+    let now_s = now_unix.to_string();
+    run_cli(&["sub-userinfo", header, &now_s])
+}
+
+/// Normalizes a profile subscription URL via Blood `core/subscription` (`daili-cli sub-normalize`).
+pub fn normalize_subscription_url(url: &str) -> Option<String> {
+    run_cli(&["sub-normalize", url])
+}
+
+/// Tests `ShutdownLatch` mutual exclusion via Blood `core/task` (`daili-cli task-shutdown`).
+/// Returns `Some(true)` if shutdown accepted, `Some(false)` if already cleaning up.
+pub fn task_try_begin_shutdown(is_cleaning_up: bool) -> Option<bool> {
+    let flag = if is_cleaning_up { "1" } else { "0" };
+    run_cli_exit_bool(&["task-shutdown", flag])
+}
+
+/// Computes task retry eligibility and delay via Blood `core/task` (`daili-cli task-retry`).
+pub fn task_retry(attempt: u64, max_attempts: u64, base_ms: u64, max_ms: u64) -> Option<String> {
+    let a = attempt.to_string();
+    let m = max_attempts.to_string();
+    let b = base_ms.to_string();
+    let x = max_ms.to_string();
+    run_cli(&["task-retry", &a, &m, &b, &x])
+}
+
+/// Classifies an HTTP status code for media unlock probing via Blood `core/runtime-bundle`.
+pub fn classify_unlock_http_status(http_code: u64) -> Option<String> {
+    let c = http_code.to_string();
+    run_cli(&["unlock-status", &c])
+}
+
+/// Runs sample proxy view fastest-alive selection via Blood `core/proxy-view`.
+pub fn proxy_fastest_sample() -> Option<String> {
+    run_cli(&["proxy-fastest"])
+}
+
+/// Validates raw profile text safety via Blood `core/profile` (`daili-cli profile-check-raw`).
+/// Returns `Some(true)` if safe, `Some(false)` if rejected (`FORBIDDEN`/`INVALID`).
+pub fn profile_check_raw_safe(raw: &str) -> Option<bool> {
+    run_cli_exit_bool(&["profile-check-raw", raw])
+}

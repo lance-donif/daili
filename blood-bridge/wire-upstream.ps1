@@ -211,3 +211,38 @@ if ($hk -notmatch "daili_blood::normalize_hotkey") {
 }
 
 Write-Host "Successfully wired i18n + webdav + hotkey and deleted clash-verge-i18n in $UpstreamDir"
+
+# 11. Wire Blood subscription URL normalization (core/subscription) into src-tauri/src/config/prfitem.rs
+$prfSubAnchor = '    let document = decode_subscription(&url, resp.headers(), resp.text())?;'
+$prfSubHook = @'
+    let _daili_norm_url = crate::daili_blood::normalize_subscription_url(&url);
+    let _daili_decode_url: &str = _daili_norm_url.as_deref().unwrap_or(url.as_ref());
+    let document = decode_subscription(_daili_decode_url, resp.headers(), resp.text())?;
+'@
+$prfContent = Get-Content -Path $prfPath -Raw -Encoding utf8
+if ($prfContent -notmatch "daili_blood::normalize_subscription_url") {
+    if ($prfContent -notmatch [regex]::Escape($prfSubAnchor)) {
+        throw "Could not find decode_subscription anchor in config/prfitem.rs"
+    }
+    $prfContent = $prfContent.Replace($prfSubAnchor, $prfSubHook)
+    Set-Content -Path $prfPath -Value $prfContent -Encoding utf8
+}
+
+# 12. Wire Blood subscription URL redaction logging (core/subscription-v2) into src-tauri/src/utils/resolve/scheme.rs
+$schemePath = Join-Path $srcDir "utils\resolve\scheme.rs"
+$scContent = Get-Content -Path $schemePath -Raw -Encoding utf8
+$scAnchor = '    let Some(link) = decode_subscription_link(&link_parsed) else {'
+$scHook = @'
+    let _daili_redacted_link = crate::daili_blood::redact_subscription_url(link_parsed.as_str());
+    logging!(debug, Type::Setup, "resolving subscription scheme: {}", _daili_redacted_link.as_deref().unwrap_or("<redacted>"));
+    let Some(link) = decode_subscription_link(&link_parsed) else {
+'@
+if ($scContent -notmatch "daili_blood::redact_subscription_url") {
+    if ($scContent -notmatch [regex]::Escape($scAnchor)) {
+        throw "Could not find decode_subscription_link anchor in utils/resolve/scheme.rs"
+    }
+    $scContent = $scContent.Replace($scAnchor, $scHook)
+    Set-Content -Path $schemePath -Value $scContent -Encoding utf8
+}
+
+Write-Host "Successfully wired subscription URL normalization & redaction into prfitem.rs and scheme.rs"
