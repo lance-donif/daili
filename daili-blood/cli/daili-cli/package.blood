@@ -31,5 +31,10 @@ Package {
         Dep { name: "daili_media_unlock", source: .Path { path: "../../core/media-unlock" }, caps: [] },
         Dep { name: "daili_config_render", source: .Path { path: "../../core/config-render" }, caps: [] },
         Dep { name: "daili_subscription_v2", source: .Path { path: "../../core/subscription-v2" }, caps: [] },
+        Dep { name: "daili_profile", source: .Path { path: "../../core/profile" }, caps: [.Fs] },
+        Dep { name: "daili_proxy_view", source: .Path { path: "../../core/proxy-view" }, caps: [] },
+        Dep { name: "daili_runtime_bundle", source: .Path { path: "../../core/runtime-bundle" }, caps: [] },
+        Dep { name: "daili_subscription", source: .Path { path: "../../core/subscription" }, caps: [] },
+        Dep { name: "daili_task", source: .Path { path: "../../core/task" }, caps: [] },
     ]
 }

@@ -15,7 +15,7 @@ fn err_out(msg: str, code: u8) -> CliOutput {
 }
 
 pub fn usage_text() -> str {
-    "Usage: daili-cli <command> [args...]\n\nCommands:\n  help | --help | -h                                       Show this usage summary\n  self-check                                               Run end-to-end core module self-check\n  route <rule|global|direct> <host> <port>                 Print routing decision (DIRECT/PROXY/REJECT)\n  fake-ip <slot>                                           Print allocated 198.18.x.x fake IP\n  check-legacy <text>                                      Check for forbidden allowInsecure legacy field\n  ipc <windows|linux> <action>                             Print IPC endpoint and JSON request\n  backoff <attempt> <base_ms> <max_ms>                     Print retry backoff delay in ms\n  prune <total> <max_keep>                                 Print number of snapshots to prune\n  limiter <last_ms> <period_ms> <now_ms>                   Check rate limiter (ALLOW|DENY <next_ms>)\n  i18n-resolve <tag>                                       Resolve locale tag to supported upstream locale\n  i18n-t <locale> <key>                                    Translate core key for locale\n  log-rotate <current_bytes> <max_bytes>                   Check whether log file should rotate\n  ipc-route <cmd>                                          Classify frontend IPC command domain and policy\n  check-script <source>                                    Validate profile script safety\n  path-safe <name>                                         Validate relative filename against traversal\n  uptime <seconds>                                         Format uptime seconds as HH:MM:SS\n  core-backoff <restart_count>                             Print core restart backoff delay in ms\n  core-allow <binary>                                      Validate allowed proxy core binary name\n  tun-mtu <mtu>                                            Validate TUN MTU range (1280..=9000)\n  webdav-url <url>                                         Validate WebDAV endpoint URL\n  webdav-name <filename>                                   Validate WebDAV backup zip filename\n  hotkey-norm <raw>                                        Normalize global hotkey string\n  auth-check <host> <expected_secret> <provided_secret>    Check controller auth policy\n  route-path <path>                                        Classify embedded server route policy\n  render-mode <mode>                                       Normalize Clash mode (rule|global|direct)\n  sub-redact <url>                                         Redact query string from subscription URL"
+    "Usage: daili-cli <command> [args...]\n\nCommands:\n  help | --help | -h                                       Show this usage summary\n  self-check                                               Run end-to-end core module self-check\n  route <rule|global|direct> <host> <port>                 Print routing decision (DIRECT/PROXY/REJECT)\n  fake-ip <slot>                                           Print allocated 198.18.x.x fake IP\n  check-legacy <text>                                      Check for forbidden allowInsecure legacy field\n  ipc <windows|linux> <action>                             Print IPC endpoint and JSON request\n  backoff <attempt> <base_ms> <max_ms>                     Print retry backoff delay in ms\n  prune <total> <max_keep>                                 Print number of snapshots to prune\n  limiter <last_ms> <period_ms> <now_ms>                   Check rate limiter (ALLOW|DENY <next_ms>)\n  i18n-resolve <tag>                                       Resolve locale tag to supported upstream locale\n  i18n-t <locale> <key>                                    Translate core key for locale\n  log-rotate <current_bytes> <max_bytes>                   Check whether log file should rotate\n  ipc-route <cmd>                                          Classify frontend IPC command domain and policy\n  check-script <source>                                    Validate profile script safety\n  path-safe <name>                                         Validate relative filename against traversal\n  uptime <seconds>                                         Format uptime seconds as HH:MM:SS\n  core-backoff <restart_count>                             Print core restart backoff delay in ms\n  core-allow <binary>                                      Validate allowed proxy core binary name\n  tun-mtu <mtu>                                            Validate TUN MTU range (1280..=9000)\n  webdav-url <url>                                         Validate WebDAV endpoint URL\n  webdav-name <filename>                                   Validate WebDAV backup zip filename\n  hotkey-norm <raw>                                        Normalize global hotkey string\n  auth-check <host> <expected_secret> <provided_secret>    Check controller auth policy\n  route-path <path>                                        Classify embedded server route policy\n  render-mode <mode>                                       Normalize Clash mode (rule|global|direct)\n  sub-redact <url>                                         Redact query string from subscription URL\n  sub-userinfo <header> <now_unix>                         Parse Subscription-Userinfo quota and expiry\n  sub-normalize <url>                                      Normalize profile subscription URL\n  task-shutdown <is_cleaning_up:0|1>                       Test ShutdownLatch mutual exclusion\n  task-retry <attempt> <max_attempts> <base_ms> <max_ms>   Check task retry eligibility and delay\n  unlock-status <http_code>                                Classify HTTP status for media unlock\n  proxy-fastest                                            Select fastest alive node from sample view\n  profile-check-raw <raw>                                  Validate raw profile text safety"
 }
 
 pub fn build_demo_config() -> daili_types.ClientConfig {
@@ -387,6 +387,95 @@ fn handle_sub_redact(args: [str]) -> CliOutput {
     ok_out(daili_subscription_v2.redact_url_query(args[1]))
 }
 
+
+fn handle_sub_userinfo(args: [str]) -> CliOutput {
+    if args.len() != 3 {
+        return err_out("usage: daili-cli sub-userinfo <header> <now_unix>", 2)
+    }
+    let .Some(now_unix) = parse_u64_arg(args[2]) else { return err_out("invalid now_unix", 2) }
+    let info = daili_subscription.parse_userinfo_header(args[1])
+    let used = daili_subscription.used_bytes(info)
+    let rem = daili_subscription.remaining_bytes(info)
+    let pct = daili_subscription.usage_percent(info)
+    let exp = daili_subscription.is_expired(info, now_unix)
+    ok_out("used=$used remaining=$rem percent=$pct expired=$exp")
+}
+
+fn handle_sub_normalize(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli sub-normalize <url>", 2)
+    }
+    ok_out(daili_subscription.normalize_profile_url(args[1]))
+}
+
+fn handle_task_shutdown(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli task-shutdown <0|1>", 2)
+    }
+    let cleaning: bool = args[1] == "1" || args[1] == "true"
+    let latch = daili_task.ShutdownLatch { is_cleaning_up: cleaning }
+    let attempt = daili_task.try_begin_shutdown(latch)
+    if attempt.accepted {
+        ok_out("ACCEPTED")
+    } else {
+        CliOutput { stdout: "REJECTED\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_task_retry(args: [str]) -> CliOutput {
+    if args.len() != 5 {
+        return err_out("usage: daili-cli task-retry <attempt> <max_attempts> <base_ms> <max_ms>", 2)
+    }
+    let .Some(attempt) = parse_u64_arg(args[1]) else { return err_out("invalid attempt", 2) }
+    let .Some(max_attempts) = parse_u64_arg(args[2]) else { return err_out("invalid max_attempts", 2) }
+    let .Some(base_ms) = parse_u64_arg(args[3]) else { return err_out("invalid base_ms", 2) }
+    let .Some(max_ms) = parse_u64_arg(args[4]) else { return err_out("invalid max_ms", 2) }
+    let policy = daili_task.RetryPolicy { max_attempts: max_attempts, base_ms: base_ms, max_ms: max_ms }
+    let retry = daili_task.should_retry(policy, attempt)
+    let delay = daili_task.retry_delay_ms(policy, attempt)
+    ok_out("retry=$retry delay_ms=$delay")
+}
+
+fn handle_unlock_status(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli unlock-status <http_code>", 2)
+    }
+    let .Some(code) = parse_u64_arg(args[1]) else { return err_out("invalid http_code", 2) }
+    match daili_runtime_bundle.classify_http_status(code) {
+        .Yes => ok_out("YES"),
+        .No => ok_out("NO"),
+        .Failed => ok_out("FAILED"),
+        .Unknown => ok_out("UNKNOWN"),
+    }
+}
+
+fn handle_proxy_fastest(args: [str]) -> CliOutput {
+    if args.len() != 1 {
+        return err_out("usage: daili-cli proxy-fastest", 2)
+    }
+    let items: Vec<daili_proxy_view.ProxyStatusItem> = [
+        daili_proxy_view.ProxyStatusItem { name: "dead-node", protocol: "vless", delay_ms: 10, alive: false },
+        daili_proxy_view.ProxyStatusItem { name: "hk-01", protocol: "vless", delay_ms: 120, alive: true },
+        daili_proxy_view.ProxyStatusItem { name: "sg-01", protocol: "trojan", delay_ms: 65, alive: true },
+    ]
+    let alive = daili_proxy_view.count_alive(items.clone())
+    match daili_proxy_view.fastest_alive(items) {
+        .Some(best) => ok_out("alive=$alive fastest=${best.name} delay_ms=${best.delay_ms}"),
+        .None => ok_out("alive=$alive fastest=none"),
+    }
+}
+
+fn handle_profile_check_raw(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli profile-check-raw <raw>", 2)
+    }
+    daili_profile.validate_raw_safe(args[1]) catch {
+        daili_types.ConfigError.AllowInsecureForbidden => return CliOutput { stdout: "FORBIDDEN\n", stderr: "", exit_code: 1 },
+        _ => return CliOutput { stdout: "INVALID\n", stderr: "", exit_code: 1 },
+    }
+    ok_out("SAFE")
+}
+
 pub fn dispatch(args: [str]) -> CliOutput {
     if args.len() == 0 {
         return ok_out(usage_text())
@@ -420,6 +509,13 @@ pub fn dispatch(args: [str]) -> CliOutput {
         "route-path" => handle_route_path(args),
         "render-mode" => handle_render_mode(args),
         "sub-redact" => handle_sub_redact(args),
+        "sub-userinfo" => handle_sub_userinfo(args),
+        "sub-normalize" => handle_sub_normalize(args),
+        "task-shutdown" => handle_task_shutdown(args),
+        "task-retry" => handle_task_retry(args),
+        "unlock-status" => handle_unlock_status(args),
+        "proxy-fastest" => handle_proxy_fastest(args),
+        "profile-check-raw" => handle_profile_check_raw(args),
         cmd => err_out("unknown command '$cmd'\n\n${usage_text()}", 2),
     }
 }
