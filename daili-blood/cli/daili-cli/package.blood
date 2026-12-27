@@ -1,0 +1,21 @@
+Package {
+    name: "daili_cli"
+    version: "0.1.0"
+    entry: "daili_cli.main"
+    caps: [.Stdio]
+    windows: Windows {
+        product: "daili-cli"
+        description: "Clash Verge Rev Blood CLI"
+        company: "daili"
+        copyright: "MIT"
+    }
+    deps: [
+        Dep { name: "daili_types", source: .Path { path: "../../core/types" }, caps: [] },
+        Dep { name: "daili_config", source: .Path { path: "../../core/config" }, caps: [] },
+        Dep { name: "daili_dns_policy", source: .Path { path: "../../core/dns-policy" }, caps: [] },
+        Dep { name: "daili_proxy_ipc", source: .Path { path: "../../core/proxy-ipc" }, caps: [] },
+        Dep { name: "daili_enhance", source: .Path { path: "../../core/enhance" }, caps: [] },
+        Dep { name: "daili_observability", source: .Path { path: "../../core/observability" }, caps: [] },
+        Dep { name: "daili_backup", source: .Path { path: "../../core/backup" }, caps: [] },
+    ]
+}
