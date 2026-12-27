@@ -2,6 +2,7 @@ Workspace {
     members: [
         "core/types",
         "core/config",
+        "core/profile",
         "core/dns-policy",
         "core/proxy-ipc",
         "core/enhance",
