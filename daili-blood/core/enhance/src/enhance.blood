@@ -1,11 +1,167 @@
 namespace daili_enhance
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProxyGroupKind {
+    Select,
+    UrlTest,
+    Fallback,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProxyGroup {
+    pub name: str,
+    pub kind: ProxyGroupKind,
+    pub members: Vec<str>,
+    pub test_url: str,
+    pub interval_sec: u64,
+}
+
 pub struct EnhancePatch {
     pub append_rules: Vec<daili_types.RuleEntry>,
     pub prepend_rules: Vec<daili_types.RuleEntry>,
     pub override_mode: Option<daili_types.ProxyMode>,
     pub override_dns_mode: Option<daili_types.DnsMode>,
     pub override_mixed_port: Option<u64>,
+}
+
+fn contains_rule(rules: Vec<daili_types.RuleEntry>, target: daili_types.RuleEntry) -> bool {
+    loop (i: u64 = 0) {
+        if i >= rules.len() { break }
+        let existing = rules[i]
+        if existing.kind == target.kind && existing.pattern == target.pattern && existing.action == target.action {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+fn contains_node_name(nodes: Vec<daili_types.ProxyNode>, name: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= nodes.len() { break }
+        if nodes[i].name == name {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn matches_at_ignore_case(hay: str, needle: str, start: u64) -> bool {
+    loop (j: u64 = 0) {
+        if j >= needle.len() { break }
+        if to_lower_ascii(hay.byte(start + j)) != to_lower_ascii(needle.byte(j)) {
+            return false
+        }
+        continue(j + 1)
+    }
+    true
+}
+
+fn contains_ignore_case(hay: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let limit = hay.len() - needle.len()
+    loop (i: u64 = 0) {
+        if i > limit { break }
+        if matches_at_ignore_case(hay, needle, i) {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+pub fn dedupe_rules(rules: Vec<daili_types.RuleEntry>) -> Vec<daili_types.RuleEntry> {
+    let out: Vec<daili_types.RuleEntry> = []
+    loop (i: u64 = 0) {
+        if i >= rules.len() { break }
+        let entry = rules[i]
+        if !contains_rule(out.clone(), entry) {
+            out.push(entry.clone())
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn dedupe_nodes(nodes: Vec<daili_types.ProxyNode>) -> Vec<daili_types.ProxyNode> {
+    let out: Vec<daili_types.ProxyNode> = []
+    loop (i: u64 = 0) {
+        if i >= nodes.len() { break }
+        let node = nodes[i]
+        if !contains_node_name(out.clone(), node.name) {
+            out.push(node.clone())
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn filter_nodes_by_keyword(nodes: Vec<daili_types.ProxyNode>, keyword: str) -> Vec<daili_types.ProxyNode> {
+    let kw = keyword.trim()
+    let out: Vec<daili_types.ProxyNode> = []
+    loop (i: u64 = 0) {
+        if i >= nodes.len() { break }
+        let node = nodes[i]
+        if kw.is_empty() || contains_ignore_case(node.name, kw) {
+            out.push(node.clone())
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn filter_tls_pinned_nodes(nodes: Vec<daili_types.ProxyNode>) -> Vec<daili_types.ProxyNode> {
+    let out: Vec<daili_types.ProxyNode> = []
+    loop (i: u64 = 0) {
+        if i >= nodes.len() { break }
+        let node = nodes[i]
+        if node.tls && daili_types.is_valid_sha256_hex(node.pinned_peer_cert_sha256) {
+            out.push(node.clone())
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn build_auto_group(name: str, kind: ProxyGroupKind, nodes: Vec<daili_types.ProxyNode>) -> ProxyGroup {
+    let unique = dedupe_nodes(nodes)
+    let members: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= unique.len() { break }
+        members.push(unique[i].name.clone())
+        continue(i + 1)
+    }
+    let test_url = match kind {
+        .Select => ""
+        .UrlTest => "https://www.gstatic.com/generate_204"
+        .Fallback => "https://www.gstatic.com/generate_204"
+    }
+    let interval_sec: u64 = match kind {
+        .Select => 0
+        .UrlTest => 300
+        .Fallback => 300
+    }
+    ProxyGroup {
+        name: name.clone(),
+        kind: kind,
+        members: members,
+        test_url: test_url,
+        interval_sec: interval_sec,
+    }
 }
 
 pub fn apply_patch(base: daili_types.ClientConfig, patch: EnhancePatch) -> daili_types.ClientConfig fails { daili_types.ConfigError } {
@@ -49,4 +205,15 @@ pub fn apply_patch(base: daili_types.ClientConfig, patch: EnhancePatch) -> daili
     }
     daili_types.validate_config(merged)?
     merged
+}
+
+pub fn apply_patch_chain(base: daili_types.ClientConfig, patches: Vec<EnhancePatch>) -> daili_types.ClientConfig fails { daili_types.ConfigError } {
+    let current = base.clone()
+    loop (i: u64 = 0) {
+        if i >= patches.len() { break }
+        current = apply_patch(current, patches[i])?
+        continue(i + 1)
+    }
+    daili_types.validate_config(current)?
+    current
 }
