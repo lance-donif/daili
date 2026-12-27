@@ -1,0 +1,60 @@
+namespace daili_enhance
+
+test "apply_patch prepends and appends rules in order and bumps version" {
+    let base = daili_types.ClientConfig {
+        version: 1,
+        mixed_port: 17890,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [],
+        rules: [daili_types.RuleEntry { kind: .DomainSuffix, pattern: "mid.test", action: .Proxy }],
+    }
+    let patch = EnhancePatch {
+        prepend_rules: [daili_types.RuleEntry { kind: .DomainSuffix, pattern: "first.test", action: .Direct }],
+        append_rules: [daili_types.RuleEntry { kind: .DomainSuffix, pattern: "last.test", action: .Reject }],
+        override_mode: .Some(.Global),
+        override_dns_mode: .None,
+        override_mixed_port: .Some(17899),
+    }
+    let fallback = base.clone()
+    let out = apply_patch(base, patch) catch {
+        _ => {
+            assert false
+            fallback
+        }
+    }
+    assert out.version == 2
+    assert out.mixed_port == 17899
+    assert daili_types.mode_name(out.mode) == "global"
+    assert out.rules.len() == 3
+    assert out.rules[0].pattern == "first.test"
+    assert out.rules[1].pattern == "mid.test"
+    assert out.rules[2].pattern == "last.test"
+}
+
+test "apply_patch rejects invalid override port" {
+    let base = daili_types.ClientConfig {
+        version: 1,
+        mixed_port: 17890,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [],
+        rules: [],
+    }
+    let patch = EnhancePatch {
+        prepend_rules: [],
+        append_rules: [],
+        override_mode: .None,
+        override_dns_mode: .None,
+        override_mixed_port: .Some(0),
+    }
+    let rejected = false
+    let _ = apply_patch(base, patch) catch {
+        daili_types.ConfigError.InvalidPort => {
+            rejected = true
+            base.clone()
+        }
+        _ => base.clone()
+    }
+    assert rejected
+}
