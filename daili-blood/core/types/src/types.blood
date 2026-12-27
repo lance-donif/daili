@@ -1,0 +1,148 @@
+namespace daili_types
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProxyMode {
+    Rule,
+    Global,
+    Direct,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProtocolKind {
+    Vless,
+    Vmess,
+    Trojan,
+    Shadowsocks,
+    Socks5,
+    Http,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleAction {
+    Direct,
+    Proxy,
+    Reject,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DnsMode {
+    FakeIp,
+    RealIp,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MatchKind {
+    DomainExact,
+    DomainSuffix,
+    DomainKeyword,
+    PortExact,
+    IpPrefix,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    EmptyName,
+    EmptyServer,
+    InvalidPort,
+    AllowInsecureForbidden,
+    InvalidCertPin,
+    EmptyPattern,
+    EmptyConfig,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProxyNode {
+    pub name: str,
+    pub protocol: ProtocolKind,
+    pub server: str,
+    pub port: u64,
+    pub tls: bool,
+    pub pinned_peer_cert_sha256: str,
+    pub verify_peer_cert_by_name: str,
+    pub allow_insecure: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuleEntry {
+    pub kind: MatchKind,
+    pub pattern: str,
+    pub action: RuleAction,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClientConfig {
+    pub version: u64,
+    pub mixed_port: u64,
+    pub mode: ProxyMode,
+    pub dns_mode: DnsMode,
+    pub nodes: Vec<ProxyNode>,
+    pub rules: Vec<RuleEntry>,
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_hex_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_node(n: ProxyNode) fails { ConfigError } {
+    if n.name.trim().is_empty() {
+        fail .EmptyName
+    }
+    if n.server.trim().is_empty() {
+        fail .EmptyServer
+    }
+    if n.port == 0 || n.port > 65535 {
+        fail .InvalidPort
+    }
+    if n.allow_insecure {
+        fail .AllowInsecureForbidden
+    }
+    if n.tls && !n.pinned_peer_cert_sha256.is_empty() && !is_valid_sha256_hex(n.pinned_peer_cert_sha256) {
+        fail .InvalidCertPin
+    }
+}
+
+pub fn validate_rule(r: RuleEntry) fails { ConfigError } {
+    if r.pattern.trim().is_empty() {
+        fail .EmptyPattern
+    }
+}
+
+pub fn validate_config(cfg: ClientConfig) fails { ConfigError } {
+    if cfg.mixed_port == 0 || cfg.mixed_port > 65535 {
+        fail .InvalidPort
+    }
+    for i in 0..cfg.nodes.len() {
+        validate_node(cfg.nodes[i])?
+    }
+    for i in 0..cfg.rules.len() {
+        validate_rule(cfg.rules[i])?
+    }
+}
+
+pub fn mode_name(m: ProxyMode) -> str {
+    match m {
+        ProxyMode.Rule => "rule",
+        ProxyMode.Global => "global",
+        ProxyMode.Direct => "direct",
+    }
+}
+
+pub fn action_name(a: RuleAction) -> str {
+    match a {
+        RuleAction.Direct => "DIRECT",
+        RuleAction.Proxy => "PROXY",
+        RuleAction.Reject => "REJECT",
+    }
+}
