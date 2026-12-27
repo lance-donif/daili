@@ -1,0 +1,30 @@
+namespace daili_dns_policy
+
+test "route_decision honors mode and rule order" {
+    let rules = [
+        daili_types.RuleEntry { kind: .DomainExact, pattern: "blocked.test", action: .Reject },
+        daili_types.RuleEntry { kind: .DomainSuffix, pattern: "proxy.test", action: .Proxy },
+        daili_types.RuleEntry { kind: .IpPrefix, pattern: "127.0.0.", action: .Direct },
+        daili_types.RuleEntry { kind: .PortExact, pattern: "8443", action: .Proxy },
+    ]
+    assert route_decision(.Rule, rules, "blocked.test", 80) == .Reject
+    assert route_decision(.Rule, rules, "api.proxy.test", 443) == .Proxy
+    assert route_decision(.Rule, rules, "127.0.0.1", 8080) == .Direct
+    assert route_decision(.Rule, rules, "other.local", 8443) == .Proxy
+    assert route_decision(.Rule, rules, "unknown.local", 80) == .Direct
+    assert route_decision(.Direct, rules, "api.proxy.test", 443) == .Direct
+    assert route_decision(.Global, rules, "127.0.0.1", 80) == .Proxy
+}
+
+test "fake ip allocation and dns leak guard" {
+    let ip0 = allocate_fake_ip_v4(0)
+    assert ip0 == "198.18.0.1"
+    assert is_fake_ip_v4(ip0)
+    assert is_fake_ip_v4("198.19.255.10")
+    assert !is_fake_ip_v4("127.0.0.1")
+
+    assert !should_query_direct_dns(.FakeIp, .Proxy)
+    assert !should_query_direct_dns(.FakeIp, .Reject)
+    assert should_query_direct_dns(.FakeIp, .Direct)
+    assert should_query_direct_dns(.RealIp, .Proxy)
+}
