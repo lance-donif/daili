@@ -7,10 +7,31 @@ pub enum IpcPlatform {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct IpcRequest {
     pub method: str,
     pub path: str,
     pub body: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcResponse {
+    pub status: u64,
+    pub headers: Vec<HeaderPair>,
+    pub body: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IpcError {
+    BadStatusLine,
+    MalformedResponse,
+    EmptyResponse,
+    ConnectionFailed,
 }
 
 pub fn default_ipc_endpoint(platform: IpcPlatform) -> str {
@@ -47,4 +68,117 @@ pub fn req_select_proxy(group: str, target: str) -> IpcRequest {
 
 pub fn req_close_all_connections() -> IpcRequest {
     IpcRequest { method: "DELETE", path: "/connections", body: "" }
+}
+
+pub fn req_get_proxies() -> IpcRequest {
+    IpcRequest { method: "GET", path: "/proxies", body: "" }
+}
+
+pub fn req_get_rules() -> IpcRequest {
+    IpcRequest { method: "GET", path: "/rules", body: "" }
+}
+
+pub fn req_get_connections() -> IpcRequest {
+    IpcRequest { method: "GET", path: "/connections", body: "" }
+}
+
+pub fn req_reload_configs(path: str) -> IpcRequest {
+    IpcRequest {
+        method: "PUT",
+        path: "/configs?force=true",
+        body: "{\"path\":\"$path\"}",
+    }
+}
+
+pub fn req_close_connection(id: str) -> IpcRequest {
+    IpcRequest { method: "DELETE", path: "/connections/$id", body: "" }
+}
+
+pub fn req_get_proxy_delay(name: str, url: str, timeout_ms: u64) -> IpcRequest {
+    IpcRequest {
+        method: "GET",
+        path: "/proxies/$name/delay?timeout=$timeout_ms&url=$url",
+        body: "",
+    }
+}
+
+pub fn serialize_http_request(host: str, req: IpcRequest, secret: Option<str>) -> str {
+    let auth_line = match secret {
+        .Some(sec) => if !sec.is_empty() { "Authorization: Bearer $sec\r\n" } else { "" }
+        .None => ""
+    }
+    let ct_line = if !req.body.is_empty() { "Content-Type: application/json\r\n" } else { "" }
+    "${req.method} ${req.path} HTTP/1.1\r\nHost: $host\r\n${auth_line}${ct_line}Content-Length: ${req.body.len()}\r\nConnection: close\r\n\r\n${req.body}"
+}
+
+fn find_header_end(raw: str) -> Option<(u64, u64)> {
+    let crlf_pos: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound => .None }
+    let lf_pos: Option<u64> = try { .Some(raw.find("\n\n")?) } catch { NotFound => .None }
+    match crlf_pos {
+        .Some(cp) => match lf_pos {
+            .Some(lp) => if lp < cp { .Some((lp, 2)) } else { .Some((cp, 4)) }
+            .None => .Some((cp, 4))
+        }
+        .None => match lf_pos {
+            .Some(lp) => .Some((lp, 2))
+            .None => .None
+        }
+    }
+}
+
+fn parse_status_code(status_line: str) -> u64 fails { IpcError } {
+    let line = status_line.trim()
+    if !line.starts_with("HTTP/") {
+        fail .BadStatusLine
+    }
+    let sp1 = line.find(" ") catch { NotFound => fail .BadStatusLine }
+    let after = line[(sp1 + 1)..line.len()].trim()
+    if after.is_empty() {
+        fail .BadStatusLine
+    }
+    let sp2_opt: Option<u64> = try { .Some(after.find(" ")?) } catch { NotFound => .None }
+    let code_str: str = match sp2_opt {
+        .Some(sp2) => after[0..sp2].clone()
+        .None => after.clone()
+    }
+    let code = std.num.parse_u64(code_str) catch {
+        std.Malformed { .. } => fail .BadStatusLine
+        std.Overflow { .. } => fail .BadStatusLine
+    }
+    if code < 100 || code > 599 {
+        fail .BadStatusLine
+    }
+    code
+}
+
+pub fn parse_http_response(raw: str) -> IpcResponse fails { IpcError } {
+    if raw.is_empty() {
+        fail .EmptyResponse
+    }
+    let .Some((head_end, sep_len)) = find_header_end(raw) else {
+        fail .MalformedResponse
+    }
+    let head = raw[0..head_end]
+    let body = raw[(head_end + sep_len)..raw.len()].clone()
+    let lines = head.lines()
+    if lines.is_empty() {
+        fail .BadStatusLine
+    }
+    let status = parse_status_code(lines[0])?
+    let headers: Vec<HeaderPair> = []
+    loop (i: u64 = 1) {
+        if i >= lines.len() { break }
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = line.find(":") catch { NotFound => fail .MalformedResponse }
+            let name = line[0..colon].trim()
+            if name.is_empty() {
+                fail .MalformedResponse
+            }
+            let value = line[(colon + 1)..line.len()].trim()
+            headers.push(HeaderPair { name: name.clone(), value: value.clone() })
+        }
+        continue(i + 1)
+    }
+    IpcResponse { status: status, headers: headers, body: body }
 }
