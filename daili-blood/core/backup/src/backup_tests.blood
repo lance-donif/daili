@@ -1,0 +1,13 @@
+namespace daili_backup
+
+test "backup retention and totals" {
+    let items: Vec<SnapshotMeta> = [
+        SnapshotMeta { id: "s1", created_unix: 1000, bytes: 120, config_version: 1, note: "init" },
+        SnapshotMeta { id: "s2", created_unix: 2000, bytes: 240, config_version: 3, note: "upgrade" },
+        SnapshotMeta { id: "s3", created_unix: 3000, bytes: 140, config_version: 2, note: "rollback" },
+    ]
+    assert should_prune(items.len(), 5) == 0
+    assert should_prune(items.len(), 2) == 1
+    assert total_bytes(items) == 500
+    assert latest_version(items) == 3
+}
