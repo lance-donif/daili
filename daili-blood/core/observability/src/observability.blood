@@ -71,3 +71,49 @@ pub fn refill(mut budget: RateBudget, amount: u64) {
         budget.remaining = next
     }
 }
+
+pub fn format_log_line(ts_unix: u64, level: LogLevel, module: str, msg: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + module.len() + msg.len())
+    let esc: std.json.PutStrOptions = std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    }
+    out.push_str("{\"ts\":")
+    out.push_u64(ts_unix)
+    out.push_str(",\"level\":\"")
+    out.push_str(level_tag(level))
+    out.push_str("\",\"module\":")
+    std.json.push_str_with(mut out, module, esc)
+    out.push_str(",\"msg\":")
+    std.json.push_str_with(mut out, msg, esc)
+    out.push_byte('}')
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"ts\":0,\"level\":\"ERROR\",\"module\":\"observability\",\"msg\":\"invalid utf8\"}"
+    }
+}
+
+pub fn should_rotate(current_bytes: u64, max_bytes: u64) -> bool {
+    max_bytes > 0 && current_bytes >= max_bytes
+}
+
+pub fn append_log_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1)
+    payload.push_str(line)
+    if !line.ends_with("\n") {
+        payload.push_byte('\n')
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, payload.view_of())?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    match write_res {
+        .Err(e) => fail e
+        .Ok(_) => match close_res {
+            .Err(e) => fail e
+            .Ok(_) => ()
+        }
+    }
+}
