@@ -1,5 +1,23 @@
 namespace daili_cli
 
+pub struct CliOutput {
+    pub stdout: str,
+    pub stderr: str,
+    pub exit_code: u8,
+}
+
+fn ok_out(msg: str) -> CliOutput {
+    CliOutput { stdout: "$msg\n", stderr: "", exit_code: 0 }
+}
+
+fn err_out(msg: str, code: u8) -> CliOutput {
+    CliOutput { stdout: "", stderr: "$msg\n", exit_code: code }
+}
+
+pub fn usage_text() -> str {
+    "Usage: daili-cli <command> [args...]\n\nCommands:\n  help | --help | -h                                       Show this usage summary\n  self-check                                               Run end-to-end core module self-check\n  route <rule|global|direct> <host> <port>                 Print routing decision (DIRECT/PROXY/REJECT)\n  fake-ip <slot>                                           Print allocated 198.18.x.x fake IP\n  check-legacy <text>                                      Check for forbidden allowInsecure legacy field\n  ipc <windows|linux> <action>                             Print IPC endpoint and JSON request\n                                                           Actions: version, configs, mode-global,\n                                                                    mode-rule, mode-direct, close-all\n  backoff <attempt> <base_ms> <max_ms>                     Print retry backoff delay in ms\n  prune <total> <max_keep>                                 Print number of snapshots to prune"
+}
+
 pub fn build_demo_config() -> daili_types.ClientConfig {
     let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     daili_types.ClientConfig {
@@ -38,8 +56,14 @@ pub fn run_self_check() -> str {
         override_dns_mode: .None,
         override_mixed_port: .None,
     }
-    let enhanced = daili_enhance.apply_patch(base.clone(), patch) catch {
-        _ => base.clone()
+    let enhanced = daili_enhance.apply_patch(base, patch) catch {
+        daili_types.ConfigError.EmptyName => base.clone(),
+        daili_types.ConfigError.EmptyServer => base.clone(),
+        daili_types.ConfigError.InvalidPort => base.clone(),
+        daili_types.ConfigError.AllowInsecureForbidden => base.clone(),
+        daili_types.ConfigError.InvalidCertPin => base.clone(),
+        daili_types.ConfigError.EmptyPattern => base.clone(),
+        daili_types.ConfigError.EmptyConfig => base.clone(),
     }
     let act_proxy = daili_types.action_name(
         daili_dns_policy.route_decision(enhanced.mode, enhanced.rules, "vip.proxy.test", 443)
@@ -58,7 +82,157 @@ pub fn run_self_check() -> str {
     "daili-cli ok version=${enhanced.version} proxy=$act_proxy reject=$act_reject direct=$act_direct fake_ip=$fake_ip win_pipe=$win_pipe linux_sock=$linux_sock retry_ms=$retry_ms prune=$prune"
 }
 
-pub fn main() needs { std.sys.Stdio } {
-    let msg = run_self_check()
-    std.sys.Stdio.write_out("$msg\n") catch { _ => {} }
+fn parse_u64_arg(raw: str) -> Option<u64> {
+    let val = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(val)
+}
+
+fn parse_mode(raw: str) -> Option<daili_types.ProxyMode> {
+    match raw {
+        "rule" => .Some(.Rule),
+        "global" => .Some(.Global),
+        "direct" => .Some(.Direct),
+        _ => .None,
+    }
+}
+
+fn parse_platform(raw: str) -> Option<daili_proxy_ipc.IpcPlatform> {
+    match raw {
+        "windows" => .Some(.Windows),
+        "linux" => .Some(.Linux),
+        _ => .None,
+    }
+}
+
+fn build_ipc_request(action: str) -> Option<daili_proxy_ipc.IpcRequest> {
+    match action {
+        "version" => .Some(daili_proxy_ipc.req_version()),
+        "configs" => .Some(daili_proxy_ipc.req_get_configs()),
+        "mode-global" => .Some(daili_proxy_ipc.req_set_mode(.Global)),
+        "mode-rule" => .Some(daili_proxy_ipc.req_set_mode(.Rule)),
+        "mode-direct" => .Some(daili_proxy_ipc.req_set_mode(.Direct)),
+        "close-all" => .Some(daili_proxy_ipc.req_close_all_connections()),
+        _ => .None,
+    }
+}
+
+fn handle_route(args: [str]) -> CliOutput {
+    if args.len() != 4 {
+        return err_out("usage: daili-cli route <rule|global|direct> <host> <port>", 2)
+    }
+    let .Some(mode) = parse_mode(args[1]) else {
+        return err_out("invalid mode '${args[1]}': expected rule, global, or direct", 2)
+    }
+    let .Some(port) = parse_u64_arg(args[3]) else {
+        return err_out("invalid port '${args[3]}': expected unsigned integer 1..65535", 2)
+    }
+    if port == 0 || port > 65535 {
+        return err_out("invalid port '$port': expected range 1..65535", 2)
+    }
+    let cfg = build_demo_config()
+    let decision = daili_dns_policy.route_decision(mode, cfg.rules, args[2], port)
+    ok_out(daili_types.action_name(decision))
+}
+
+fn handle_fake_ip(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli fake-ip <slot>", 2)
+    }
+    let .Some(slot) = parse_u64_arg(args[1]) else {
+        return err_out("invalid slot '${args[1]}': expected unsigned integer", 2)
+    }
+    ok_out(daili_dns_policy.allocate_fake_ip_v4(slot))
+}
+
+fn handle_check_legacy(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli check-legacy <text>", 2)
+    }
+    if daili_config.has_forbidden_legacy_field(args[1]) {
+        CliOutput { stdout: "FORBIDDEN\n", stderr: "", exit_code: 1 }
+    } else {
+        ok_out("OK")
+    }
+}
+
+fn handle_ipc(args: [str]) -> CliOutput {
+    if args.len() != 3 {
+        return err_out("usage: daili-cli ipc <windows|linux> <version|configs|mode-global|mode-rule|mode-direct|close-all>", 2)
+    }
+    let .Some(platform) = parse_platform(args[1]) else {
+        return err_out("invalid platform '${args[1]}': expected windows or linux", 2)
+    }
+    let .Some(req) = build_ipc_request(args[2]) else {
+        return err_out("invalid ipc action '${args[2]}': expected version, configs, mode-global, mode-rule, mode-direct, or close-all", 2)
+    }
+    let endpoint = daili_proxy_ipc.default_ipc_endpoint(platform)
+    let req_json = std.json.encode(req)
+    ok_out("endpoint=$endpoint request=$req_json")
+}
+
+fn handle_backoff(args: [str]) -> CliOutput {
+    if args.len() != 4 {
+        return err_out("usage: daili-cli backoff <attempt> <base_ms> <max_ms>", 2)
+    }
+    let .Some(attempt) = parse_u64_arg(args[1]) else {
+        return err_out("invalid attempt '${args[1]}': expected unsigned integer", 2)
+    }
+    let .Some(base_ms) = parse_u64_arg(args[2]) else {
+        return err_out("invalid base_ms '${args[2]}': expected unsigned integer", 2)
+    }
+    let .Some(max_ms) = parse_u64_arg(args[3]) else {
+        return err_out("invalid max_ms '${args[3]}': expected unsigned integer", 2)
+    }
+    let delay = daili_observability.backoff_delay_ms(attempt, base_ms, max_ms)
+    ok_out("$delay")
+}
+
+fn handle_prune(args: [str]) -> CliOutput {
+    if args.len() != 3 {
+        return err_out("usage: daili-cli prune <total> <max_keep>", 2)
+    }
+    let .Some(total) = parse_u64_arg(args[1]) else {
+        return err_out("invalid total '${args[1]}': expected unsigned integer", 2)
+    }
+    let .Some(max_keep) = parse_u64_arg(args[2]) else {
+        return err_out("invalid max_keep '${args[2]}': expected unsigned integer", 2)
+    }
+    let count = daili_backup.should_prune(total, max_keep)
+    ok_out("$count")
+}
+
+pub fn dispatch(args: [str]) -> CliOutput {
+    if args.len() == 0 {
+        return ok_out(usage_text())
+    }
+    match args[0] {
+        "help" => ok_out(usage_text()),
+        "--help" => ok_out(usage_text()),
+        "-h" => ok_out(usage_text()),
+        "self-check" => ok_out(run_self_check()),
+        "route" => handle_route(args),
+        "fake-ip" => handle_fake_ip(args),
+        "check-legacy" => handle_check_legacy(args),
+        "ipc" => handle_ipc(args),
+        "backoff" => handle_backoff(args),
+        "prune" => handle_prune(args),
+        cmd => err_out("unknown command '$cmd'\n\n${usage_text()}", 2),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let out = dispatch(args)
+    if !out.stdout.is_empty() {
+        std.sys.Stdio.write_out(out.stdout) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr.trim())
+    }
+    out.exit_code
 }
