@@ -84,6 +84,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $hk.Trim() -ne "ctrl+shift+a") { throw "hotkey-norm failed: $hk" }
           .\dist\daili-cli.exe auth-check "10.0.0.1" "" ""
           if ($LASTEXITCODE -ne 1) { throw "auth-check should deny remote empty secret" }
+          exit 0
 
       - name: Upload daili-cli artifact
         uses: actions/upload-artifact@v4
