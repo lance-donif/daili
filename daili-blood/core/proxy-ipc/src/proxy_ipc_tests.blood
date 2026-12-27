@@ -10,6 +10,10 @@ test "ipc request builders produce expected routes and payloads" {
     assert r_ver.method == "GET"
     assert r_ver.path == "/version"
 
+    let r_cfg = req_get_configs()
+    assert r_cfg.method == "GET"
+    assert r_cfg.path == "/configs"
+
     let r_mode = req_set_mode(.Global)
     assert r_mode.method == "PATCH"
     assert r_mode.path == "/configs"
@@ -23,4 +27,19 @@ test "ipc request builders produce expected routes and payloads" {
     let r_del = req_close_all_connections()
     assert r_del.method == "DELETE"
     assert r_del.path == "/connections"
+}
+
+test "ipc request json roundtrip" {
+    let orig = req_select_proxy("AUTO", "xray-trojan-tls")
+    let encoded = std.json.encode(orig)
+    let fallback = IpcRequest { method: "", path: "", body: "" }
+    let decoded = std.json.decode<IpcRequest>(encoded) catch {
+        _ => {
+            assert false
+            fallback
+        }
+    }
+    assert decoded.method == "PUT"
+    assert decoded.path == "/proxies/AUTO"
+    assert decoded.body == "{\"name\":\"xray-trojan-tls\"}"
 }
