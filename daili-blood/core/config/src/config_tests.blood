@@ -1,0 +1,85 @@
+namespace daili_config
+
+fn base_cfg(ver: u64, port: u64) -> daili_types.ClientConfig {
+    daili_types.ClientConfig {
+        version: ver,
+        mixed_port: port,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [],
+        rules: [],
+    }
+}
+
+test "apply_revision updates active and rollback restores previous" {
+    let fallback_state = DraftState {
+        active: base_cfg(0, 0),
+        previous: .None,
+        revisions_applied: 0,
+        rollbacks: 0,
+    }
+    let st = init_draft(base_cfg(1, 17890)) catch {
+        _ => {
+            assert false
+            fallback_state
+        }
+    }
+    apply_revision(mut st, base_cfg(2, 17891)) catch { _ => assert false }
+    assert st.active.version == 2
+    assert st.active.mixed_port == 17891
+    assert st.revisions_applied == 2
+
+    let ok = rollback(mut st)
+    assert ok
+    assert st.active.version == 1
+    assert st.active.mixed_port == 17890
+    assert st.rollbacks == 1
+    assert !rollback(mut st)
+}
+
+test "invalid candidate with allow_insecure preserves active config" {
+    let fallback_state = DraftState {
+        active: base_cfg(0, 0),
+        previous: .None,
+        revisions_applied: 0,
+        rollbacks: 0,
+    }
+    let st = init_draft(base_cfg(1, 17890)) catch {
+        _ => {
+            assert false
+            fallback_state
+        }
+    }
+    let bad = daili_types.ClientConfig {
+        version: 2,
+        mixed_port: 17892,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [daili_types.ProxyNode {
+            name: "bad",
+            protocol: .Vless,
+            server: "127.0.0.1",
+            port: 18443,
+            tls: true,
+            pinned_peer_cert_sha256: "",
+            verify_peer_cert_by_name: "localhost",
+            allow_insecure: true,
+        }],
+        rules: [],
+    }
+    let blocked = false
+    apply_revision(mut st, bad) catch {
+        daili_types.ConfigError.AllowInsecureForbidden => { blocked = true }
+        _ => {}
+    }
+    assert blocked
+    assert st.active.version == 1
+    assert st.active.mixed_port == 17890
+    assert st.revisions_applied == 1
+}
+
+test "detects forbidden allowInsecure field in raw configs" {
+    assert has_forbidden_legacy_field("tlsSettings: { allowInsecure: true }")
+    assert has_forbidden_legacy_field("{\"allow_insecure\":true}")
+    assert !has_forbidden_legacy_field("{\"pinnedPeerCertSha256\":\"abc\"}")
+}
