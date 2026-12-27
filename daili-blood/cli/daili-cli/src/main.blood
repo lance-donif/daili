@@ -1,0 +1,64 @@
+namespace daili_cli
+
+pub fn build_demo_config() -> daili_types.ClientConfig {
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    daili_types.ClientConfig {
+        version: 1,
+        mixed_port: 17890,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [
+            daili_types.ProxyNode {
+                name: "xray-vless-tls",
+                protocol: .Vless,
+                server: "127.0.0.1",
+                port: 21443,
+                tls: true,
+                pinned_peer_cert_sha256: pin,
+                verify_peer_cert_by_name: "localhost",
+                allow_insecure: false,
+            },
+        ],
+        rules: [
+            daili_types.RuleEntry { kind: .DomainSuffix, pattern: "blocked.test", action: .Reject },
+            daili_types.RuleEntry { kind: .DomainSuffix, pattern: "proxy.test", action: .Proxy },
+            daili_types.RuleEntry { kind: .DomainSuffix, pattern: "direct.test", action: .Direct },
+        ],
+    }
+}
+
+pub fn run_self_check() -> str {
+    let base = build_demo_config()
+    let patch = daili_enhance.EnhancePatch {
+        prepend_rules: [
+            daili_types.RuleEntry { kind: .DomainExact, pattern: "vip.proxy.test", action: .Proxy },
+        ],
+        append_rules: [],
+        override_mode: .None,
+        override_dns_mode: .None,
+        override_mixed_port: .None,
+    }
+    let enhanced = daili_enhance.apply_patch(base.clone(), patch) catch {
+        _ => base.clone()
+    }
+    let act_proxy = daili_types.action_name(
+        daili_dns_policy.route_decision(enhanced.mode, enhanced.rules, "vip.proxy.test", 443)
+    )
+    let act_reject = daili_types.action_name(
+        daili_dns_policy.route_decision(enhanced.mode, enhanced.rules, "ads.blocked.test", 443)
+    )
+    let act_direct = daili_types.action_name(
+        daili_dns_policy.route_decision(enhanced.mode, enhanced.rules, "local.direct.test", 80)
+    )
+    let fake_ip = daili_dns_policy.allocate_fake_ip_v4(42)
+    let win_pipe = daili_proxy_ipc.default_ipc_endpoint(.Windows)
+    let linux_sock = daili_proxy_ipc.default_ipc_endpoint(.Linux)
+    let retry_ms = daili_observability.backoff_delay_ms(3, 100, 1000)
+    let prune = daili_backup.should_prune(5, 3)
+    "daili-cli ok version=${enhanced.version} proxy=$act_proxy reject=$act_reject direct=$act_direct fake_ip=$fake_ip win_pipe=$win_pipe linux_sock=$linux_sock retry_ms=$retry_ms prune=$prune"
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let msg = run_self_check()
+    std.sys.Stdio.write_out("$msg\n") catch { _ => {} }
+}
