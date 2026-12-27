@@ -1,0 +1,94 @@
+namespace daili_profile
+
+fn demo_cfg(ver: u64, port: u64) -> daili_types.ClientConfig {
+    daili_types.ClientConfig {
+        version: ver,
+        mixed_port: port,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [],
+        rules: [],
+    }
+}
+
+test "profile store add find switch and remove" {
+    let store = new_store()
+    let id1: u64 = add_profile(mut store, "main", .Remote, "https://example.test/sub.yaml", "", 100) catch {
+        _ => {
+            assert false
+            0
+        }
+    }
+    let id2: u64 = add_profile(mut store, "local", .Local, "", "profiles/local.json", 200) catch {
+        _ => {
+            assert false
+            0
+        }
+    }
+    assert id1 == 1
+    assert id2 == 2
+    assert store.active_id == .Some(1)
+    assert find_profile(store, 2).is_some()
+
+    set_active_profile(mut store, id2) catch { _ => assert false }
+    assert store.active_id == .Some(2)
+
+    let _ = remove_profile(mut store, id2) catch {
+        _ => {
+            assert false
+            ProfileEntry {
+                id: 0,
+                name: "",
+                kind: .Local,
+                url: "",
+                file_path: "",
+                updated_unix: 0,
+                active: false,
+            }
+        }
+    }
+    assert store.active_id == .Some(1)
+    assert store.entries.len() == 1
+}
+
+test "config and profile store persist via MemFs" {
+    provide { std.sys.MemFs } {
+        let cfg_path = "/daili/config.json"
+        let store_path = "/daili/profiles.json"
+        save_config_file(cfg_path, demo_cfg(3, 17891)) catch { _ => assert false }
+        let loaded = load_config_file(cfg_path) catch {
+            _ => {
+                assert false
+                demo_cfg(0, 0)
+            }
+        }
+        assert loaded.version == 3
+        assert loaded.mixed_port == 17891
+
+        let store = new_store()
+        let _: u64 = add_profile(mut store, "local-p", .Local, "", cfg_path, 300) catch {
+            _ => {
+                assert false
+                0
+            }
+        }
+        save_profile_store(store_path, store) catch { _ => assert false }
+        let loaded_store = load_profile_store(store_path) catch {
+            _ => {
+                assert false
+                new_store()
+            }
+        }
+        assert loaded_store.entries.len() == 1
+        assert loaded_store.active_id == .Some(1)
+    }
+}
+
+test "profile rejects forbidden allowInsecure raw input" {
+    let blocked = false
+    validate_raw_safe("{\"allowInsecure\":true}") catch {
+        daili_types.ConfigError.AllowInsecureForbidden => { blocked = true }
+        _ => {}
+    }
+    assert blocked
+}
