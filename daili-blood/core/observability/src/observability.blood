@@ -1,0 +1,73 @@
+namespace daili_observability
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub fn level_rank(level: LogLevel) -> u64 {
+    match level {
+        .Debug => 0
+        .Info => 1
+        .Warn => 2
+        .Error => 3
+    }
+}
+
+pub fn should_log(min_level: LogLevel, current: LogLevel) -> bool {
+    level_rank(current) >= level_rank(min_level)
+}
+
+pub fn level_tag(level: LogLevel) -> str {
+    match level {
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+pub fn backoff_delay_ms(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    if attempt == 0 {
+        return 0
+    }
+    let delay = base_ms
+    loop (i: u64 = 1) {
+        if i >= attempt { break }
+        if delay >= max_ms {
+            return max_ms
+        }
+        delay = delay * 2
+        continue(i + 1)
+    }
+    if delay > max_ms {
+        max_ms
+    } else {
+        delay
+    }
+}
+
+pub struct RateBudget {
+    pub capacity: u64,
+    pub remaining: u64,
+}
+
+pub fn try_consume(mut budget: RateBudget, cost: u64) -> bool {
+    if cost > budget.remaining {
+        return false
+    }
+    budget.remaining -= cost
+    true
+}
+
+pub fn refill(mut budget: RateBudget, amount: u64) {
+    let next = budget.remaining + amount
+    if next > budget.capacity {
+        budget.remaining = budget.capacity
+    } else {
+        budget.remaining = next
+    }
+}
