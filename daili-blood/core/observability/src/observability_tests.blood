@@ -1,0 +1,28 @@
+namespace daili_observability
+
+test "log level filtering respects severity order" {
+    assert !should_log(.Warn, .Debug)
+    assert !should_log(.Warn, .Info)
+    assert should_log(.Warn, .Warn)
+    assert should_log(.Warn, .Error)
+    assert level_tag(.Error) == "ERROR"
+}
+
+test "backoff_delay_ms grows exponentially and caps at max_ms" {
+    assert backoff_delay_ms(0, 100, 1000) == 0
+    assert backoff_delay_ms(1, 100, 1000) == 100
+    assert backoff_delay_ms(2, 100, 1000) == 200
+    assert backoff_delay_ms(3, 100, 1000) == 400
+    assert backoff_delay_ms(4, 100, 1000) == 800
+    assert backoff_delay_ms(5, 100, 1000) == 1000
+}
+
+test "rate budget consume and refill clamp at capacity" {
+    let b = RateBudget { capacity: 10, remaining: 10 }
+    assert try_consume(mut b, 4)
+    assert b.remaining == 6
+    assert !try_consume(mut b, 7)
+    assert b.remaining == 6
+    refill(mut b, 20)
+    assert b.remaining == 10
+}
