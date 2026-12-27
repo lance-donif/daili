@@ -1,0 +1,80 @@
+namespace daili_draft
+
+priv fn pick_payload(idx: u64) -> str {
+    match idx % 6 {
+        0 => "alpha"
+        1 => "beta"
+        2 => "gamma"
+        3 => "delta"
+        4 => "config-v1"
+        _ => ""
+    }
+}
+
+test "draft lifecycle unit tests" {
+    let b0 = new_box("init")
+    assert !has_draft(b0.clone())
+    assert latest(b0.clone()) == "init"
+
+    let b1 = edit_draft(b0, "staged")
+    assert has_draft(b1.clone())
+    assert latest(b1.clone()) == "staged"
+    assert b1.committed == "init"
+
+    let b2 = discard_draft(b1)
+    assert !has_draft(b2.clone())
+    assert latest(b2.clone()) == "init"
+
+    let b3 = edit_draft(b2, "v1")
+    let b4 = try {
+        apply_draft_cas(b3, 0)?
+    } catch {
+        _ => new_box("err")
+    }
+    assert b4.committed == "v1"
+    assert b4.committed_rev == 1
+    assert !has_draft(b4.clone())
+}
+
+test "pbt discard restores committed" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let initial = pick_payload(random.pick(6))
+    let next_val = pick_payload(random.pick(6))
+    let base = new_box(initial.clone())
+    let edited = edit_draft(base, next_val)
+    let discarded = discard_draft(edited)
+    assert !has_draft(discarded.clone())
+    assert discarded.committed == initial
+    assert latest(discarded.clone()) == initial
+    assert discarded.committed_rev == 0
+}
+
+test "pbt apply increments rev and clears draft" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let initial = pick_payload(random.pick(6))
+    let expected = pick_payload(random.pick(6))
+    let edited = edit_draft(new_box(initial), expected.clone())
+    let after = try {
+        apply_draft(edited)?
+    } catch {
+        _ => new_box("fail")
+    }
+    assert !has_draft(after.clone())
+    assert after.committed_rev == 1
+    assert after.committed == expected
+}
+
+test "pbt cas rejects stale rev" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let cur = replace_committed(new_box("v0"), "v1")
+    let stale_rev: u64 = 0
+    let edited = edit_draft(cur, pick_payload(random.pick(6)))
+    let rejected = try {
+        let _ = apply_draft_cas(edited, stale_rev)?
+        false
+    } catch {
+        DraftError.RevisionConflict => true
+        DraftError.NoPendingDraft => false
+    }
+    assert rejected
+}

@@ -1,0 +1,57 @@
+namespace daili_sysinfo_paths
+
+priv fn pick_os(k: u64) -> OsKind {
+    match k % 4 {
+        0 => .Windows
+        1 => .MacOS
+        2 => .Linux
+        _ => .Unknown
+    }
+}
+
+test "sysinfo_paths unit tests" {
+    assert normalize_slashes("C://Users\\\\Alice///AppData", .Windows) == "C:\\Users\\Alice\\AppData"
+    assert normalize_slashes("\\\\home//alice///share", .Linux) == "/home/alice/share"
+    assert is_safe_relative_name("clash-verge")
+    assert !is_safe_relative_name("")
+    assert !is_safe_relative_name("..")
+    assert !is_safe_relative_name("a/b")
+    assert !is_safe_relative_name("C:temp")
+    let p = build_app_paths(.Linux, "/home/alice///", "../../etc")
+    assert p.app_dir == "/home/alice/.local/share/clash-verge"
+    assert format_uptime_hms(0) == "00:00:00"
+    assert format_uptime_hms(3661) == "01:01:01"
+    assert format_uptime_hms(90061) == "25:01:01"
+}
+
+test "pbt path traversal rejection" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bad = match random.pick(5) {
+        0 => ""
+        1 => "."
+        2 => ".."
+        3 => "a/b"
+        _ => "a\\b"
+    }
+    assert !is_safe_relative_name(bad)
+}
+
+test "pbt slash normalization idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let os = pick_os(random.pick(4))
+    let raw = match random.pick(3) {
+        0 => "a///b\\\\c"
+        1 => "\\\\x//y//z"
+        _ => "p/\\q/r"
+    }
+    let once = normalize_slashes(raw, os)
+    let twice = normalize_slashes(once.clone(), os)
+    assert once == twice
+}
+
+test "pbt format_uptime_hms min length" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let sec: u64 = random.pick(1000000)
+    let s = format_uptime_hms(sec)
+    assert s.len() >= 8
+}

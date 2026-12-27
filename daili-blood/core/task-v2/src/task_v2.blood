@@ -1,0 +1,138 @@
+namespace daili_task_v2
+
+@derive(Copy, Eq, Show)
+pub enum TaskStatus {
+    Pending
+    Running
+    Succeeded
+    Failed
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub struct TaskRecord {
+    pub id: u64
+    pub key: str
+    pub status: TaskStatus
+    pub attempts: u64
+    pub max_attempts: u64
+    pub next_run_unix: u64
+}
+
+pub fn is_terminal(s: TaskStatus) -> bool {
+    match s {
+        .Pending => false
+        .Running => false
+        .Succeeded => true
+        .Failed => true
+        .Cancelled => true
+    }
+}
+
+pub fn can_start(r: TaskRecord, now_unix: u64) -> bool {
+    match r.status {
+        .Pending => now_unix >= r.next_run_unix && r.attempts <= r.max_attempts
+        .Running => false
+        .Succeeded => false
+        .Failed => false
+        .Cancelled => false
+    }
+}
+
+pub fn transition_start(r: TaskRecord) -> TaskRecord {
+    match r.status {
+        .Pending => {
+            if r.attempts > r.max_attempts {
+                r
+            } else {
+                TaskRecord {
+                    id: r.id
+                    key: r.key.clone()
+                    status: .Running
+                    attempts: r.attempts + 1
+                    max_attempts: r.max_attempts
+                    next_run_unix: r.next_run_unix
+                }
+            }
+        }
+        _ => r
+    }
+}
+
+pub fn transition_complete(r: TaskRecord, ok: bool, now_unix: u64, backoff_sec: u64) -> TaskRecord {
+    match r.status {
+        .Running => {
+            if ok {
+                TaskRecord {
+                    id: r.id
+                    key: r.key.clone()
+                    status: .Succeeded
+                    attempts: r.attempts
+                    max_attempts: r.max_attempts
+                    next_run_unix: r.next_run_unix
+                }
+            } else if r.attempts <= r.max_attempts {
+                TaskRecord {
+                    id: r.id
+                    key: r.key.clone()
+                    status: .Pending
+                    attempts: r.attempts
+                    max_attempts: r.max_attempts
+                    next_run_unix: now_unix + backoff_sec
+                }
+            } else {
+                TaskRecord {
+                    id: r.id
+                    key: r.key.clone()
+                    status: .Failed
+                    attempts: r.attempts
+                    max_attempts: r.max_attempts
+                    next_run_unix: r.next_run_unix
+                }
+            }
+        }
+        _ => r
+    }
+}
+
+pub fn transition_cancel(r: TaskRecord) -> TaskRecord {
+    if is_terminal(r.status) {
+        r
+    } else {
+        TaskRecord {
+            id: r.id
+            key: r.key.clone()
+            status: .Cancelled
+            attempts: r.attempts
+            max_attempts: r.max_attempts
+            next_run_unix: r.next_run_unix
+        }
+    }
+}
+
+pub fn dedupe_pending_keys(records: Vec<TaskRecord>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < records.len() {
+        let rec = records[i].clone()
+        match rec.status {
+            .Pending => {
+                let candidate = rec.key.clone()
+                let seen: bool = false
+                let j: u64 = 0
+                while j < out.len() {
+                    if out[j] == candidate {
+                        seen = true
+                    }
+                    j += 1
+                }
+                if !seen {
+                    out.push(candidate)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    out
+}

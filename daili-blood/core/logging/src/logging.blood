@@ -1,0 +1,142 @@
+namespace daili_logging
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Off
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogType {
+    Cmd
+    Core
+    Config
+    Setup
+    System
+    Service
+    Tray
+    Backup
+    Lightweight
+    SystemSignal
+    Window
+    Network
+    Timer
+    Validate
+    File
+    MediaUnlock
+}
+
+pub fn level_rank(l: LogLevel) -> u64 {
+    match l {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Off => 5
+    }
+}
+
+pub fn level_label(l: LogLevel) -> str {
+    match l {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+        .Off => "OFF"
+    }
+}
+
+priv fn ascii_lower_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_level(s: str) -> LogLevel {
+    let norm = ascii_lower_trim(s)
+    match norm {
+        "trace" => .Trace
+        "debug" => .Debug
+        "info" => .Info
+        "warn" | "warning" => .Warn
+        "error" | "err" => .Error
+        "off" | "none" => .Off
+        _ => .Info
+    }
+}
+
+pub fn should_log(min_level: LogLevel, msg_level: LogLevel) -> bool {
+    level_rank(msg_level) >= level_rank(min_level)
+}
+
+pub fn type_label(t: LogType) -> str {
+    match t {
+        .Cmd => "Cmd"
+        .Core => "Core"
+        .Config => "Config"
+        .Setup => "Setup"
+        .System => "System"
+        .Service => "Service"
+        .Tray => "Tray"
+        .Backup => "Backup"
+        .Lightweight => "Lightweight"
+        .SystemSignal => "SystemSignal"
+        .Window => "Window"
+        .Network => "Network"
+        .Timer => "Timer"
+        .Validate => "Validate"
+        .File => "File"
+        .MediaUnlock => "MediaUnlock"
+    }
+}
+
+pub fn sanitize_line(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b != 10 && b != 13 {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_record(level: LogLevel, ty: LogType, ts_ms: u64, msg: str) -> str {
+    let clean = sanitize_line(msg)
+    let lv = level_label(level)
+    let lb = type_label(ty)
+    "[${ts_ms}] [${lv}] [${lb}] ${clean}"
+}
+
+pub fn should_rotate(current_bytes: u64, max_bytes: u64) -> bool {
+    if max_bytes == 0 {
+        return false
+    }
+    current_bytes >= max_bytes
+}

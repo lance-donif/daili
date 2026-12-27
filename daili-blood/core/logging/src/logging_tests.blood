@@ -1,0 +1,78 @@
+namespace daili_logging
+
+priv fn level_from_u64(n: u64) -> LogLevel {
+    match n % 6 {
+        0 => .Trace
+        1 => .Debug
+        2 => .Info
+        3 => .Warn
+        4 => .Error
+        _ => .Off
+    }
+}
+
+priv fn has_no_crlf(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 10 || b == 13 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "parse_level and should_log" {
+    assert parse_level("TRACE") == .Trace
+    assert parse_level(" debug ") == .Debug
+    assert parse_level("WARNING") == .Warn
+    assert parse_level("err") == .Error
+    assert parse_level("off") == .Off
+    assert parse_level("unknown") == .Info
+    assert should_log(.Info, .Warn)
+    assert !should_log(.Warn, .Info)
+}
+
+test "sanitize_line format_record should_rotate" {
+    assert sanitize_line("a
+b
+c
+d") == "abcd"
+    assert format_record(.Warn, .Network, 1700000000, "timeout
+retrying") == "[1700000000] [WARN] [Network] timeoutretrying"
+    assert !should_rotate(0, 0)
+    assert !should_rotate(99, 100)
+    assert should_rotate(100, 100)
+}
+
+test "pbt should_log is reflexive and transitive" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a = level_from_u64(random.pick(6))
+    let b = level_from_u64(random.pick(6))
+    let c = level_from_u64(random.pick(6))
+    assert should_log(a, a)
+    if should_log(a, b) && should_log(b, c) {
+        assert should_log(a, c)
+    }
+}
+
+test "pbt sanitize_line produces no CR or LF" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = match random.pick(5) {
+        0 => "hello\nworld"
+        1 => "a
+b
+c"
+        2 => "
+
+"
+        3 => "plain"
+        _ => "x
+y
+z"
+    }
+    let cleaned = sanitize_line(raw)
+    assert cleaned.len() <= raw.len()
+    assert has_no_crlf(cleaned)
+}

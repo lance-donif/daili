@@ -1,0 +1,63 @@
+namespace daili_runtime_utils
+
+@derive(Copy, Eq, Show)
+pub enum ServerRouteAction {
+    Allow
+    RequireAuth
+    Deny
+}
+
+priv fn ascii_lower_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) { start += 1 }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) { end -= 1 }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_prefix(s: str, p: str) -> bool {
+    if s.len() < p.len() { return false }
+    let i: u64 = 0
+    while i < p.len() {
+        if s.byte(i) != p.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let n = ascii_lower_trim(host)
+    n == "127.0.0.1" || n == "localhost" || n == "::1" || n == "[::1]"
+}
+
+pub fn authorize_controller_request(host: str, expected_secret: str, provided_secret: str) -> bool {
+    if expected_secret.len() == 0 {
+        is_loopback_host(host)
+    } else if provided_secret.len() == 0 {
+        false
+    } else {
+        provided_secret == expected_secret
+    }
+}
+
+pub fn classify_embedded_path(path: str) -> ServerRouteAction {
+    if path == "/commands/ping" {
+        .Allow
+    } else if has_prefix(path, "/commands/") {
+        .RequireAuth
+    } else {
+        .Deny
+    }
+}
+
+pub fn is_valid_singleton_port(p: u64) -> bool {
+    p >= 1024 && p <= 65535
+}

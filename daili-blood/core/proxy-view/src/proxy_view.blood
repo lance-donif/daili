@@ -1,0 +1,120 @@
+namespace daili_proxy_view
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SortMode {
+    Default,
+    DelayAsc,
+    NameAsc,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProxyStatusItem {
+    name: str,
+    protocol: str,
+    delay_ms: u64,
+    alive: bool,
+}
+
+fn clone_item(item: ProxyStatusItem) -> ProxyStatusItem {
+    ProxyStatusItem {
+        name: item.name.clone(),
+        protocol: item.protocol.clone(),
+        delay_ms: item.delay_ms,
+        alive: item.alive,
+    }
+}
+
+fn is_ranked_delay(item: ProxyStatusItem) -> bool {
+    item.alive && item.delay_ms > 0
+}
+
+fn compare_delay_asc(a: ProxyStatusItem, b: ProxyStatusItem) -> Ordering {
+    let a_ok = is_ranked_delay(a)
+    let b_ok = is_ranked_delay(b)
+    if a_ok && !b_ok {
+        .Less
+    } else if !a_ok && b_ok {
+        .Greater
+    } else if a_ok && b_ok {
+        match a.delay_ms.cmp(b.delay_ms) {
+            .Equal => a.name.cmp(b.name),
+            ord => ord,
+        }
+    } else {
+        match a.name.cmp(b.name) {
+            .Equal => a.delay_ms.cmp(b.delay_ms),
+            ord => ord,
+        }
+    }
+}
+
+pub fn filter_alive(items: Vec<ProxyStatusItem>) -> Vec<ProxyStatusItem> {
+    let out: Vec<ProxyStatusItem> = []
+    for item in items {
+        if item.alive {
+            out.push(clone_item(item))
+        }
+    }
+    out
+}
+
+pub fn filter_by_name(items: Vec<ProxyStatusItem>, query: str) -> Vec<ProxyStatusItem> {
+    let needle = query.trim()
+    let out: Vec<ProxyStatusItem> = []
+    if needle.is_empty() {
+        for item in items {
+            out.push(clone_item(item))
+        }
+        return out
+    }
+    for item in items {
+        if item.name.contains(needle) {
+            out.push(clone_item(item))
+        }
+    }
+    out
+}
+
+pub fn sort_items(items: Vec<ProxyStatusItem>, mode: SortMode) -> Vec<ProxyStatusItem> {
+    let out: Vec<ProxyStatusItem> = []
+    for item in items {
+        out.push(clone_item(item))
+    }
+    match mode {
+        .Default => {}
+        .DelayAsc => {
+            out.sort_by { a, b => compare_delay_asc(a, b) }
+        }
+        .NameAsc => {
+            out.sort_by { a, b => a.name.cmp(b.name) }
+        }
+    }
+    out
+}
+
+pub fn fastest_alive(items: Vec<ProxyStatusItem>) -> Option<ProxyStatusItem> {
+    let best: Option<ProxyStatusItem> = .None
+    for item in items {
+        if !is_ranked_delay(item) {
+            continue
+        }
+        let replace = match best {
+            .None => true,
+            .Some(cur) => item.delay_ms < cur.delay_ms,
+        }
+        if replace {
+            best = .Some(clone_item(item))
+        }
+    }
+    best
+}
+
+pub fn count_alive(items: Vec<ProxyStatusItem>) -> u64 {
+    let count: u64 = 0
+    for item in items {
+        if item.alive {
+            count += 1
+        }
+    }
+    count
+}

@@ -1,0 +1,45 @@
+namespace daili_runtime_bundle_v2
+
+priv fn sample_sha256() -> str {
+    "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF"
+}
+
+test "runtime_bundle_v2 unit tests" {
+    assert !is_valid_port_range(0)
+    assert is_valid_port_range(7890)
+    assert !is_valid_port_range(65536)
+    assert is_hex_string(sample_sha256(), 64)
+    let blocked: Vec<u64> = [7890, 7891]
+    assert resolve_free_port(7890, blocked) == 7892
+    let m = BundleManifest { id: "d", core_version: "1.19.36", mode: .Rule, mixed_port: 7890, controller_port: 9090, tun_enabled: true, ipv6_enabled: false, checksum_hex: sample_sha256() }
+    assert validate_manifest(m.clone())
+    assert manifest_summary(m) == "bundle=d core=1.19.36 mode=rule mixed=7890 controller=9090 tun=on ipv6=off status=valid"
+}
+
+test "pbt valid port range" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p: u64 = random.pick(70000)
+    assert is_valid_port_range(p) == (p >= 1 && p <= 65535)
+}
+
+test "pbt resolve_free_port idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let pref: u64 = 1 + random.pick(65534)
+    let blocked: Vec<u64> = []
+    let i: u64 = 0
+    while i < random.pick(5) {
+        blocked.push(1 + random.pick(65534))
+        i += 1
+    }
+    let first = resolve_free_port(pref, blocked.clone())
+    if first != 0 {
+        assert resolve_free_port(first, blocked) == first
+    }
+}
+
+test "pbt validate_manifest rejects colliding ports" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let port: u64 = 1 + random.pick(65534)
+    let m = BundleManifest { id: "p", core_version: "1.19.36", mode: .Script, mixed_port: port, controller_port: port, tun_enabled: false, ipv6_enabled: false, checksum_hex: sample_sha256() }
+    assert !validate_manifest(m)
+}

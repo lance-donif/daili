@@ -1,0 +1,41 @@
+namespace daili_ipc_router
+
+test "ipc_router unit tests" {
+    assert classify_command("get_clash_info") == .Config
+    assert classify_command("enhance_profiles") == .Profile
+    assert classify_command("proxy_delay_test") == .Proxy
+    assert classify_command("list_webdav_backup") == .Backup
+    assert classify_command("restart_core") == .CoreService
+    assert resolve_route("unknown_cmd").domain == .Unknown
+    assert !is_mutating_command("get_clash_info")
+    assert is_mutating_command("patch_verge_config")
+    assert all_core_routes().len() == 54
+}
+
+test "pbt resolve_route matches policy" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let routes = all_core_routes()
+    let picked = routes[random.pick(routes.len()) % routes.len()].clone()
+    let resolved = resolve_route(picked.name.clone())
+    assert resolved.domain == classify_command(picked.name)
+    assert resolved.requires_blood == domain_requires_blood(resolved.domain)
+    assert resolved.requires_os_shell == domain_requires_os_shell(resolved.domain)
+}
+
+test "pbt read-only prefixes non-mutating" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p = match random.pick(3) {
+        0 => "get_"
+        1 => "list_"
+        _ => "read_"
+    }
+    let id = random.pick(1000)
+    assert !is_mutating_command("${p}cmd_${id}")
+}
+
+test "pbt unknown commands need no capabilities" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let id = random.pick(10000)
+    let r = resolve_route("unregistered_${id}")
+    assert r.domain == .Unknown && !r.requires_blood && !r.requires_os_shell
+}

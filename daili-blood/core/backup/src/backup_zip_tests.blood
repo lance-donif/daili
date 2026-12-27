@@ -1,0 +1,38 @@
+namespace daili_backup
+
+test "crc32_ieee matches standard 123456789 vector" {
+    let v = crc32_ieee(str_to_bytes("123456789"))
+    // Known IEEE CRC-32("123456789") = 0xCBF43926 = 3421780262
+    assert v == 3421780262
+}
+
+test "build_clash_backup_zip emits valid PKZIP signatures and layout" {
+    let zip = build_clash_backup_zip("example.yaml", "proxies: []\n", "items: []\n")
+    // Local file header magic: 'P' 'K' 0x03 0x04
+    assert zip.len() > 22
+    assert zip[0] == 80
+    assert zip[1] == 75
+    assert zip[2] == 3
+    assert zip[3] == 4
+    // End of central directory magic at tail-22: 'P' 'K' 0x05 0x06
+    let eocd = zip.len() - 22
+    assert zip[eocd] == 80
+    assert zip[eocd + 1] == 75
+    assert zip[eocd + 2] == 5
+    assert zip[eocd + 3] == 6
+    // Entry count in EOCD (offset +10, little-endian) == 3
+    assert zip[eocd + 10] == 3
+    assert zip[eocd + 11] == 0
+}
+
+test "prop: crc32_ieee is deterministic for any byte sequence" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.pick(32)
+    let buf: Vec<u8> = []
+    let i = 0
+    while i < n {
+        buf.push(random.pick(256).to_u8())
+        i = i + 1
+    }
+    assert crc32_ieee(buf.clone()) == crc32_ieee(buf)
+}

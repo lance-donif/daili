@@ -1,0 +1,109 @@
+namespace daili_webdav_backup
+
+@derive(Eq, Show)
+pub struct WebDavConfig {
+    pub url: str
+    pub username: str
+    pub has_password: bool
+    pub retention_count: u64
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_prefix(s: str, p: str) -> bool {
+    if s.len() < p.len() { return false }
+    let i: u64 = 0
+    while i < p.len() {
+        if s.byte(i) != p.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn has_suffix(s: str, p: str) -> bool {
+    if s.len() < p.len() { return false }
+    let off: u64 = s.len() - p.len()
+    let i: u64 = 0
+    while i < p.len() {
+        if s.byte(off + i) != p.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn has_byte(s: str, target: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn has_dotdot(s: str) -> bool {
+    if s.len() < 2 { return false }
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == 46 && s.byte(i + 1) == 46 { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn is_valid_webdav_url(url: str) -> bool {
+    let t = trim_ascii(url)
+    let scheme_len: u64 = if has_prefix(t.clone(), "https://") {
+        8
+    } else if has_prefix(t.clone(), "http://") {
+        7
+    } else {
+        return false
+    }
+    if t.len() <= scheme_len || has_byte(t.clone(), 32) {
+        return false
+    }
+    let first: u8 = t.byte(scheme_len)
+    first != 47 && first != 58 && first != 63 && first != 35
+}
+
+pub fn is_valid_backup_filename(name: str) -> bool {
+    let t = trim_ascii(name)
+    if name.len() <= 4 || t.len() <= 4 {
+        return false
+    }
+    has_suffix(name.clone(), ".zip") && !has_byte(name.clone(), 47) && !has_byte(name.clone(), 92) && !has_dotdot(name)
+}
+
+pub fn format_backup_filename(prefix: str, ts_unix: u64) -> str {
+    let clean = trim_ascii(prefix)
+    if clean.len() == 0 {
+        "backup-${ts_unix}.zip"
+    } else {
+        "${clean}-${ts_unix}.zip"
+    }
+}
+
+pub fn plan_prune_count(total_files: u64, keep: u64) -> u64 {
+    if total_files > keep { total_files - keep } else { 0 }
+}
+
+pub fn is_config_ready(cfg: WebDavConfig) -> bool {
+    is_valid_webdav_url(cfg.url.clone()) && trim_ascii(cfg.username.clone()).len() > 0 && cfg.has_password && cfg.retention_count > 0
+}

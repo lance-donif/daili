@@ -1,0 +1,106 @@
+namespace daili_tray_hotkey
+
+@derive(Eq, Show)
+pub struct TrayState {
+    pub sys_proxy: bool
+    pub tun_mode: bool
+    pub mode: str
+    pub profile_name: str
+    pub lightweight: bool
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && is_ws_byte(s.byte(start)) { start += 1 }
+    let end: u64 = n
+    while end > start && is_ws_byte(s.byte(end - 1)) { end -= 1 }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn build_tray_tooltip(st: TrayState) -> str {
+    let p = if st.sys_proxy { "on" } else { "off" }
+    let t = if st.tun_mode { "on" } else { "off" }
+    let l = if st.lightweight { "on" } else { "off" }
+    let mt = trim_ascii(st.mode.clone())
+    let pt = trim_ascii(st.profile_name.clone())
+    let ml = if mt.len() == 0 { "rule" } else { mt }
+    let pl = if pt.len() == 0 { "none" } else { pt }
+    "DaiLi | Mode: ${ml} | SysProxy: ${p} | TUN: ${t} | Profile: ${pl} | Lightweight: ${l}"
+}
+
+pub fn normalize_hotkey(raw: str) -> str {
+    let t = trim_ascii(raw)
+    let out = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b == 43 {
+            let ps = trim_ascii(part.to_str() ?? "")
+            let j: u64 = 0
+            while j < ps.len() { out.push_byte(ps.byte(j)); j += 1 }
+            out.push_byte(43)
+            part = std.bytes.Bytes.new()
+        } else {
+            let lb: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+            part.push_byte(lb)
+        }
+        i += 1
+    }
+    let tail = trim_ascii(part.to_str() ?? "")
+    let k: u64 = 0
+    while k < tail.len() { out.push_byte(tail.byte(k)); k += 1 }
+    out.to_str() ?? ""
+}
+
+pub fn is_valid_hotkey(norm: str) -> bool {
+    let i: u64 = 0
+    while i < norm.len() {
+        let b: u8 = norm.byte(i)
+        if b != 43 && !is_ws_byte(b) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn find_duplicate_hotkeys(keys: Vec<str>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let dups: Vec<str> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        let norm = normalize_hotkey(keys[i].clone())
+        if is_valid_hotkey(norm.clone()) {
+            if contains_str(seen.clone(), norm.clone()) {
+                if !contains_str(dups.clone(), norm.clone()) {
+                    dups.push(norm)
+                }
+            } else {
+                seen.push(norm)
+            }
+        }
+        i += 1
+    }
+    dups
+}

@@ -1,0 +1,91 @@
+namespace daili_draft
+
+@derive(Eq, Show)
+pub enum DraftError {
+    NoPendingDraft
+    RevisionConflict
+}
+
+@derive(Eq, Show)
+pub struct DraftBox {
+    pub committed: str
+    pub committed_rev: u64
+    pub draft: Option<str>
+    pub draft_base_rev: u64
+}
+
+pub fn new_box(initial: str) -> DraftBox {
+    DraftBox {
+        committed: initial.clone()
+        committed_rev: 0
+        draft: .None
+        draft_base_rev: 0
+    }
+}
+
+pub fn latest(b: DraftBox) -> str {
+    match b.draft {
+        .Some(next) => next.clone()
+        .None => b.committed.clone()
+    }
+}
+
+pub fn has_draft(b: DraftBox) -> bool {
+    match b.draft {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn edit_draft(b: DraftBox, next: str) -> DraftBox {
+    DraftBox {
+        committed: b.committed.clone()
+        committed_rev: b.committed_rev
+        draft: .Some(next.clone())
+        draft_base_rev: b.committed_rev
+    }
+}
+
+pub fn apply_draft(b: DraftBox) -> DraftBox fails { DraftError } {
+    match b.draft {
+        .Some(next) => {
+            if b.draft_base_rev != b.committed_rev {
+                fail DraftError.RevisionConflict
+            }
+            let next_rev: u64 = b.committed_rev + 1
+            DraftBox {
+                committed: next.clone()
+                committed_rev: next_rev
+                draft: .None
+                draft_base_rev: next_rev
+            }
+        }
+        .None => fail DraftError.NoPendingDraft
+    }
+}
+
+pub fn apply_draft_cas(b: DraftBox, expected_rev: u64) -> DraftBox fails { DraftError } {
+    if b.committed_rev != expected_rev {
+        fail DraftError.RevisionConflict
+    }
+    apply_draft(b)?
+}
+
+pub fn discard_draft(b: DraftBox) -> DraftBox {
+    DraftBox {
+        committed: b.committed.clone()
+        committed_rev: b.committed_rev
+        draft: .None
+        draft_base_rev: b.committed_rev
+    }
+}
+
+pub fn replace_committed(b: DraftBox, next: str) -> DraftBox {
+    let next_rev: u64 = b.committed_rev + 1
+    DraftBox {
+        committed: next.clone()
+        committed_rev: next_rev
+        draft: .None
+        draft_base_rev: next_rev
+    }
+}

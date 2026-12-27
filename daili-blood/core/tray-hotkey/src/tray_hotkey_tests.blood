@@ -1,0 +1,44 @@
+namespace daili_tray_hotkey
+
+test "tray_hotkey unit tests" {
+    let st = TrayState { sys_proxy: true, tun_mode: false, mode: "global", profile_name: "work", lightweight: true }
+    assert build_tray_tooltip(st) == "DaiLi | Mode: global | SysProxy: on | TUN: off | Profile: work | Lightweight: on"
+    assert normalize_hotkey("  Ctrl + Shift + A  ") == "ctrl+shift+a"
+    assert !is_valid_hotkey(" + + ")
+    assert is_valid_hotkey("ctrl+a")
+    let keys: Vec<str> = ["  Ctrl + Shift + A ", "ctrl+shift+a", "Alt+K", " + "]
+    let dups = find_duplicate_hotkeys(keys)
+    assert dups.len() == 1 && dups[0] == "ctrl+shift+a"
+}
+
+test "pbt normalize_hotkey idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = match random.pick(4) {
+        0 => "  Ctrl + A  "
+        1 => "ALT + Shift + F1"
+        2 => "   +   "
+        _ => "Super+K"
+    }
+    let once = normalize_hotkey(raw)
+    assert normalize_hotkey(once.clone()) == once
+}
+
+test "pbt no uppercase letters after normalize" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = if random.pick(2) == 0 { "CTRL+ALT+Z" } else { "Shift + M" }
+    let norm = normalize_hotkey(raw)
+    let i: u64 = 0
+    while i < norm.len() {
+        let b: u8 = norm.byte(i)
+        assert !(b >= 65 && b <= 90)
+        i += 1
+    }
+}
+
+test "pbt duplicate detection catches injected dup" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let extra = if random.pick(2) == 0 { "Alt+X" } else { "F12" }
+    let keys: Vec<str> = ["Ctrl + A", extra, "ctrl+a"]
+    let dups = find_duplicate_hotkeys(keys)
+    assert dups.len() == 1 && dups[0] == "ctrl+a"
+}

@@ -1,0 +1,79 @@
+namespace daili_i18n_v2
+
+priv fn contains_str(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "supported_locales has all 15 upstream locales" {
+    let locales: Vec<str> = supported_locales()
+    assert locales.len() == 15
+    assert locales[0] == "ar"
+    assert locales[6] == "jp"
+    assert locales[13] == "zh"
+    assert locales[14] == "zhtw"
+}
+
+test "locale_alias and resolve_supported_language" {
+    assert locale_alias("ja-jp") == .Some("jp")
+    assert locale_alias("zh-hans") == .Some("zh")
+    assert locale_alias("zh-hk") == .Some("zhtw")
+    assert locale_alias("fr") == .None
+    assert resolve_supported_language("ja_JP") == .Some("jp")
+    assert resolve_supported_language("zh_Hant_HK") == .Some("zhtw")
+    assert resolve_supported_language("  tr_TR  ") == .Some("tr")
+    assert resolve_supported_language("xx-YY") == .None
+    assert current_language("fr-FR") == "zh"
+}
+
+test "format_template and translate" {
+    assert format_template("Switched to {mode}.", "mode", "Rule") == "Switched to Rule."
+    assert format_template("{a}-{a}", "a", "x") == "x-x"
+    assert translate("zh", "tray.dashboard") == "仪表板"
+    assert translate("en", "tray.dashboard") == "Dashboard"
+    assert translate("zhtw", "tray.exit") == "離開"
+    assert translate("jp", "tray.exit") == "終了"
+    assert translate("en", "nonexistent.custom.key") == "nonexistent.custom.key"
+}
+
+test "pbt resolve_supported_language is idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let locales: Vec<str> = supported_locales()
+    let base: str = locales[random.pick(locales.len())].clone()
+    let suffix: str = match random.pick(4) {
+        0 => ""
+        1 => "_US"
+        2 => "-Extra-Subtag"
+        _ => "  "
+    }
+    let raw: str = "${base}${suffix}"
+    match resolve_supported_language(raw) {
+        .Some(resolved) => {
+            assert contains_str(locales, resolved.clone())
+            assert resolve_supported_language(resolved.clone()) == .Some(resolved)
+        }
+        .None => assert false
+    }
+}
+
+test "pbt current_language always yields a supported fixed point" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let locales: Vec<str> = supported_locales()
+    let tag: str = match random.pick(6) {
+        0 => "ZH_CN"
+        1 => "ja-JP-extra"
+        2 => "fr_FR"
+        3 => "EN_GB"
+        4 => "vi_VN"
+        _ => ""
+    }
+    let resolved: str = current_language(tag)
+    assert contains_str(locales, resolved.clone())
+    assert current_language(resolved.clone()) == resolved
+}

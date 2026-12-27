@@ -1,0 +1,34 @@
+namespace daili_core_lifecycle
+
+test "core_lifecycle unit tests" {
+    assert is_allowed_binary("mihomo") && is_allowed_binary("xray")
+    assert !is_allowed_binary("../mihomo")
+    let s1 = transition_start(initial_state("verge-mihomo"), .Service)
+    let s2 = transition_fail(s1, "timeout")
+    assert can_fallback_to_sidecar(s2.clone())
+    assert next_restart_backoff_ms(0) == 1000
+    assert next_restart_backoff_ms(5) == 30000
+    assert transition_stop(s2).backend == .Stopped
+}
+
+test "pbt backoff bounded and monotonic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n: u64 = random.pick(100)
+    let b0 = next_restart_backoff_ms(n)
+    let b1 = next_restart_backoff_ms(n + 1)
+    assert b0 >= 1000 && b0 <= 30000 && b0 <= b1
+}
+
+test "pbt disallowed binary never starts" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bin = if random.pick(2) == 0 { "evil" } else { "../mihomo" }
+    let s = transition_start(initial_state(bin), .Service)
+    assert s.backend == .Stopped && s.health == .Failed
+}
+
+test "pbt stop resets backend and health" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let s = CoreState { backend: .Service, health: .Failed, restart_count: random.pick(20), last_error: "e", binary_name: "mihomo" }
+    let stopped = transition_stop(s.clone())
+    assert stopped.backend == .Stopped && stopped.health == .Idle && stopped.restart_count == s.restart_count
+}

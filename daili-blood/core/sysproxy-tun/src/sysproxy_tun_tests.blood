@@ -1,0 +1,52 @@
+namespace daili_sysproxy_tun
+
+test "sysproxy_tun unit tests" {
+    assert !validate_tun_mtu(1279) && validate_tun_mtu(1280) && validate_tun_mtu(9000) && !validate_tun_mtu(9001)
+    let g0 = GuardState { enabled: true, consecutive_failures: 0, max_failures: 2, duration_sec: 30 }
+    let g1 = record_guard_result(g0, false)
+    assert g1.enabled && g1.consecutive_failures == 1
+    let g2 = record_guard_result(g1, false)
+    assert !g2.enabled && g2.consecutive_failures == 2
+    let d: Vec<str> = ["localhost", "  ", "127.*"]
+    let c: Vec<str> = [" 127.* ", "corp.local"]
+    let m = merge_bypass_list(d, c)
+    assert m.len() == 3 && m[0] == "localhost" && m[2] == "corp.local"
+}
+
+test "pbt validate_tun_mtu exact interval" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let mtu: u64 = random.pick(12000)
+    assert validate_tun_mtu(mtu) == (mtu >= 1280 && mtu <= 9000)
+}
+
+test "pbt guard trips at max_failures" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let max_f: u64 = random.pick(6) + 1
+    let g = GuardState { enabled: true, consecutive_failures: 0, max_failures: max_f, duration_sec: 30 }
+    let i: u64 = 0
+    while i < max_f + 2 {
+        g = record_guard_result(g, false)
+        i += 1
+    }
+    assert !g.enabled && g.consecutive_failures == max_f
+}
+
+test "pbt merge_bypass_list idempotent and unique" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a: Vec<str> = []
+    let i: u64 = 0
+    while i < random.pick(6) {
+        let s = match random.pick(4) {
+            0 => "localhost"
+            1 => "127.*"
+            2 => "  "
+            _ => "10.*"
+        }
+        a.push(s)
+        i += 1
+    }
+    let empty: Vec<str> = []
+    let once = merge_bypass_list(a, empty.clone())
+    let twice = merge_bypass_list(once.clone(), empty)
+    assert once.len() == twice.len()
+}

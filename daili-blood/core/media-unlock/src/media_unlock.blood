@@ -1,0 +1,136 @@
+namespace daili_media_unlock
+
+@derive(Copy, Eq, Show)
+pub enum MediaPlatform {
+    Netflix
+    YouTube
+    DisneyPlus
+    ChatGpt
+    Claude
+    Spotify
+    Bilibili
+    TikTok
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnlockStatus {
+    Yes
+    No
+    Failed
+    Pending
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct UnlockResult {
+    pub platform: MediaPlatform
+    pub status: UnlockStatus
+    pub region_code: str
+    pub http_status: u64
+}
+
+pub fn platform_name(p: MediaPlatform) -> str {
+    match p {
+        .Netflix => "Netflix"
+        .YouTube => "YouTube"
+        .DisneyPlus => "Disney+"
+        .ChatGpt => "ChatGPT"
+        .Claude => "Claude"
+        .Spotify => "Spotify"
+        .Bilibili => "Bilibili"
+        .TikTok => "TikTok"
+    }
+}
+
+pub fn classify_probe(p: MediaPlatform, status: u64, has_region: bool) -> UnlockStatus {
+    if status == 0 || status >= 500 {
+        return .Failed
+    }
+    if status == 403 || status == 451 {
+        return .No
+    }
+    if status >= 200 && status < 400 {
+        if has_region {
+            return .Yes
+        }
+        return match p {
+            .Claude => .Failed
+            _ => .Unknown
+        }
+    }
+    .Unknown
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn to_ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97 && b <= 122 {
+        b - 32
+    } else {
+        b
+    }
+}
+
+pub fn parse_trace_region(body: str) -> str {
+    let n: u64 = body.len()
+    let i: u64 = 0
+    while i < n {
+        let line_start: u64 = i
+        while i < n && body.byte(i) != 10 {
+            i += 1
+        }
+        let line_end: u64 = i
+        if i < n && body.byte(i) == 10 {
+            i += 1
+        }
+        let s: u64 = line_start
+        while s < line_end && is_ascii_ws(body.byte(s)) {
+            s += 1
+        }
+        let e: u64 = line_end
+        while e > s && is_ascii_ws(body.byte(e - 1)) {
+            e -= 1
+        }
+        if e - s >= 4 && body.byte(s) == 108 && body.byte(s + 1) == 111 && body.byte(s + 2) == 99 && body.byte(s + 3) == 61 {
+            let val_start: u64 = s + 4
+            while val_start < e && is_ascii_ws(body.byte(val_start)) {
+                val_start += 1
+            }
+            let out = std.bytes.Bytes.new()
+            let j: u64 = val_start
+            while j < e {
+                out.push_byte(to_ascii_upper_byte(body.byte(j)))
+                j += 1
+            }
+            return out.to_str() ?? ""
+        }
+    }
+    ""
+}
+
+pub fn all_default_items() -> Vec<UnlockResult> {
+    let items: Vec<UnlockResult> = []
+    items.push(UnlockResult { platform: .Netflix, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .YouTube, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .DisneyPlus, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .ChatGpt, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .Claude, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .Spotify, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .Bilibili, status: .Pending, region_code: "", http_status: 0 })
+    items.push(UnlockResult { platform: .TikTok, status: .Pending, region_code: "", http_status: 0 })
+    items
+}
+
+pub fn count_unlocked(items: Vec<UnlockResult>) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].status == .Yes {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}

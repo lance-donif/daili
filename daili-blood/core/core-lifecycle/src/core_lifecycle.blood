@@ -1,0 +1,73 @@
+namespace daili_core_lifecycle
+
+@derive(Copy, Eq, Show)
+pub enum CoreBackend {
+    Service
+    Sidecar
+    Stopped
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoreHealth {
+    Idle
+    Starting
+    Running
+    Degraded
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct CoreState {
+    pub backend: CoreBackend
+    pub health: CoreHealth
+    pub restart_count: u64
+    pub last_error: str
+    pub binary_name: str
+}
+
+pub fn initial_state(binary_name: str) -> CoreState {
+    CoreState { backend: .Stopped, health: .Idle, restart_count: 0, last_error: "", binary_name: binary_name.clone() }
+}
+
+pub fn is_allowed_binary(name: str) -> bool {
+    name == "verge-mihomo" || name == "verge-mihomo-alpha" || name == "mihomo" || name == "xray"
+}
+
+pub fn can_fallback_to_sidecar(st: CoreState) -> bool {
+    st.backend == .Service && (st.health == .Failed || st.health == .Degraded) && is_allowed_binary(st.binary_name.clone())
+}
+
+pub fn transition_stop(st: CoreState) -> CoreState {
+    CoreState { backend: .Stopped, health: .Idle, restart_count: st.restart_count, last_error: "", binary_name: st.binary_name.clone() }
+}
+
+pub fn transition_start(st: CoreState, backend: CoreBackend) -> CoreState {
+    if backend == .Stopped {
+        transition_stop(st)
+    } else if !is_allowed_binary(st.binary_name.clone()) {
+        CoreState { backend: .Stopped, health: .Failed, restart_count: st.restart_count, last_error: "disallowed binary", binary_name: st.binary_name.clone() }
+    } else {
+        CoreState { backend: backend, health: .Starting, restart_count: st.restart_count, last_error: "", binary_name: st.binary_name.clone() }
+    }
+}
+
+pub fn transition_fail(st: CoreState, err: str) -> CoreState {
+    CoreState { backend: st.backend, health: .Failed, restart_count: st.restart_count + 1, last_error: err.clone(), binary_name: st.binary_name.clone() }
+}
+
+pub fn next_restart_backoff_ms(restart_count: u64) -> u64 {
+    let cap_ms: u64 = 30000
+    if restart_count >= 5 {
+        return cap_ms
+    }
+    let delay: u64 = 1000
+    let i: u64 = 0
+    while i < restart_count {
+        delay = delay * 2
+        if delay >= cap_ms {
+            return cap_ms
+        }
+        i += 1
+    }
+    delay
+}

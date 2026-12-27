@@ -1,0 +1,65 @@
+namespace daili_task_v2
+
+priv fn pick_terminal_status(tag: u64) -> TaskStatus {
+    match tag {
+        0 => .Succeeded
+        1 => .Failed
+        _ => .Cancelled
+    }
+}
+
+test "task_v2 retry lifecycle" {
+    let r0 = TaskRecord { id: 1, key: "sync", status: .Pending, attempts: 0, max_attempts: 1, next_run_unix: 100 }
+    assert can_start(r0.clone(), 100)
+    let r1 = transition_start(r0)
+    assert r1.status == .Running && r1.attempts == 1
+    let r2 = transition_complete(r1, false, 100, 15)
+    assert r2.status == .Pending && r2.next_run_unix == 115
+    let r3 = transition_start(r2)
+    let r4 = transition_complete(r3, false, 115, 30)
+    assert r4.status == .Failed && r4.attempts == 2
+}
+
+test "pbt terminal states stay terminal" (seed: u64, mut random: std.Tape) {
+    let term = pick_terminal_status(random.pick(3))
+    let rec = TaskRecord { id: seed, key: "t", status: term, attempts: random.pick(10), max_attempts: random.pick(10), next_run_unix: 10 }
+    assert !can_start(rec.clone(), 100)
+    assert transition_start(rec.clone()).status == term
+    assert transition_complete(rec.clone(), random.pick(2) == 1, 100, 10).status == term
+    assert transition_cancel(rec).status == term
+}
+
+test "pbt attempts never exceed max_attempts + 1" (seed: u64, mut random: std.Tape) {
+    let max_a: u64 = random.pick(8)
+    let now: u64 = 100
+    let rec = TaskRecord { id: seed, key: "r", status: .Pending, attempts: 0, max_attempts: max_a, next_run_unix: now }
+    let i: u64 = 0
+    while i < max_a + 4 {
+        if can_start(rec.clone(), now) {
+            rec = transition_start(rec)
+            rec = transition_complete(rec, false, now, 5)
+        }
+        assert rec.attempts <= max_a + 1
+        now += 5
+        i += 1
+    }
+    assert rec.status == .Failed
+}
+
+test "pbt dedupe_pending_keys unique" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let records: Vec<TaskRecord> = []
+    let n: u64 = random.pick(12)
+    let i: u64 = 0
+    while i < n {
+        let k: str = match random.pick(3) {
+            0 => "k0"
+            1 => "k1"
+            _ => "k2"
+        }
+        records.push(TaskRecord { id: i, key: k, status: .Pending, attempts: 0, max_attempts: 2, next_run_unix: 0 })
+        i += 1
+    }
+    let out = dedupe_pending_keys(records)
+    assert out.len() <= 3
+}

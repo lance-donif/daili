@@ -1,0 +1,41 @@
+// Exact pure-logic equivalent of upstream crates/clash-verge-limiter.
+namespace daili_limiter
+
+@derive(Copy, Eq, Show)
+pub struct LimiterState {
+    pub last_run_ms: u64,
+    pub period_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckResult {
+    pub allowed: bool,
+    pub state: LimiterState,
+}
+
+pub fn new_limiter(period_ms: u64) -> LimiterState {
+    LimiterState {
+        last_run_ms: 0,
+        period_ms: period_ms,
+    }
+}
+
+// Mirrors upstream Limiter::check:
+// denies when `now_ms >= last_run_ms && now_ms - last_run_ms < period_ms`,
+// otherwise admits and sets `last_run_ms = now_ms`.
+pub fn check(state: LimiterState, now_ms: u64) -> CheckResult {
+    if now_ms >= state.last_run_ms && (now_ms - state.last_run_ms) < state.period_ms {
+        CheckResult {
+            allowed: false,
+            state: state,
+        }
+    } else {
+        CheckResult {
+            allowed: true,
+            state: LimiterState {
+                last_run_ms: now_ms,
+                period_ms: state.period_ms,
+            },
+        }
+    }
+}

@@ -1,0 +1,144 @@
+namespace daili_enhance_engine
+
+@derive(Copy, Eq, Show)
+pub enum ScriptStage {
+    PreMerge
+    PostMerge
+    ScriptHook
+    Validate
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnhanceRule {
+    Append
+    Prepend
+    Delete
+    Override
+}
+
+@derive(Eq, Show)
+pub struct EnhanceOp {
+    pub stage: ScriptStage
+    pub rule: EnhanceRule
+    pub key: str
+    pub value: str
+}
+
+pub fn stage_rank(stage: ScriptStage) -> u64 {
+    match stage {
+        .PreMerge => 0
+        .PostMerge => 1
+        .ScriptHook => 2
+        .Validate => 3
+    }
+}
+
+pub fn clone_op(op: EnhanceOp) -> EnhanceOp {
+    EnhanceOp {
+        stage: op.stage
+        rule: op.rule
+        key: op.key.clone()
+        value: op.value.clone()
+    }
+}
+
+pub fn contains_bytes(haystack: str, needle: str) -> bool {
+    let h_len: u64 = haystack.len()
+    let n_len: u64 = needle.len()
+    if n_len == 0 {
+        return true
+    }
+    if n_len > h_len {
+        return false
+    }
+    let limit: u64 = h_len - n_len + 1
+    let i: u64 = 0
+    while i < limit {
+        let matched: bool = true
+        let j: u64 = 0
+        while j < n_len {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                j = n_len
+            } else {
+                j += 1
+            }
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_safe_script_source(src: str) -> bool {
+    let forbidden: Vec<str> = [
+        "eval(",
+        "require(",
+        "process.env",
+        "child_process",
+        "Function(",
+        "import(",
+        "execSync",
+        "spawn(",
+        "__proto__",
+    ]
+    let i: u64 = 0
+    while i < forbidden.len() {
+        if contains_bytes(src.clone(), forbidden[i].clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn apply_key_override(base_keys: Vec<str>, base_vals: Vec<str>, key: str, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found: bool = false
+    let i: u64 = 0
+    while i < base_vals.len() {
+        if i < base_keys.len() && base_keys[i] == key && !found {
+            out.push(value.clone())
+            found = true
+        } else {
+            out.push(base_vals[i].clone())
+        }
+        i += 1
+    }
+    if !found {
+        out.push(value.clone())
+    }
+    out
+}
+
+pub fn merge_pipeline_order(ops: Vec<EnhanceOp>) -> Vec<EnhanceOp> {
+    let out: Vec<EnhanceOp> = []
+    let rank: u64 = 0
+    while rank < 4 {
+        let i: u64 = 0
+        while i < ops.len() {
+            if stage_rank(ops[i].stage) == rank {
+                out.push(clone_op(ops[i].clone()))
+            }
+            i += 1
+        }
+        rank += 1
+    }
+    out
+}
+
+pub fn ops_equal(a: Vec<EnhanceOp>, b: Vec<EnhanceOp>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].stage != b[i].stage || a[i].rule != b[i].rule || a[i].key != b[i].key || a[i].value != b[i].value {
+            return false
+        }
+        i += 1
+    }
+    true
+}

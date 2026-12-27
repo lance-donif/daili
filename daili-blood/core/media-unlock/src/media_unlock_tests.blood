@@ -1,0 +1,67 @@
+namespace daili_media_unlock
+
+priv fn platform_from_index(idx: u64) -> MediaPlatform {
+    match idx % 8 {
+        0 => .Netflix
+        1 => .YouTube
+        2 => .DisneyPlus
+        3 => .ChatGpt
+        4 => .Claude
+        5 => .Spotify
+        6 => .Bilibili
+        _ => .TikTok
+    }
+}
+
+priv fn status_from_index(idx: u64) -> UnlockStatus {
+    match idx % 5 {
+        0 => .Yes
+        1 => .No
+        2 => .Failed
+        3 => .Pending
+        _ => .Unknown
+    }
+}
+
+test "media_unlock unit tests" {
+    assert platform_name(.Netflix) == "Netflix"
+    assert classify_probe(.Netflix, 200, true) == .Yes
+    assert classify_probe(.Claude, 200, false) == .Failed
+    assert classify_probe(.DisneyPlus, 403, true) == .No
+    assert parse_trace_region("fl=12\nh=claude.ai\nloc=us\n") == "US"
+    assert all_default_items().len() == 8
+}
+
+test "pbt classify_probe totality" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p = platform_from_index(random.pick(8))
+    let status: u64 = random.pick(600)
+    let has_region: bool = random.pick(2) == 1
+    let v = classify_probe(p, status, has_region)
+    assert v != .Pending
+    if status == 0 || status >= 500 {
+        assert v == .Failed
+    }
+    if status == 403 || status == 451 {
+        assert v == .No
+    }
+}
+
+test "pbt count_unlocked <= len" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n: u64 = random.pick(20)
+    let items: Vec<UnlockResult> = []
+    let expected: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let st = status_from_index(random.pick(5))
+        if st == .Yes {
+            expected += 1
+        }
+        items.push(UnlockResult { platform: platform_from_index(random.pick(8)), status: st, region_code: "", http_status: 200 })
+        i += 1
+    }
+    let unlocked = count_unlocked(items.clone())
+    assert unlocked <= items.len()
+    assert unlocked == expected
+}

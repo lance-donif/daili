@@ -1,0 +1,68 @@
+namespace daili_subscription_v2
+
+priv fn make_meta(url: str, interval_min: u64, last_updated: u64, auto_update: bool) -> SubMeta {
+    SubMeta {
+        url: url.clone()
+        update_interval_min: interval_min
+        last_updated_unix: last_updated
+        auto_update: auto_update
+        upload: 0
+        download: 0
+        total: 0
+        expire: 0
+    }
+}
+
+test "subscription_v2 unit tests" {
+    let m = make_meta("https://example.com/sub", 15, 1000, true)
+    assert !should_auto_update(m.clone(), 1899)
+    assert should_auto_update(m.clone(), 1900)
+    assert next_update_unix(m) == 1900
+    assert is_https_url("HTTPS://example.com/sub")
+    assert !is_https_url("http://example.com/sub")
+    assert redact_url_query("https://example.com/sub?token=abc") == "https://example.com/sub"
+}
+
+test "pbt next_update_unix matches formula" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let last: u64 = random.pick(1000000)
+    let interval: u64 = random.pick(10000)
+    let m_off = make_meta("https://example.com/sub", interval, last, false)
+    assert next_update_unix(m_off) == 0
+    let m_on = make_meta("https://example.com/sub", interval, last, true)
+    if interval == 0 {
+        assert next_update_unix(m_on) == 0
+    } else {
+        assert next_update_unix(m_on) == last + interval * 60
+    }
+}
+
+test "pbt should_auto_update exact boundary" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let last: u64 = random.pick(1000000)
+    let interval: u64 = random.pick(1000) + 1
+    let extra: u64 = random.pick(1000)
+    let m = make_meta("https://example.com/sub", interval, last, true)
+    let due: u64 = next_update_unix(m.clone())
+    assert !should_auto_update(m.clone(), due - 1)
+    assert should_auto_update(m.clone(), due)
+    assert should_auto_update(m, due + extra)
+}
+
+test "pbt redact_url_query strips question mark and is idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let url: str = match random.pick(4) {
+        0 => "https://a.com/s?tok=1"
+        1 => "https://a.com/s"
+        2 => "?secret=1"
+        _ => "a?b?c"
+    }
+    let redacted = redact_url_query(url.clone())
+    assert redacted.len() <= url.len()
+    let i: u64 = 0
+    while i < redacted.len() {
+        assert redacted.byte(i) != 63
+        i += 1
+    }
+    assert redact_url_query(redacted.clone()) == redacted
+}

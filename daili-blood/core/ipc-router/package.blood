@@ -1,0 +1,6 @@
+Package {
+    name: "daili_ipc_router"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

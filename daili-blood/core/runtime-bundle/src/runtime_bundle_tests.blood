@@ -1,0 +1,240 @@
+namespace daili_runtime_bundle
+
+priv fn sample_plan() -> PortPlan {
+    PortPlan {
+        mixed_port: 7897u64
+        socks_port: 7898u64
+        http_port: 7899u64
+        redir_port: 7892u64
+        tproxy_port: 7893u64
+        controller_port: 9097u64
+    }
+}
+
+priv fn draw_port_plan(mut t: std.Tape) -> PortPlan {
+    PortPlan {
+        mixed_port: t.pick(65536u64)
+        socks_port: t.pick(65536u64)
+        http_port: t.pick(65536u64)
+        redir_port: t.pick(65536u64)
+        tproxy_port: t.pick(65536u64)
+        controller_port: t.pick(65536u64)
+    }
+}
+
+priv fn error_code(b: RuntimeBundle) -> u64 {
+    try {
+        validate_bundle(b)?
+        0u64
+    } catch {
+        BundleError.InvalidPort => 1u64
+        BundleError.PortConflict => 2u64
+        BundleError.EmptyBundleId => 3u64
+        BundleError.EmptyCoreName => 4u64
+    }
+}
+
+test "is_valid_port boundaries" {
+    assert !is_valid_port(0u64)
+    assert is_valid_port(1u64)
+    assert is_valid_port(7897u64)
+    assert is_valid_port(65535u64)
+    assert !is_valid_port(65536u64)
+    assert !is_valid_port(18446744073709551615u64)
+}
+
+test "has_port_conflict detects duplicates and ignores zeros" {
+    let all_zero = PortPlan {
+        mixed_port: 0u64
+        socks_port: 0u64
+        http_port: 0u64
+        redir_port: 0u64
+        tproxy_port: 0u64
+        controller_port: 0u64
+    }
+    assert !has_port_conflict(all_zero)
+    assert !has_port_conflict(sample_plan())
+
+    let dup = PortPlan {
+        mixed_port: 7897u64
+        socks_port: 0u64
+        http_port: 7897u64
+        redir_port: 0u64
+        tproxy_port: 0u64
+        controller_port: 9097u64
+    }
+    assert has_port_conflict(dup)
+}
+
+test "validate_bundle accepts valid bundle and reports typed errors" {
+    let valid = RuntimeBundle {
+        id: "mihomo-stable"
+        core_name: "verge-mihomo"
+        version: "1.19.0"
+        ports: sample_plan()
+    }
+    assert error_code(valid) == 0u64
+
+    let empty_id = RuntimeBundle {
+        id: "   "
+        core_name: "verge-mihomo"
+        version: "1.19.0"
+        ports: sample_plan()
+    }
+    assert error_code(empty_id) == 3u64
+
+    let empty_core = RuntimeBundle {
+        id: "mihomo-stable"
+        core_name: ""
+        version: "1.19.0"
+        ports: sample_plan()
+    }
+    assert error_code(empty_core) == 4u64
+
+    let bad_port = RuntimeBundle {
+        id: "mihomo-stable"
+        core_name: "verge-mihomo"
+        version: "1.19.0"
+        ports: PortPlan {
+            mixed_port: 70000u64
+            socks_port: 0u64
+            http_port: 0u64
+            redir_port: 0u64
+            tproxy_port: 0u64
+            controller_port: 9097u64
+        }
+    }
+    assert error_code(bad_port) == 1u64
+
+    let conflict = RuntimeBundle {
+        id: "mihomo-stable"
+        core_name: "verge-mihomo"
+        version: "1.19.0"
+        ports: PortPlan {
+            mixed_port: 7897u64
+            socks_port: 7898u64
+            http_port: 7899u64
+            redir_port: 7892u64
+            tproxy_port: 7893u64
+            controller_port: 7897u64
+        }
+    }
+    assert error_code(conflict) == 2u64
+}
+
+test "classify_http_status examples" {
+    assert classify_http_status(200u64) == UnlockVerdict.Yes
+    assert classify_http_status(204u64) == UnlockVerdict.Yes
+    assert classify_http_status(403u64) == UnlockVerdict.No
+    assert classify_http_status(451u64) == UnlockVerdict.No
+    assert classify_http_status(0u64) == UnlockVerdict.Failed
+    assert classify_http_status(500u64) == UnlockVerdict.Failed
+    assert classify_http_status(503u64) == UnlockVerdict.Failed
+    assert classify_http_status(599u64) == UnlockVerdict.Failed
+    assert classify_http_status(301u64) == UnlockVerdict.Unknown
+    assert classify_http_status(404u64) == UnlockVerdict.Unknown
+    assert classify_http_status(499u64) == UnlockVerdict.Unknown
+    assert classify_http_status(600u64) == UnlockVerdict.Unknown
+}
+
+test "property: has_port_conflict is symmetric under field swaps and reversal" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let p = draw_port_plan(mut t)
+    let expected = has_port_conflict(p)
+
+    let reversed = PortPlan {
+        mixed_port: p.controller_port
+        socks_port: p.tproxy_port
+        http_port: p.redir_port
+        redir_port: p.http_port
+        tproxy_port: p.socks_port
+        controller_port: p.mixed_port
+    }
+    assert has_port_conflict(reversed) == expected
+
+    let swapped_adjacent = PortPlan {
+        mixed_port: p.socks_port
+        socks_port: p.mixed_port
+        http_port: p.redir_port
+        redir_port: p.http_port
+        tproxy_port: p.controller_port
+        controller_port: p.tproxy_port
+    }
+    assert has_port_conflict(swapped_adjacent) == expected
+
+    let rotated = PortPlan {
+        mixed_port: p.controller_port
+        socks_port: p.mixed_port
+        http_port: p.socks_port
+        redir_port: p.http_port
+        tproxy_port: p.redir_port
+        controller_port: p.tproxy_port
+    }
+    assert has_port_conflict(rotated) == expected
+}
+
+test "property: duplicate non-zero port always triggers has_port_conflict" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let port = t.pick(65535u64) + 1u64
+    let pair = t.pick(3u64)
+
+    let plan = if pair == 0u64 {
+        PortPlan {
+            mixed_port: port
+            socks_port: port
+            http_port: 0u64
+            redir_port: 0u64
+            tproxy_port: 0u64
+            controller_port: 0u64
+        }
+    } else if pair == 1u64 {
+        PortPlan {
+            mixed_port: 0u64
+            socks_port: 0u64
+            http_port: port
+            redir_port: 0u64
+            tproxy_port: 0u64
+            controller_port: port
+        }
+    } else {
+        PortPlan {
+            mixed_port: 0u64
+            socks_port: 0u64
+            http_port: 0u64
+            redir_port: port
+            tproxy_port: port
+            controller_port: 0u64
+        }
+    }
+    assert has_port_conflict(plan)
+}
+
+test "property: is_valid_port agrees with [1, 65535] bounds" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let p = t.pick(100000u64)
+    let in_bounds = p >= 1u64 && p <= 65535u64
+    assert is_valid_port(p) == in_bounds
+}
+
+test "property: classify_http_status is total and deterministic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let status = t.pick(700u64)
+    let v1 = classify_http_status(status)
+    let v2 = classify_http_status(status)
+    assert v1 == v2
+
+    let is_known_variant = match v1 {
+        UnlockVerdict.Yes => status == 200u64 || status == 204u64
+        UnlockVerdict.No => status == 403u64 || status == 451u64
+        UnlockVerdict.Failed => status == 0u64 || (status >= 500u64 && status <= 599u64)
+        UnlockVerdict.Unknown => {
+            status != 200u64
+                && status != 204u64
+                && status != 403u64
+                && status != 451u64
+                && status != 0u64
+                && !(status >= 500u64 && status <= 599u64)
+        }
+    }
+    assert is_known_variant
+}

@@ -1,0 +1,36 @@
+namespace daili_runtime_utils
+
+test "runtime_utils unit tests" {
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("  LocalHost  ")
+    assert is_loopback_host("[::1]")
+    assert !is_loopback_host("192.168.1.1")
+    assert authorize_controller_request("127.0.0.1", "", "")
+    assert !authorize_controller_request("10.0.0.5", "", "")
+    assert authorize_controller_request("10.0.0.5", "s", "s")
+    assert classify_embedded_path("/commands/ping") == .Allow
+    assert classify_embedded_path("/commands/reload") == .RequireAuth
+    assert classify_embedded_path("/other") == .Deny
+    assert !is_valid_singleton_port(1023) && is_valid_singleton_port(1024) && is_valid_singleton_port(65535)
+}
+
+test "pbt loopback allows empty secret while remote denies" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let lh = match random.pick(4) { 0 => "127.0.0.1", 1 => "LOCALHOST", 2 => "::1", _ => "[::1]" }
+    assert authorize_controller_request(lh, "", "")
+    let o: u64 = random.pick(254) + 1
+    assert !authorize_controller_request("192.168.1.${o}", "", "")
+}
+
+test "pbt non-empty secret requires exact match" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a: u64 = random.pick(1000)
+    let b: u64 = random.pick(1000)
+    assert authorize_controller_request("127.0.0.1", "k_${a}", "k_${b}") == (a == b)
+}
+
+test "pbt singleton port range invariant" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p: u64 = random.pick(70000)
+    assert is_valid_singleton_port(p) == (p >= 1024 && p <= 65535)
+}

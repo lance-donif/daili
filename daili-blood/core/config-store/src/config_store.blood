@@ -1,0 +1,126 @@
+namespace daili_config_store
+
+@derive(Copy, Eq, Show)
+pub enum VergeTheme {
+    System
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProxyMode {
+    Rule
+    Global
+    Direct
+}
+
+@derive(Eq, Show)
+pub struct VergeSettings {
+    pub theme: VergeTheme
+    pub language: str
+    pub enable_tun: bool
+    pub enable_sys_proxy: bool
+    pub enable_proxy_guard: bool
+    pub proxy_guard_duration_sec: u64
+    pub mixed_port: u64
+    pub socks_port: u64
+    pub http_port: u64
+    pub auto_launch: bool
+    pub silent_start: bool
+}
+
+pub fn default_verge_settings() -> VergeSettings {
+    VergeSettings {
+        theme: .System
+        language: "en"
+        enable_tun: false
+        enable_sys_proxy: false
+        enable_proxy_guard: false
+        proxy_guard_duration_sec: 30
+        mixed_port: 7897
+        socks_port: 7898
+        http_port: 7899
+        auto_launch: false
+        silent_start: false
+    }
+}
+
+priv fn is_valid_port(port: u64, allow_zero: bool) -> bool {
+    if allow_zero && port == 0 {
+        true
+    } else {
+        port >= 1 && port <= 65535
+    }
+}
+
+pub fn has_port_collision(s: VergeSettings) -> bool {
+    let ms = s.mixed_port != 0 && s.socks_port != 0 && s.mixed_port == s.socks_port
+    let mh = s.mixed_port != 0 && s.http_port != 0 && s.mixed_port == s.http_port
+    let sh = s.socks_port != 0 && s.http_port != 0 && s.socks_port == s.http_port
+    ms || mh || sh
+}
+
+priv fn is_blank(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_verge_settings(s: VergeSettings) -> Vec<str> {
+    let errs: Vec<str> = []
+    if is_blank(s.language.clone()) {
+        errs.push("language must not be empty")
+    }
+    if !is_valid_port(s.mixed_port, false) {
+        errs.push("mixed_port must be in 1..=65535")
+    }
+    if !is_valid_port(s.socks_port, true) {
+        errs.push("socks_port must be 0 or in 1..=65535")
+    }
+    if !is_valid_port(s.http_port, true) {
+        errs.push("http_port must be 0 or in 1..=65535")
+    }
+    if s.enable_proxy_guard && s.proxy_guard_duration_sec == 0 {
+        errs.push("proxy_guard_duration_sec must be >= 1")
+    }
+    if has_port_collision(s) {
+        errs.push("port collision detected")
+    }
+    errs
+}
+
+pub fn patch_port(s: VergeSettings, kind: str, port: u64) -> VergeSettings {
+    if kind == "mixed" && is_valid_port(port, false) {
+        VergeSettings {
+            theme: s.theme, language: s.language.clone(), enable_tun: s.enable_tun,
+            enable_sys_proxy: s.enable_sys_proxy, enable_proxy_guard: s.enable_proxy_guard,
+            proxy_guard_duration_sec: s.proxy_guard_duration_sec,
+            mixed_port: port, socks_port: s.socks_port, http_port: s.http_port,
+            auto_launch: s.auto_launch, silent_start: s.silent_start
+        }
+    } else if kind == "socks" && is_valid_port(port, true) {
+        VergeSettings {
+            theme: s.theme, language: s.language.clone(), enable_tun: s.enable_tun,
+            enable_sys_proxy: s.enable_sys_proxy, enable_proxy_guard: s.enable_proxy_guard,
+            proxy_guard_duration_sec: s.proxy_guard_duration_sec,
+            mixed_port: s.mixed_port, socks_port: port, http_port: s.http_port,
+            auto_launch: s.auto_launch, silent_start: s.silent_start
+        }
+    } else if kind == "http" && is_valid_port(port, true) {
+        VergeSettings {
+            theme: s.theme, language: s.language.clone(), enable_tun: s.enable_tun,
+            enable_sys_proxy: s.enable_sys_proxy, enable_proxy_guard: s.enable_proxy_guard,
+            proxy_guard_duration_sec: s.proxy_guard_duration_sec,
+            mixed_port: s.mixed_port, socks_port: s.socks_port, http_port: port,
+            auto_launch: s.auto_launch, silent_start: s.silent_start
+        }
+    } else {
+        s
+    }
+}

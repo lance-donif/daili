@@ -1,0 +1,196 @@
+namespace daili_i18n_v2
+
+pub fn supported_locales() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("ar")
+    out.push("de")
+    out.push("en")
+    out.push("es")
+    out.push("fa")
+    out.push("id")
+    out.push("jp")
+    out.push("ko")
+    out.push("pt")
+    out.push("ru")
+    out.push("tr")
+    out.push("tt")
+    out.push("vi")
+    out.push("zh")
+    out.push("zhtw")
+    out
+}
+
+pub fn locale_alias(tag: str) -> Option<str> {
+    match tag {
+        "ja" | "ja-jp" | "jp" => .Some("jp")
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "zh-my" | "zh-chs" => .Some("zh")
+        "zh-tw" | "zh-hk" | "zh-hant" | "zh-mo" | "zh-cht" => .Some("zhtw")
+        _ => .None
+    }
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn normalize_tag(tag: str) -> str {
+    let n: u64 = tag.len()
+    let start: u64 = 0
+    while start < n && is_ascii_whitespace(tag.byte(start)) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && is_ascii_whitespace(tag.byte(end - 1)) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let b: u8 = tag.byte(i)
+        if b == 95 {
+            out.push_byte(45)
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_supported_locale(tag: str) -> bool {
+    match tag {
+        "ar" | "de" | "en" | "es" | "fa" | "id" | "jp" | "ko" | "pt" | "ru" | "tr" | "tt" | "vi" | "zh" | "zhtw" => true
+        _ => false
+    }
+}
+
+priv fn last_hyphen_index(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 45 {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn slice_prefix(s: str, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < end && i < s.len() {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn resolve_supported_language(tag: str) -> Option<str> {
+    let candidate: str = normalize_tag(tag)
+    if candidate.len() == 0 {
+        return .None
+    }
+    let done: bool = false
+    let result: Option<str> = .None
+    while !done {
+        match locale_alias(candidate.clone()) {
+            .Some(mapped) => {
+                result = .Some(mapped.clone())
+                done = true
+            }
+            .None => {
+                if is_supported_locale(candidate.clone()) {
+                    result = .Some(candidate.clone())
+                    done = true
+                } else {
+                    match last_hyphen_index(candidate.clone()) {
+                        .Some(idx) => {
+                            if idx == 0 {
+                                done = true
+                            } else {
+                                candidate = slice_prefix(candidate.clone(), idx)
+                            }
+                        }
+                        .None => {
+                            done = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn current_language(opt_tag: str) -> str {
+    match resolve_supported_language(opt_tag) {
+        .Some(lang) => lang.clone()
+        .None => "zh"
+    }
+}
+
+priv fn matches_placeholder_at(tpl: str, pos: u64, key: str) -> bool {
+    let klen: u64 = key.len()
+    let tlen: u64 = tpl.len()
+    if pos + klen + 2 > tlen {
+        return false
+    }
+    if tpl.byte(pos) != 123 {
+        return false
+    }
+    if tpl.byte(pos + klen + 1) != 125 {
+        return false
+    }
+    let j: u64 = 0
+    while j < klen {
+        if tpl.byte(pos + 1 + j) != key.byte(j) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+pub fn format_template(tpl: str, key: str, val: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let tlen: u64 = tpl.len()
+    let klen: u64 = key.len()
+    let vlen: u64 = val.len()
+    let i: u64 = 0
+    while i < tlen {
+        if matches_placeholder_at(tpl.clone(), i, key.clone()) {
+            let j: u64 = 0
+            while j < vlen {
+                out.push_byte(val.byte(j))
+                j += 1
+            }
+            i += klen + 2
+        } else {
+            out.push_byte(tpl.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn translate(locale: str, key: str) -> str {
+    let lang: str = current_language(locale)
+    let hit: Option<str> = translate_locale(lang, key.clone())
+    match hit {
+        .Some(val) => val.clone()
+        .None => match translate_locale("zh", key.clone()) {
+            .Some(zh_val) => zh_val.clone()
+            .None => key.clone()
+        }
+    }
+}

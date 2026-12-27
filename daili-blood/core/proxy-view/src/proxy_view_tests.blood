@@ -1,0 +1,109 @@
+namespace daili_proxy_view
+
+fn sample_items() -> Vec<ProxyStatusItem> {
+    [
+        ProxyStatusItem { name: "hk-02", protocol: "ss", delay_ms: 120, alive: true },
+        ProxyStatusItem { name: "dead-node", protocol: "vmess", delay_ms: 15, alive: false },
+        ProxyStatusItem { name: "sg-01", protocol: "trojan", delay_ms: 0, alive: true },
+        ProxyStatusItem { name: "jp-01", protocol: "vless", delay_ms: 42, alive: true },
+    ]
+}
+
+test "count_alive and filter_alive handle dead nodes" {
+    let items = sample_items()
+    assert count_alive(items) == 3
+    let alive = filter_alive(items)
+    assert alive.len() == 3
+    for item in alive {
+        assert item.alive
+    }
+}
+
+test "filter_by_name matches substring and returns all for blank query" {
+    let items = sample_items()
+    assert filter_by_name(items, "").len() == items.len()
+    assert filter_by_name(items, "   ").len() == items.len()
+    let matched = filter_by_name(items, "jp-")
+    assert matched.len() == 1
+    assert matched[0].name == "jp-01"
+}
+
+test "sort_items DelayAsc puts dead and zero-delay nodes last" {
+    let items = sample_items()
+    let sorted = sort_items(items, .DelayAsc)
+    assert sorted.len() == 4
+    assert sorted[0].name == "jp-01"
+    assert sorted[1].name == "hk-02"
+    assert !is_ranked_delay(sorted[2])
+    assert !is_ranked_delay(sorted[3])
+}
+
+test "sort_items NameAsc sorts lexicographically" {
+    let items = sample_items()
+    let sorted = sort_items(items, .NameAsc)
+    assert sorted.len() == 4
+    assert sorted[0].name == "dead-node"
+    assert sorted[1].name == "hk-02"
+    assert sorted[2].name == "jp-01"
+    assert sorted[3].name == "sg-01"
+}
+
+test "fastest_alive ignores dead and zero-delay items" {
+    let items = sample_items()
+    let best = fastest_alive(items)
+    assert match best {
+        .Some(item) => item.name == "jp-01" && item.delay_ms == 42,
+        .None => false,
+    }
+    let empty: Vec<ProxyStatusItem> = []
+    assert fastest_alive(empty) is .None
+}
+
+test "property: count_alive <= len and matches filter_alive len" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(32)
+    let items: Vec<ProxyStatusItem> = []
+    for i in 0..n {
+        let alive = random.pick(1) == 1
+        let delay_ms = random.pick(500)
+        items.push(ProxyStatusItem {
+            name: "node-${i}",
+            protocol: "ss",
+            delay_ms: delay_ms,
+            alive: alive,
+        })
+    }
+    let alive_count = count_alive(items)
+    assert alive_count <= items.len()
+    assert filter_alive(items).len() == alive_count
+}
+
+test "property: sort_items preserves element count and DelayAsc ranks alive > 0 first" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(32)
+    let items: Vec<ProxyStatusItem> = []
+    for i in 0..n {
+        let alive = random.pick(1) == 1
+        let delay_ms = random.pick(500)
+        items.push(ProxyStatusItem {
+            name: "n-${i}",
+            protocol: "vless",
+            delay_ms: delay_ms,
+            alive: alive,
+        })
+    }
+    let by_default = sort_items(items, .Default)
+    let by_delay = sort_items(items, .DelayAsc)
+    let by_name = sort_items(items, .NameAsc)
+    assert by_default.len() == items.len()
+    assert by_delay.len() == items.len()
+    assert by_name.len() == items.len()
+
+    let seen_unranked = false
+    for item in by_delay {
+        let ranked = is_ranked_delay(item)
+        if seen_unranked {
+            assert !ranked
+        } else if !ranked {
+            seen_unranked = true
+        }
+    }
+}

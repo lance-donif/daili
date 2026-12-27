@@ -1,0 +1,84 @@
+namespace daili_enhance_engine
+
+priv fn stage_from_index(idx: u64) -> ScriptStage {
+    match idx % 4 {
+        0 => .PreMerge
+        1 => .PostMerge
+        2 => .ScriptHook
+        _ => .Validate
+    }
+}
+
+priv fn rule_from_index(idx: u64) -> EnhanceRule {
+    match idx % 4 {
+        0 => .Append
+        1 => .Prepend
+        2 => .Delete
+        _ => .Override
+    }
+}
+
+test "enhance_engine unit tests" {
+    assert is_safe_script_source("function main(config) { return config }")
+    assert !is_safe_script_source("eval('1+1')")
+    assert !is_safe_script_source("const fs = require('fs')")
+    assert !is_safe_script_source("process.env.SECRET")
+    assert !is_safe_script_source("child_process")
+    let keys: Vec<str> = ["mode", "port", "ipv6"]
+    let vals: Vec<str> = ["rule", "7890", "false"]
+    let updated = apply_key_override(keys.clone(), vals.clone(), "port", "7897")
+    assert updated.len() == 3 && updated[1] == "7897"
+    let appended = apply_key_override(keys, vals, "tun", "true")
+    assert appended.len() == 4 && appended[3] == "true"
+}
+
+test "pbt merge_pipeline_order non-decreasing and idempotent" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let count: u64 = tape.pick(16)
+    let ops: Vec<EnhanceOp> = []
+    let i: u64 = 0
+    while i < count {
+        ops.push(EnhanceOp { stage: stage_from_index(tape.pick(8)), rule: rule_from_index(tape.pick(8)), key: "k_${i}", value: "v_${i}" })
+        i += 1
+    }
+    let once = merge_pipeline_order(ops.clone())
+    assert once.len() == ops.len()
+    let j: u64 = 1
+    while j < once.len() {
+        assert stage_rank(once[j - 1].stage) <= stage_rank(once[j].stage)
+        j += 1
+    }
+    let twice = merge_pipeline_order(once.clone())
+    assert ops_equal(once, twice)
+}
+
+test "pbt apply_key_override length invariant" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let count: u64 = tape.pick(12)
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        keys.push("k_${i}")
+        vals.push("v_${i}")
+        i += 1
+    }
+    let target: u64 = tape.pick(16)
+    let out = apply_key_override(keys, vals, "k_${target}", "new")
+    if target < count {
+        assert out.len() == count && out[target] == "new"
+    } else {
+        assert out.len() == count + 1 && out[count] == "new"
+    }
+}
+
+test "pbt is_safe_script_source rejects dangerous token" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let tok: str = match tape.pick(4) {
+        0 => "eval("
+        1 => "require("
+        2 => "process.env"
+        _ => "child_process"
+    }
+    assert !is_safe_script_source("prefix ${tok} suffix")
+}

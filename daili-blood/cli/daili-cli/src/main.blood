@@ -15,7 +15,7 @@ fn err_out(msg: str, code: u8) -> CliOutput {
 }
 
 pub fn usage_text() -> str {
-    "Usage: daili-cli <command> [args...]\n\nCommands:\n  help | --help | -h                                       Show this usage summary\n  self-check                                               Run end-to-end core module self-check\n  route <rule|global|direct> <host> <port>                 Print routing decision (DIRECT/PROXY/REJECT)\n  fake-ip <slot>                                           Print allocated 198.18.x.x fake IP\n  check-legacy <text>                                      Check for forbidden allowInsecure legacy field\n  ipc <windows|linux> <action>                             Print IPC endpoint and JSON request\n                                                           Actions: version, configs, mode-global,\n                                                                    mode-rule, mode-direct, close-all\n  backoff <attempt> <base_ms> <max_ms>                     Print retry backoff delay in ms\n  prune <total> <max_keep>                                 Print number of snapshots to prune"
+    "Usage: daili-cli <command> [args...]\n\nCommands:\n  help | --help | -h                                       Show this usage summary\n  self-check                                               Run end-to-end core module self-check\n  route <rule|global|direct> <host> <port>                 Print routing decision (DIRECT/PROXY/REJECT)\n  fake-ip <slot>                                           Print allocated 198.18.x.x fake IP\n  check-legacy <text>                                      Check for forbidden allowInsecure legacy field\n  ipc <windows|linux> <action>                             Print IPC endpoint and JSON request\n  backoff <attempt> <base_ms> <max_ms>                     Print retry backoff delay in ms\n  prune <total> <max_keep>                                 Print number of snapshots to prune\n  limiter <last_ms> <period_ms> <now_ms>                   Check rate limiter (ALLOW|DENY <next_ms>)\n  i18n-resolve <tag>                                       Resolve locale tag to supported upstream locale\n  i18n-t <locale> <key>                                    Translate core key for locale\n  log-rotate <current_bytes> <max_bytes>                   Check whether log file should rotate\n  ipc-route <cmd>                                          Classify frontend IPC command domain and policy\n  check-script <source>                                    Validate profile script safety\n  path-safe <name>                                         Validate relative filename against traversal\n  uptime <seconds>                                         Format uptime seconds as HH:MM:SS\n  core-backoff <restart_count>                             Print core restart backoff delay in ms\n  core-allow <binary>                                      Validate allowed proxy core binary name\n  tun-mtu <mtu>                                            Validate TUN MTU range (1280..=9000)\n  webdav-url <url>                                         Validate WebDAV endpoint URL\n  webdav-name <filename>                                   Validate WebDAV backup zip filename\n  hotkey-norm <raw>                                        Normalize global hotkey string\n  auth-check <host> <expected_secret> <provided_secret>    Check controller auth policy\n  route-path <path>                                        Classify embedded server route policy\n  render-mode <mode>                                       Normalize Clash mode (rule|global|direct)\n  sub-redact <url>                                         Redact query string from subscription URL"
 }
 
 pub fn build_demo_config() -> daili_types.ClientConfig {
@@ -79,7 +79,9 @@ pub fn run_self_check() -> str {
     let linux_sock = daili_proxy_ipc.default_ipc_endpoint(.Linux)
     let retry_ms = daili_observability.backoff_delay_ms(3, 100, 1000)
     let prune = daili_backup.should_prune(5, 3)
-    "daili-cli ok version=${enhanced.version} proxy=$act_proxy reject=$act_reject direct=$act_direct fake_ip=$fake_ip win_pipe=$win_pipe linux_sock=$linux_sock retry_ms=$retry_ms prune=$prune"
+    let lang = daili_i18n_v2.current_language("zh_CN")
+    let ipc_cnt = daili_ipc_router.all_core_routes().len()
+    "daili-cli ok version=${enhanced.version} proxy=$act_proxy reject=$act_reject direct=$act_direct fake_ip=$fake_ip win_pipe=$win_pipe linux_sock=$linux_sock retry_ms=$retry_ms prune=$prune lang=$lang ipc_routes=$ipc_cnt"
 }
 
 fn parse_u64_arg(raw: str) -> Option<u64> {
@@ -116,6 +118,21 @@ fn build_ipc_request(action: str) -> Option<daili_proxy_ipc.IpcRequest> {
         "mode-direct" => .Some(daili_proxy_ipc.req_set_mode(.Direct)),
         "close-all" => .Some(daili_proxy_ipc.req_close_all_connections()),
         _ => .None,
+    }
+}
+
+fn domain_label(d: daili_ipc_router.CmdDomain) -> str {
+    match d {
+        .Config => "config",
+        .Profile => "profile",
+        .Proxy => "proxy",
+        .Backup => "backup",
+        .Logging => "logging",
+        .MediaUnlock => "media_unlock",
+        .UiNotice => "ui_notice",
+        .CoreService => "core_service",
+        .SystemUpdater => "system_updater",
+        .Unknown => "unknown",
     }
 }
 
@@ -166,7 +183,7 @@ fn handle_ipc(args: [str]) -> CliOutput {
         return err_out("invalid platform '${args[1]}': expected windows or linux", 2)
     }
     let .Some(req) = build_ipc_request(args[2]) else {
-        return err_out("invalid ipc action '${args[2]}': expected version, configs, mode-global, mode-rule, mode-direct, or close-all", 2)
+        return err_out("invalid ipc action '${args[2]}'", 2)
     }
     let endpoint = daili_proxy_ipc.default_ipc_endpoint(platform)
     let req_json = std.json.encode(req)
@@ -177,15 +194,9 @@ fn handle_backoff(args: [str]) -> CliOutput {
     if args.len() != 4 {
         return err_out("usage: daili-cli backoff <attempt> <base_ms> <max_ms>", 2)
     }
-    let .Some(attempt) = parse_u64_arg(args[1]) else {
-        return err_out("invalid attempt '${args[1]}': expected unsigned integer", 2)
-    }
-    let .Some(base_ms) = parse_u64_arg(args[2]) else {
-        return err_out("invalid base_ms '${args[2]}': expected unsigned integer", 2)
-    }
-    let .Some(max_ms) = parse_u64_arg(args[3]) else {
-        return err_out("invalid max_ms '${args[3]}': expected unsigned integer", 2)
-    }
+    let .Some(attempt) = parse_u64_arg(args[1]) else { return err_out("invalid attempt", 2) }
+    let .Some(base_ms) = parse_u64_arg(args[2]) else { return err_out("invalid base_ms", 2) }
+    let .Some(max_ms) = parse_u64_arg(args[3]) else { return err_out("invalid max_ms", 2) }
     let delay = daili_observability.backoff_delay_ms(attempt, base_ms, max_ms)
     ok_out("$delay")
 }
@@ -194,14 +205,186 @@ fn handle_prune(args: [str]) -> CliOutput {
     if args.len() != 3 {
         return err_out("usage: daili-cli prune <total> <max_keep>", 2)
     }
-    let .Some(total) = parse_u64_arg(args[1]) else {
-        return err_out("invalid total '${args[1]}': expected unsigned integer", 2)
-    }
-    let .Some(max_keep) = parse_u64_arg(args[2]) else {
-        return err_out("invalid max_keep '${args[2]}': expected unsigned integer", 2)
-    }
+    let .Some(total) = parse_u64_arg(args[1]) else { return err_out("invalid total", 2) }
+    let .Some(max_keep) = parse_u64_arg(args[2]) else { return err_out("invalid max_keep", 2) }
     let count = daili_backup.should_prune(total, max_keep)
     ok_out("$count")
+}
+
+fn handle_limiter(args: [str]) -> CliOutput {
+    if args.len() != 4 {
+        return err_out("usage: daili-cli limiter <last_ms> <period_ms> <now_ms>", 2)
+    }
+    let .Some(last_ms) = parse_u64_arg(args[1]) else { return err_out("invalid last_ms", 2) }
+    let .Some(period_ms) = parse_u64_arg(args[2]) else { return err_out("invalid period_ms", 2) }
+    let .Some(now_ms) = parse_u64_arg(args[3]) else { return err_out("invalid now_ms", 2) }
+    let st = daili_limiter.LimiterState { last_run_ms: last_ms, period_ms: period_ms }
+    let res = daili_limiter.check(st, now_ms)
+    if res.allowed {
+        ok_out("ALLOW ${res.state.last_run_ms}")
+    } else {
+        ok_out("DENY ${res.state.last_run_ms}")
+    }
+}
+
+fn handle_i18n_resolve(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli i18n-resolve <tag>", 2)
+    }
+    ok_out(daili_i18n_v2.current_language(args[1]))
+}
+
+fn handle_i18n_t(args: [str]) -> CliOutput {
+    if args.len() != 3 {
+        return err_out("usage: daili-cli i18n-t <locale> <key>", 2)
+    }
+    ok_out(daili_i18n_v2.translate(args[1], args[2]))
+}
+
+fn handle_log_rotate(args: [str]) -> CliOutput {
+    if args.len() != 3 {
+        return err_out("usage: daili-cli log-rotate <current_bytes> <max_bytes>", 2)
+    }
+    let .Some(cur) = parse_u64_arg(args[1]) else { return err_out("invalid current_bytes", 2) }
+    let .Some(mx) = parse_u64_arg(args[2]) else { return err_out("invalid max_bytes", 2) }
+    if daili_logging.should_rotate(cur, mx) { ok_out("ROTATE") } else { ok_out("KEEP") }
+}
+
+fn handle_ipc_route(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli ipc-route <cmd>", 2)
+    }
+    let r = daili_ipc_router.resolve_route(args[1])
+    let dom = domain_label(r.domain)
+    let mut_flag = daili_ipc_router.is_mutating_command(args[1])
+    ok_out("domain=$dom blood=${r.requires_blood} shell=${r.requires_os_shell} mutating=$mut_flag")
+}
+
+fn handle_check_script(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli check-script <source>", 2)
+    }
+    if daili_enhance_engine.is_safe_script_source(args[1]) {
+        ok_out("SAFE")
+    } else {
+        CliOutput { stdout: "UNSAFE\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_path_safe(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli path-safe <name>", 2)
+    }
+    if daili_sysinfo_paths.is_safe_relative_name(args[1]) {
+        ok_out("SAFE")
+    } else {
+        CliOutput { stdout: "UNSAFE\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_uptime(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli uptime <seconds>", 2)
+    }
+    let .Some(sec) = parse_u64_arg(args[1]) else { return err_out("invalid seconds", 2) }
+    ok_out(daili_sysinfo_paths.format_uptime_hms(sec))
+}
+
+fn handle_core_backoff(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli core-backoff <restart_count>", 2)
+    }
+    let .Some(cnt) = parse_u64_arg(args[1]) else { return err_out("invalid restart_count", 2) }
+    let ms = daili_core_lifecycle.next_restart_backoff_ms(cnt)
+    ok_out("$ms")
+}
+
+fn handle_core_allow(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli core-allow <binary>", 2)
+    }
+    if daili_core_lifecycle.is_allowed_binary(args[1]) {
+        ok_out("ALLOW")
+    } else {
+        CliOutput { stdout: "DENY\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_tun_mtu(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli tun-mtu <mtu>", 2)
+    }
+    let .Some(mtu) = parse_u64_arg(args[1]) else { return err_out("invalid mtu", 2) }
+    if daili_sysproxy_tun.validate_tun_mtu(mtu) {
+        ok_out("VALID")
+    } else {
+        CliOutput { stdout: "INVALID\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_webdav_url(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli webdav-url <url>", 2)
+    }
+    if daili_webdav_backup.is_valid_webdav_url(args[1]) {
+        ok_out("VALID")
+    } else {
+        CliOutput { stdout: "INVALID\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_webdav_name(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli webdav-name <filename>", 2)
+    }
+    if daili_webdav_backup.is_valid_backup_filename(args[1]) {
+        ok_out("VALID")
+    } else {
+        CliOutput { stdout: "INVALID\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_hotkey_norm(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli hotkey-norm <raw>", 2)
+    }
+    ok_out(daili_tray_hotkey.normalize_hotkey(args[1]))
+}
+
+fn handle_auth_check(args: [str]) -> CliOutput {
+    if args.len() != 4 {
+        return err_out("usage: daili-cli auth-check <host> <expected_secret> <provided_secret>", 2)
+    }
+    if daili_runtime_utils.authorize_controller_request(args[1], args[2], args[3]) {
+        ok_out("ALLOW")
+    } else {
+        CliOutput { stdout: "DENY\n", stderr: "", exit_code: 1 }
+    }
+}
+
+fn handle_route_path(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli route-path <path>", 2)
+    }
+    match daili_runtime_utils.classify_embedded_path(args[1]) {
+        .Allow => ok_out("ALLOW"),
+        .RequireAuth => ok_out("REQUIRE_AUTH"),
+        .Deny => CliOutput { stdout: "DENY\n", stderr: "", exit_code: 1 },
+    }
+}
+
+fn handle_render_mode(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli render-mode <mode>", 2)
+    }
+    ok_out(daili_config_render.normalize_mode(args[1]))
+}
+
+fn handle_sub_redact(args: [str]) -> CliOutput {
+    if args.len() != 2 {
+        return err_out("usage: daili-cli sub-redact <url>", 2)
+    }
+    ok_out(daili_subscription_v2.redact_url_query(args[1]))
 }
 
 pub fn dispatch(args: [str]) -> CliOutput {
@@ -219,6 +402,24 @@ pub fn dispatch(args: [str]) -> CliOutput {
         "ipc" => handle_ipc(args),
         "backoff" => handle_backoff(args),
         "prune" => handle_prune(args),
+        "limiter" => handle_limiter(args),
+        "i18n-resolve" => handle_i18n_resolve(args),
+        "i18n-t" => handle_i18n_t(args),
+        "log-rotate" => handle_log_rotate(args),
+        "ipc-route" => handle_ipc_route(args),
+        "check-script" => handle_check_script(args),
+        "path-safe" => handle_path_safe(args),
+        "uptime" => handle_uptime(args),
+        "core-backoff" => handle_core_backoff(args),
+        "core-allow" => handle_core_allow(args),
+        "tun-mtu" => handle_tun_mtu(args),
+        "webdav-url" => handle_webdav_url(args),
+        "webdav-name" => handle_webdav_name(args),
+        "hotkey-norm" => handle_hotkey_norm(args),
+        "auth-check" => handle_auth_check(args),
+        "route-path" => handle_route_path(args),
+        "render-mode" => handle_render_mode(args),
+        "sub-redact" => handle_sub_redact(args),
         cmd => err_out("unknown command '$cmd'\n\n${usage_text()}", 2),
     }
 }

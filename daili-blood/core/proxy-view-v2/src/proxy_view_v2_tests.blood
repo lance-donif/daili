@@ -1,0 +1,86 @@
+namespace daili_proxy_view_v2
+
+priv fn make_node(name: str, delay: DelayState, alive: bool, hidden: bool) -> ProxyViewNode {
+    ProxyViewNode {
+        name: name.clone()
+        kind: "Shadowsocks"
+        now_selected: ""
+        delay: delay
+        alive: alive
+        hidden: hidden
+    }
+}
+
+priv fn random_delay(mut random: std.Tape) -> DelayState {
+    let tag: u64 = random.pick(4)
+    if tag == 0 {
+        .Untested
+    } else if tag == 1 {
+        .Timeout
+    } else if tag == 2 {
+        .Error
+    } else {
+        .Ms { value: random.pick(5000) }
+    }
+}
+
+test "delay_sort_key and visible_nodes" {
+    assert delay_sort_key(.Ms { value: 42 }, true) == 42
+    assert delay_sort_key(.Ms { value: 42 }, false) == 1000000000
+    assert delay_sort_key(.Timeout, true) == 1000000000
+    let nodes: Vec<ProxyViewNode> = []
+    nodes.push(make_node("hk-1", .Ms { value: 30 }, true, false))
+    nodes.push(make_node("info-node", .Untested, false, true))
+    assert visible_nodes(nodes.clone(), false).len() == 1
+    assert visible_nodes(nodes.clone(), true).len() == 2
+}
+
+test "sort_nodes count_by_delay best_node_name" {
+    let nodes: Vec<ProxyViewNode> = []
+    nodes.push(make_node("sg-1", .Timeout, true, false))
+    nodes.push(make_node("jp-1", .Ms { value: 90 }, true, false))
+    nodes.push(make_node("hk-1", .Ms { value: 40 }, true, false))
+    nodes.push(make_node("dead-fast", .Ms { value: 10 }, false, false))
+    let sorted = sort_nodes(nodes.clone(), .DelayAsc)
+    assert sorted[0].name == "hk-1"
+    assert sorted[1].name == "jp-1"
+    assert count_by_delay(nodes.clone(), 50) == 1
+    assert best_node_name(nodes.clone()) == .Some("hk-1")
+}
+
+test "pbt sort_nodes delay_asc is non-decreasing" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let count: u64 = random.pick(12)
+    let nodes: Vec<ProxyViewNode> = []
+    let i: u64 = 0
+    while i < count {
+        let name: str = "n${i}"
+        nodes.push(make_node(name, random_delay(mut random), random.pick(2) == 1, random.pick(2) == 1))
+        i += 1
+    }
+    let sorted = sort_nodes(nodes.clone(), .DelayAsc)
+    assert sorted.len() == nodes.len()
+    let j: u64 = 1
+    while j < sorted.len() {
+        assert delay_sort_key(sorted[j - 1].delay, sorted[j - 1].alive) <= delay_sort_key(sorted[j].delay, sorted[j].alive)
+        j += 1
+    }
+}
+
+test "pbt visible_nodes hides hidden" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let count: u64 = random.pick(12)
+    let nodes: Vec<ProxyViewNode> = []
+    let i: u64 = 0
+    while i < count {
+        nodes.push(make_node("n${i}", .Untested, true, random.pick(2) == 1))
+        i += 1
+    }
+    let vis = visible_nodes(nodes.clone(), false)
+    assert vis.len() <= nodes.len()
+    let j: u64 = 0
+    while j < vis.len() {
+        assert !vis[j].hidden
+        j += 1
+    }
+}

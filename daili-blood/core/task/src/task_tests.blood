@@ -1,0 +1,149 @@
+namespace daili_task
+
+fn pick_signal_bit(idx: u64) -> u64 {
+    match idx % 5 {
+        0 => REFRESH_CONFIG,
+        1 => REFRESH_PROXY,
+        2 => REFRESH_PROFILE,
+        3 => REFRESH_SYSTEM,
+        _ => REFRESH_TRAY,
+    }
+}
+
+test "should_retry honors max_attempts boundary" {
+    let policy = RetryPolicy { max_attempts: 3, base_ms: 100, max_ms: 1000 }
+    assert should_retry(policy, 0)
+    assert should_retry(policy, 1)
+    assert should_retry(policy, 2)
+    assert !should_retry(policy, 3)
+    assert !should_retry(policy, 99)
+
+    let disabled = RetryPolicy { max_attempts: 0, base_ms: 100, max_ms: 1000 }
+    assert !should_retry(disabled, 0)
+}
+
+test "retry_delay_ms computes capped exponential backoff" {
+    let policy = RetryPolicy { max_attempts: 10, base_ms: 100, max_ms: 1000 }
+    assert retry_delay_ms(policy, 0) == 100
+    assert retry_delay_ms(policy, 1) == 200
+    assert retry_delay_ms(policy, 2) == 400
+    assert retry_delay_ms(policy, 3) == 800
+    assert retry_delay_ms(policy, 4) == 1000
+    assert retry_delay_ms(policy, 63) == 1000
+    assert retry_delay_ms(policy, 64) == 1000
+    assert retry_delay_ms(policy, 100000) == 1000
+
+    let zero_base = RetryPolicy { max_attempts: 5, base_ms: 0, max_ms: 1000 }
+    assert retry_delay_ms(zero_base, 0) == 0
+    assert retry_delay_ms(zero_base, 10) == 0
+
+    let zero_max = RetryPolicy { max_attempts: 5, base_ms: 100, max_ms: 0 }
+    assert retry_delay_ms(zero_max, 0) == 0
+}
+
+test "signal mask mark, has, clear, and take_all" {
+    let m0 = empty_mask()
+    assert m0.bits == 0
+    assert !has_signal(m0, REFRESH_CONFIG)
+
+    let m1 = mark_signal(m0, REFRESH_CONFIG)
+    let m2 = mark_signal(m1, REFRESH_TRAY)
+    assert has_signal(m2, REFRESH_CONFIG)
+    assert has_signal(m2, REFRESH_TRAY)
+    assert !has_signal(m2, REFRESH_PROXY)
+
+    let m3 = clear_signal(m2, REFRESH_CONFIG)
+    assert !has_signal(m3, REFRESH_CONFIG)
+    assert has_signal(m3, REFRESH_TRAY)
+
+    let taken = take_all_signals(mut m3)
+    assert taken == REFRESH_TRAY
+    assert m3 == empty_mask()
+    assert take_all_signals(mut m3) == 0
+}
+
+test "prop: retry_delay_ms never exceeds max_ms" (seed: u64, mut random: std.Tape) {
+    let max_attempts = random.pick(20)
+    let base_ms = random.pick(10000)
+    let max_ms = random.pick(10000)
+    let attempt = random.pick(128)
+    let policy = RetryPolicy {
+        max_attempts: max_attempts,
+        base_ms: base_ms,
+        max_ms: max_ms,
+    }
+    let delay = retry_delay_ms(policy, attempt)
+    assert delay <= policy.max_ms
+}
+
+test "prop: retry_delay_ms is monotonic in attempt" (seed: u64, mut random: std.Tape) {
+    let base_ms = random.pick(5000)
+    let max_ms = random.pick(20000)
+    let a = random.pick(100)
+    let delta = random.pick(100)
+    let policy = RetryPolicy {
+        max_attempts: 100,
+        base_ms: base_ms,
+        max_ms: max_ms,
+    }
+    assert retry_delay_ms(policy, a) <= retry_delay_ms(policy, a + delta)
+}
+
+test "prop: mark_signal is idempotent and observable" (seed: u64, mut random: std.Tape) {
+    let initial = SignalMask { bits: random.pick(32) }
+    let bit = pick_signal_bit(random.pick(5))
+    let once = mark_signal(initial, bit)
+    let twice = mark_signal(once, bit)
+    assert once == twice
+    assert has_signal(once, bit)
+}
+
+test "prop: clear_signal is idempotent and removes bit" (seed: u64, mut random: std.Tape) {
+    let initial = SignalMask { bits: random.pick(32) }
+    let bit = pick_signal_bit(random.pick(5))
+    let once = clear_signal(initial, bit)
+    let twice = clear_signal(once, bit)
+    assert once == twice
+    assert !has_signal(once, bit)
+}
+
+test "prop: mark_signal coalescing is commutative" (seed: u64, mut random: std.Tape) {
+    let initial = SignalMask { bits: random.pick(32) }
+    let a = pick_signal_bit(random.pick(5))
+    let b = pick_signal_bit(random.pick(5))
+    let ab = mark_signal(mark_signal(initial, a), b)
+    let ba = mark_signal(mark_signal(initial, b), a)
+    assert ab == ba
+}
+
+test "prop: take_all_signals returns snapshot and clears mask" (seed: u64, mut random: std.Tape) {
+    let raw = random.pick(32)
+    let mask = SignalMask { bits: raw }
+    let first = take_all_signals(mut mask)
+    assert first == raw
+    assert mask == empty_mask()
+    assert take_all_signals(mut mask) == 0
+}
+
+test "shutdown latch matches clash-verge-signal test" {
+    let l0 = new_shutdown_latch()
+    let a1 = try_begin_shutdown(l0)
+    assert a1.accepted
+    let a2 = try_begin_shutdown(a1.latch)
+    assert !a2.accepted
+    let l1 = finish_shutdown(a2.latch)
+    let a3 = try_begin_shutdown(l1)
+    assert a3.accepted
+}
+
+test "prop: shutdown latch mutual exclusion and release" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let busy = random.pick(2) == 1
+    let l = ShutdownLatch { is_cleaning_up: busy }
+    let attempt = try_begin_shutdown(l)
+    assert attempt.accepted == !busy
+    assert attempt.latch.is_cleaning_up
+    let released = finish_shutdown(attempt.latch)
+    assert !released.is_cleaning_up
+    assert try_begin_shutdown(released).accepted
+}

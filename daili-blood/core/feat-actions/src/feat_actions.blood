@@ -1,0 +1,87 @@
+namespace daili_feat_actions
+
+@derive(Copy, Eq, Show)
+pub enum AppMode {
+    Normal
+    Lightweight
+    Quitting
+}
+
+@derive(Eq, Show)
+pub struct FeatState {
+    pub mode: AppMode
+    pub sys_proxy: bool
+    pub tun_mode: bool
+    pub clash_mode: str
+    pub core_running: bool
+    pub active_profile: str
+}
+
+pub fn default_state(profile: str) -> FeatState {
+    FeatState {
+        mode: .Normal
+        sys_proxy: false
+        tun_mode: false
+        clash_mode: "rule"
+        core_running: true
+        active_profile: profile.clone()
+    }
+}
+
+pub fn is_valid_clash_mode(mode: str) -> bool {
+    mode == "rule" || mode == "global" || mode == "direct"
+}
+
+priv fn ascii_lower_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn normalize_clash_mode(raw: str) -> str {
+    match ascii_lower_trim(raw) {
+        "global" => "global"
+        "direct" => "direct"
+        _ => "rule"
+    }
+}
+
+pub fn toggle_sys_proxy(st: FeatState) -> FeatState {
+    FeatState { mode: st.mode, sys_proxy: !st.sys_proxy, tun_mode: st.tun_mode, clash_mode: st.clash_mode.clone(), core_running: st.core_running, active_profile: st.active_profile.clone() }
+}
+
+pub fn toggle_tun_mode(st: FeatState) -> FeatState {
+    FeatState { mode: st.mode, sys_proxy: st.sys_proxy, tun_mode: !st.tun_mode, clash_mode: st.clash_mode.clone(), core_running: st.core_running, active_profile: st.active_profile.clone() }
+}
+
+pub fn switch_clash_mode(st: FeatState, next: str) -> FeatState {
+    FeatState { mode: st.mode, sys_proxy: st.sys_proxy, tun_mode: st.tun_mode, clash_mode: normalize_clash_mode(next), core_running: st.core_running, active_profile: st.active_profile.clone() }
+}
+
+pub fn enter_lightweight(st: FeatState) -> FeatState {
+    let next_mode: AppMode = match st.mode { .Quitting => AppMode.Quitting, _ => AppMode.Lightweight }
+    FeatState { mode: next_mode, sys_proxy: st.sys_proxy, tun_mode: st.tun_mode, clash_mode: st.clash_mode.clone(), core_running: st.core_running, active_profile: st.active_profile.clone() }
+}
+
+pub fn exit_lightweight(st: FeatState) -> FeatState {
+    let next_mode: AppMode = match st.mode { .Lightweight => AppMode.Normal, _ => st.mode }
+    FeatState { mode: next_mode, sys_proxy: st.sys_proxy, tun_mode: st.tun_mode, clash_mode: st.clash_mode.clone(), core_running: st.core_running, active_profile: st.active_profile.clone() }
+}
+
+pub fn begin_quit(st: FeatState) -> FeatState {
+    FeatState { mode: .Quitting, sys_proxy: st.sys_proxy, tun_mode: st.tun_mode, clash_mode: st.clash_mode.clone(), core_running: false, active_profile: st.active_profile.clone() }
+}

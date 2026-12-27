@@ -1,0 +1,87 @@
+namespace daili_config_render
+
+priv fn default_opts() -> RenderOptions {
+    RenderOptions {
+        mixed_port: 7890
+        socks_port: 7891
+        http_port: 7892
+        allow_lan: false
+        ipv6: true
+        mode: "rule"
+        log_level: "info"
+        controller_addr: "127.0.0.1:9090"
+        dns_enable: true
+        fake_ip_range: "198.18.0.1/16"
+    }
+}
+
+test "config_render unit tests" {
+    assert render_bool(true) == "true"
+    assert normalize_mode("GLOBAL") == "global"
+    assert normalize_mode("invalid") == "rule"
+    assert normalize_log_level("WARNING") == "warning"
+    let prepend: Vec<str> = ["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,PROXY"]
+    let base: Vec<str> = ["DOMAIN,b.com,PROXY", "GEOIP,CN,DIRECT", "   "]
+    let append: Vec<str> = ["DOMAIN,a.com,DIRECT", "MATCH,PROXY"]
+    let merged = render_rule_lines(prepend.clone(), base.clone(), append.clone())
+    assert merged.len() == 4
+    assert merged[0] == "DOMAIN,a.com,DIRECT"
+    assert merged[3] == "MATCH,PROXY"
+    let yaml = merge_config_yaml(default_opts(), prepend, base, append)
+    assert yaml.len() > 50
+}
+
+test "pbt normalize_mode idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = match random.pick(5) {
+        0 => "RULE"
+        1 => " Global "
+        2 => "DIRECT"
+        3 => ""
+        _ => "unknown"
+    }
+    let once = normalize_mode(raw)
+    assert normalize_mode(once.clone()) == once
+    assert once == "rule" || once == "global" || once == "direct"
+}
+
+test "pbt normalize_log_level idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = match random.pick(6) {
+        0 => "debug"
+        1 => "INFO"
+        2 => " warning "
+        3 => "ERROR"
+        4 => "silent"
+        _ => "trace"
+    }
+    let once = normalize_log_level(raw)
+    assert normalize_log_level(once.clone()) == once
+}
+
+test "pbt render_rule_lines deduplicates" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a: Vec<str> = []
+    let b: Vec<str> = []
+    let c: Vec<str> = []
+    let i: u64 = 0
+    while i < random.pick(5) {
+        let r = match random.pick(3) {
+            0 => "DOMAIN,x.com,DIRECT"
+            1 => "MATCH,PROXY"
+            _ => "   "
+        }
+        a.push(r)
+        i += 1
+    }
+    let merged = render_rule_lines(a, b, c)
+    let x: u64 = 0
+    while x < merged.len() {
+        let y: u64 = x + 1
+        while y < merged.len() {
+            assert merged[x] != merged[y]
+            y += 1
+        }
+        x += 1
+    }
+}

@@ -1,0 +1,39 @@
+namespace daili_webdav_backup
+
+test "webdav_backup unit tests" {
+    assert is_valid_webdav_url("https://dav.example.com/path")
+    assert !is_valid_webdav_url("https://")
+    assert !is_valid_webdav_url("ftp://dav.example.com")
+    assert is_valid_backup_filename("daili-1700000000.zip")
+    assert !is_valid_backup_filename("../backup.zip")
+    assert !is_valid_backup_filename(".zip")
+    assert format_backup_filename("  ", 42) == "backup-42.zip"
+    assert plan_prune_count(8, 5) == 3
+    let good = WebDavConfig { url: "https://dav.example.com", username: "a", has_password: true, retention_count: 5 }
+    assert is_config_ready(good)
+}
+
+test "pbt prune count preserves retention" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let total: u64 = random.pick(500)
+    let keep: u64 = random.pick(500)
+    let p = plan_prune_count(total, keep)
+    assert p <= total
+    if total >= keep { assert total - p == keep } else { assert p == 0 }
+}
+
+test "pbt formatted filename always valid" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let prefix = match random.pick(3) { 0 => "daili", 1 => "snap", _ => "" }
+    let ts: u64 = random.pick(1000000)
+    assert is_valid_backup_filename(format_backup_filename(prefix, ts))
+}
+
+test "pbt config readiness conjunction" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let url = if random.pick(2) == 0 { "https://dav.example.com" } else { "https://" }
+    let has_pw: bool = random.pick(2) == 1
+    let keep: u64 = random.pick(5)
+    let cfg = WebDavConfig { url: url.clone(), username: "u", has_password: has_pw, retention_count: keep }
+    assert is_config_ready(cfg) == (is_valid_webdav_url(url) && has_pw && keep > 0)
+}

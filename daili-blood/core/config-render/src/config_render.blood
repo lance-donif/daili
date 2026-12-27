@@ -1,0 +1,171 @@
+namespace daili_config_render
+
+@derive(Eq, Show)
+pub struct RenderOptions {
+    pub mixed_port: u64
+    pub socks_port: u64
+    pub http_port: u64
+    pub allow_lan: bool
+    pub ipv6: bool
+    pub mode: str
+    pub log_level: str
+    pub controller_addr: str
+    pub dns_enable: bool
+    pub fake_ip_range: str
+}
+
+priv fn ascii_lower_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn render_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn normalize_mode(m: str) -> str {
+    let cleaned = ascii_lower_trim(m)
+    if cleaned == "global" {
+        "global"
+    } else if cleaned == "direct" {
+        "direct"
+    } else {
+        "rule"
+    }
+}
+
+pub fn normalize_log_level(l: str) -> str {
+    let cleaned = ascii_lower_trim(l)
+    if cleaned == "debug" {
+        "debug"
+    } else if cleaned == "warning" {
+        "warning"
+    } else if cleaned == "error" {
+        "error"
+    } else if cleaned == "silent" {
+        "silent"
+    } else {
+        "info"
+    }
+}
+
+pub fn render_header_yaml(opts: RenderOptions) -> str {
+    let mp = opts.mixed_port
+    let sp = opts.socks_port
+    let hp = opts.http_port
+    let al = render_bool(opts.allow_lan)
+    let iv = render_bool(opts.ipv6)
+    let md = normalize_mode(opts.mode.clone())
+    let ll = normalize_log_level(opts.log_level.clone())
+    let out = "mixed-port: ${mp}\nsocks-port: ${sp}\nport: ${hp}\nallow-lan: ${al}\nipv6: ${iv}\nmode: ${md}\nlog-level: ${ll}\n"
+    let ctrl = trim_ascii(opts.controller_addr.clone())
+    if ctrl.len() > 0 {
+        out = "${out}external-controller: \"${ctrl}\"\n"
+    }
+    out
+}
+
+pub fn render_dns_yaml(opts: RenderOptions) -> str {
+    let en = render_bool(opts.dns_enable)
+    let out = "dns:\n  enable: ${en}\n"
+    if opts.dns_enable {
+        let r = trim_ascii(opts.fake_ip_range.clone())
+        let eff = if r.len() == 0 { "198.18.0.1/16" } else { r }
+        let iv = render_bool(opts.ipv6)
+        out = "${out}  ipv6: ${iv}\n  enhanced-mode: fake-ip\n  fake-ip-range: ${eff}\n  nameserver:\n    - https://dns.alidns.com/dns-query\n    - https://doh.pub/dns-query\n"
+    }
+    out
+}
+
+priv fn contains_exact(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn append_unique(out: Vec<str>, src: Vec<str>) -> Vec<str> {
+    let res: Vec<str> = []
+    let k: u64 = 0
+    while k < out.len() {
+        res.push(out[k].clone())
+        k += 1
+    }
+    let i: u64 = 0
+    while i < src.len() {
+        let line = trim_ascii(src[i].clone())
+        if line.len() > 0 && !contains_exact(res.clone(), line.clone()) {
+            res.push(line)
+        }
+        i += 1
+    }
+    res
+}
+
+pub fn render_rule_lines(prepend: Vec<str>, base: Vec<str>, append: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let out = append_unique(out, prepend)
+    let out = append_unique(out, base)
+    append_unique(out, append)
+}
+
+pub fn merge_config_yaml(opts: RenderOptions, prepend_rules: Vec<str>, base_rules: Vec<str>, append_rules: Vec<str>) -> str {
+    let hdr = render_header_yaml(opts.clone())
+    let dns = render_dns_yaml(opts)
+    let out = "${hdr}\n${dns}\n"
+    let rules = render_rule_lines(prepend_rules, base_rules, append_rules)
+    if rules.len() == 0 {
+        out = "${out}rules: []\n"
+    } else {
+        out = "${out}rules:\n"
+        let i: u64 = 0
+        while i < rules.len() {
+            let line = rules[i].clone()
+            out = "${out}  - ${line}\n"
+            i += 1
+        }
+    }
+    out
+}

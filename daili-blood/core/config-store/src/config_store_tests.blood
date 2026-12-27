@@ -1,0 +1,38 @@
+namespace daili_config_store
+
+test "config_store unit tests" {
+    let s = default_verge_settings()
+    assert validate_verge_settings(s.clone()).len() == 0
+    assert !has_port_collision(s.clone())
+    let c = patch_port(s.clone(), "socks", 7897)
+    assert has_port_collision(c.clone())
+    assert validate_verge_settings(c).len() == 1
+    assert patch_port(s.clone(), "mixed", 0).mixed_port == 7897
+    assert patch_port(s, "http", 70000).http_port == 7899
+}
+
+test "pbt distinct valid ports pass validation" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let m: u64 = (random.pick(65533) % 65533) + 1
+    let s = patch_port(patch_port(patch_port(default_verge_settings(), "mixed", m), "socks", m + 1), "http", m + 2)
+    assert !has_port_collision(s.clone())
+    assert validate_verge_settings(s).len() == 0
+}
+
+test "pbt patch_port ignores out-of-range ports" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let base = default_verge_settings()
+    let bad: u64 = 65536 + random.pick(10000)
+    assert patch_port(base.clone(), "mixed", bad) == base
+    assert patch_port(base.clone(), "socks", bad) == base
+    assert patch_port(base.clone(), "http", bad) == base
+}
+
+test "pbt disabling colliding port clears collision" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p: u64 = (random.pick(65535) % 65535) + 1
+    let coll = patch_port(patch_port(patch_port(default_verge_settings(), "mixed", p), "socks", p), "http", 0)
+    assert has_port_collision(coll.clone())
+    let cleared = patch_port(coll, "socks", 0)
+    assert !has_port_collision(cleared)
+}

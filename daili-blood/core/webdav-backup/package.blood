@@ -1,0 +1,6 @@
+Package {
+    name: "daili_webdav_backup"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

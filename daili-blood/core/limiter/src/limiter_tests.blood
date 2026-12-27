@@ -1,0 +1,59 @@
+namespace daili_limiter
+
+test "enforces the period boundary exactly like clash-verge-limiter" {
+    let s0 = new_limiter(100)
+    let r1 = check(s0, 1000)
+    assert r1.allowed
+    assert r1.state.last_run_ms == 1000
+
+    let r2 = check(r1.state, 1099)
+    assert !r2.allowed
+    assert r2.state.last_run_ms == 1000
+
+    let r3 = check(r2.state, 1100)
+    assert r3.allowed
+    assert r3.state.last_run_ms == 1100
+}
+
+test "zero period always allows" {
+    let s0 = new_limiter(0)
+    let r1 = check(s0, 500)
+    assert r1.allowed
+    let r2 = check(r1.state, 500)
+    assert r2.allowed
+}
+
+test "backward clock jump admits and resets last_run_ms" {
+    let s0 = LimiterState { last_run_ms: 2000, period_ms: 500 }
+    let r1 = check(s0, 1500)
+    assert r1.allowed
+    assert r1.state.last_run_ms == 1500
+}
+
+test "prop: allowed updates last_run_ms, denied preserves state" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let last = random.pick(100000)
+    let period = random.pick(10000)
+    let now = random.pick(100000)
+    let s = LimiterState { last_run_ms: last, period_ms: period }
+    let r = check(s, now)
+    assert r.state.period_ms == period
+    if r.allowed {
+        assert r.state.last_run_ms == now
+    } else {
+        assert r.state.last_run_ms == last
+        assert now >= last
+        assert (now - last) < period
+    }
+}
+
+test "prop: immediate repeat check with positive period is denied" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let period = random.pick(10000) + 1
+    let now = random.pick(100000) + period
+    let s0 = new_limiter(period)
+    let r1 = check(s0, now)
+    assert r1.allowed
+    let r2 = check(r1.state, now)
+    assert !r2.allowed
+}

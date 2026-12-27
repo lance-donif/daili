@@ -1,0 +1,167 @@
+// Pure Blood Stored-ZIP (method 0) archive writer matching crates/clash-verge-backup-archive.
+// Emits PKZIP Local File Headers (0x04034b50), Central Directory (0x02014b50),
+// and End of Central Directory (0x06054b50) with IEEE CRC-32 checksums.
+namespace daili_backup
+
+@derive(Eq, Show)
+pub struct ZipEntry {
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, val: u64) {
+    out.push((val & 255).to_u8())
+    out.push(((val >> 8) & 255).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, val: u64) {
+    out.push((val & 255).to_u8())
+    out.push(((val >> 8) & 255).to_u8())
+    out.push(((val >> 16) & 255).to_u8())
+    out.push(((val >> 24) & 255).to_u8())
+}
+
+pub fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i = i + 1
+    }
+}
+
+pub fn push_bytes(mut out: Vec<u8>, src: Vec<u8>) {
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1
+    }
+}
+
+// IEEE 802.3 CRC-32 (polynomial 0xEDB88320).
+pub fn crc32_ieee(data: Vec<u8>) -> u64 {
+    let crc: u64 = 4294967295
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u64()
+        let b: u64 = 0
+        while b < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            b = b + 1
+        }
+        i = i + 1
+    }
+    crc ^ 4294967295
+}
+
+pub fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_str_bytes(mut out, s)
+    out
+}
+
+pub fn build_stored_zip(entries: Vec<ZipEntry>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let offsets: Vec<u64> = []
+    let crcs: Vec<u64> = []
+
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        let offset = out.len()
+        offsets.push(offset)
+        let crc = crc32_ieee(entry.data.clone())
+        crcs.push(crc)
+        let size = entry.data.len()
+        let name_len = entry.name.len()
+
+        // Local file header signature: 0x04034b50
+        push_u32_le(mut out, 67324752)
+        // Version needed to extract (2.0)
+        push_u16_le(mut out, 20)
+        // General purpose bit flag
+        push_u16_le(mut out, 0)
+        // Compression method: 0 (Stored)
+        push_u16_le(mut out, 0)
+        // Last mod time & date (0)
+        push_u16_le(mut out, 0)
+        push_u16_le(mut out, 0)
+        // CRC-32, compressed size, uncompressed size
+        push_u32_le(mut out, crc)
+        push_u32_le(mut out, size)
+        push_u32_le(mut out, size)
+        // File name length, extra field length
+        push_u16_le(mut out, name_len)
+        push_u16_le(mut out, 0)
+        // File name & payload
+        push_str_bytes(mut out, entry.name)
+        push_bytes(mut out, entry.data)
+        i = i + 1
+    }
+
+    let cd_offset = out.len()
+    let j: u64 = 0
+    while j < entries.len() {
+        let entry = entries[j].clone()
+        let size = entry.data.len()
+        let name_len = entry.name.len()
+
+        // Central directory header signature: 0x02014b50
+        push_u32_le(mut out, 33639248)
+        // Version made by, version needed
+        push_u16_le(mut out, 20)
+        push_u16_le(mut out, 20)
+        // General purpose bit flag, compression method (Stored)
+        push_u16_le(mut out, 0)
+        push_u16_le(mut out, 0)
+        // Mod time, mod date
+        push_u16_le(mut out, 0)
+        push_u16_le(mut out, 0)
+        // CRC-32, compressed size, uncompressed size
+        push_u32_le(mut out, crcs[j])
+        push_u32_le(mut out, size)
+        push_u32_le(mut out, size)
+        // Name len, extra len, comment len
+        push_u16_le(mut out, name_len)
+        push_u16_le(mut out, 0)
+        push_u16_le(mut out, 0)
+        // Disk start, internal attrs, external attrs, local header offset
+        push_u16_le(mut out, 0)
+        push_u16_le(mut out, 0)
+        push_u32_le(mut out, 0)
+        push_u32_le(mut out, offsets[j])
+        // File name
+        push_str_bytes(mut out, entry.name)
+        j = j + 1
+    }
+    let cd_size = out.len() - cd_offset
+
+    // End of central directory signature: 0x06054b50
+    push_u32_le(mut out, 101010256)
+    // Disk number, disk with central dir
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 0)
+    // Entry counts
+    push_u16_le(mut out, entries.len())
+    push_u16_le(mut out, entries.len())
+    // Central directory size & offset
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    // Comment length
+    push_u16_le(mut out, 0)
+
+    out
+}
+
+// Mirrors upstream clash-verge-backup-archive default layout: profiles/ + files.
+pub fn build_clash_backup_zip(profile_name: str, profile_yaml: str, index_yaml: str) -> Vec<u8> {
+    let entries: Vec<ZipEntry> = [
+        ZipEntry { name: "profiles/", data: [] },
+        ZipEntry { name: "profiles/$profile_name", data: str_to_bytes(profile_yaml) },
+        ZipEntry { name: "profiles.yaml", data: str_to_bytes(index_yaml) },
+    ]
+    build_stored_zip(entries)
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "daili_i18n_v2"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

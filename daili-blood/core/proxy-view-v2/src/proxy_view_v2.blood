@@ -1,0 +1,167 @@
+namespace daili_proxy_view_v2
+
+const DELAY_SENTINEL: u64 = 1000000000
+
+@derive(Copy, Eq, Show)
+pub enum DelayState {
+    Untested
+    Timeout
+    Error
+    Ms { value: u64 }
+}
+
+@derive(Eq, Show)
+pub struct ProxyViewNode {
+    pub name: str
+    pub kind: str
+    pub now_selected: str
+    pub delay: DelayState
+    pub alive: bool
+    pub hidden: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProxySort {
+    Default
+    DelayAsc
+    NameAsc
+}
+
+pub fn delay_sort_key(d: DelayState, alive: bool) -> u64 {
+    if !alive {
+        return DELAY_SENTINEL
+    }
+    match d {
+        .Ms { value } => value
+        .Untested => DELAY_SENTINEL
+        .Timeout => DELAY_SENTINEL
+        .Error => DELAY_SENTINEL
+    }
+}
+
+pub fn visible_nodes(nodes: Vec<ProxyViewNode>, show_hidden: bool) -> Vec<ProxyViewNode> {
+    let out: Vec<ProxyViewNode> = []
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = nodes[i].clone()
+        if show_hidden || !node.hidden {
+            out.push(node.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn node_before(a: ProxyViewNode, b: ProxyViewNode, sort: ProxySort) -> bool {
+    match sort {
+        .Default => false
+        .DelayAsc => {
+            let ka: u64 = delay_sort_key(a.delay, a.alive)
+            let kb: u64 = delay_sort_key(b.delay, b.alive)
+            if ka != kb {
+                ka < kb
+            } else {
+                a.name < b.name
+            }
+        }
+        .NameAsc => a.name < b.name
+    }
+}
+
+pub fn sort_nodes(nodes: Vec<ProxyViewNode>, sort: ProxySort) -> Vec<ProxyViewNode> {
+    let n: u64 = nodes.len()
+    let out: Vec<ProxyViewNode> = []
+    match sort {
+        .Default => {
+            let i: u64 = 0
+            while i < n {
+                out.push(nodes[i].clone())
+                i += 1
+            }
+            return out
+        }
+        .DelayAsc => {}
+        .NameAsc => {}
+    }
+    let used: Vec<bool> = []
+    let u: u64 = 0
+    while u < n {
+        used.push(false)
+        u += 1
+    }
+    let picked: u64 = 0
+    while picked < n {
+        let has_best: bool = false
+        let best_idx: u64 = 0
+        let j: u64 = 0
+        while j < n {
+            if !used[j] {
+                if !has_best {
+                    best_idx = j
+                    has_best = true
+                } else {
+                    if node_before(nodes[j].clone(), nodes[best_idx].clone(), sort) {
+                        best_idx = j
+                    }
+                }
+            }
+            j += 1
+        }
+        used[best_idx] = true
+        out.push(nodes[best_idx].clone())
+        picked += 1
+    }
+    out
+}
+
+pub fn count_by_delay(nodes: Vec<ProxyViewNode>, max_ms: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = nodes[i].clone()
+        if node.alive {
+            match node.delay {
+                .Ms { value } => {
+                    if value <= max_ms {
+                        count += 1
+                    }
+                }
+                .Untested => {}
+                .Timeout => {}
+                .Error => {}
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn best_node_name(nodes: Vec<ProxyViewNode>) -> Option<str> {
+    let has_best: bool = false
+    let best_delay: u64 = 0
+    let best_name: str = ""
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = nodes[i].clone()
+        if node.alive {
+            match node.delay {
+                .Ms { value } => {
+                    if !has_best || value < best_delay || (value == best_delay && node.name < best_name) {
+                        best_delay = value
+                        best_name = node.name.clone()
+                        has_best = true
+                    }
+                }
+                .Untested => {}
+                .Timeout => {}
+                .Error => {}
+            }
+        }
+        i += 1
+    }
+    if has_best {
+        .Some(best_name)
+    } else {
+        .None
+    }
+}

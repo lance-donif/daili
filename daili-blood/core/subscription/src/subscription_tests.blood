@@ -1,0 +1,130 @@
+namespace daili_subscription
+
+test "parse_userinfo_header parses standard and mixed-case fields" {
+    let info = parse_userinfo_header("upload=1024; Download=2048; TOTAL=10240; expire=1800000000")
+    assert info.upload == 1024
+    assert info.download == 2048
+    assert info.total == 10240
+    assert info.expire == 1800000000
+}
+
+test "parse_userinfo_header ignores unknown keys spaces and invalid numbers" {
+    let raw = "  foo=bar ; upload = abc ; download=512 ; total=99999999999999999999999999 ; ; expire=42  "
+    let info = parse_userinfo_header(raw)
+    assert info.upload == 0
+    assert info.download == 512
+    assert info.total == 0
+    assert info.expire == 42
+}
+
+test "quota helpers handle zero total overflow and expiration" {
+    let max_u64: u64 = 18446744073709551615
+    let saturated = SubscriptionInfo {
+        upload: max_u64 - 5,
+        download: 100,
+        total: max_u64,
+        expire: 0,
+    }
+    assert used_bytes(saturated) == max_u64
+    assert remaining_bytes(saturated) == 0
+    assert usage_percent(saturated) == 100
+    assert !is_expired(saturated, max_u64)
+
+    let unlimited = SubscriptionInfo {
+        upload: 500,
+        download: 500,
+        total: 0,
+        expire: 1000,
+    }
+    assert usage_percent(unlimited) == 0
+    assert remaining_bytes(unlimited) == 0
+    assert !is_expired(unlimited, 999)
+    assert is_expired(unlimited, 1000)
+}
+
+test "normalize_profile_url trims whitespace and trailing slashes" {
+    assert normalize_profile_url("  https://example.com/sub///  ") == "https://example.com/sub"
+    assert normalize_profile_url("https://example.com/sub") == "https://example.com/sub"
+    assert normalize_profile_url("   ///   ") == ""
+}
+
+test "extract_filename_from_disposition supports quoted and unquoted values" {
+    assert extract_filename_from_disposition("attachment; filename=\"my-profile.yaml\"") == .Some("my-profile.yaml")
+    assert extract_filename_from_disposition("attachment; FILENAME=clash.yml; size=12") == .Some("clash.yml")
+    assert extract_filename_from_disposition("attachment; filename=\"a=b.yaml\"") == .Some("a=b.yaml")
+    assert extract_filename_from_disposition("attachment; filename=\"\"") is .None
+    assert extract_filename_from_disposition("inline") is .None
+}
+
+test "used_bytes saturates and dominates upload and download" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let max_u64: u64 = 18446744073709551615
+    let upload = random.pick(max_u64)
+    let download = random.pick(max_u64)
+    let total = random.pick(max_u64)
+    let expire = random.pick(max_u64)
+    let info = SubscriptionInfo { upload, download, total, expire }
+    let used = used_bytes(info)
+    assert used >= info.upload
+    assert used >= info.download
+    if info.upload <= max_u64 - info.download {
+        assert used == info.upload + info.download
+    } else {
+        assert used == max_u64
+    }
+}
+
+test "quota invariants hold for arbitrary subscriptions" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let max_u64: u64 = 18446744073709551615
+    let upload = random.pick(max_u64)
+    let download = random.pick(max_u64)
+    let total = random.pick(max_u64)
+    let info = SubscriptionInfo { upload, download, total, expire: 0 }
+    let used = used_bytes(info)
+    let rem = remaining_bytes(info)
+    let pct = usage_percent(info)
+    assert used >= info.upload
+    assert pct <= 100
+    assert rem <= info.total
+    if info.total == 0 {
+        assert pct == 0
+        assert rem == 0
+    } else if used <= info.total {
+        assert rem + used == info.total
+    } else {
+        assert rem == 0
+        assert pct == 100
+    }
+}
+
+test "is_expired honors zero sentinel and monotonicity" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let max_u64: u64 = 18446744073709551615
+    let expire = random.pick(max_u64)
+    let t1 = random.pick(max_u64)
+    let delta = random.pick(1000000)
+    let t2 = if t1 > max_u64 - delta { max_u64 } else { t1 + delta }
+    let info = SubscriptionInfo { upload: 0, download: 0, total: 0, expire }
+    if expire == 0 {
+        assert !is_expired(info, t1)
+        assert !is_expired(info, t2)
+    } else if is_expired(info, t1) {
+        assert is_expired(info, t2)
+    }
+}
+
+test "normalize_profile_url is idempotent and leaves no trailing slash" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let slashes = ""
+    for _ in 0..random.pick(6) {
+        slashes = "${slashes}/"
+    }
+    let raw = "  https://example.com/sub${slashes}  "
+    let once = normalize_profile_url(raw)
+    let twice = normalize_profile_url(once)
+    assert once == twice
+    if once.len() > 0 {
+        assert once.byte(once.len() - 1) != 47
+    }
+}

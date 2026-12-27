@@ -1,0 +1,96 @@
+namespace daili_sysproxy_tun
+
+@derive(Copy, Eq, Show)
+pub enum TunStack {
+    System
+    GVisor
+    Mixed
+}
+
+@derive(Copy, Eq, Show)
+pub struct TunConfig {
+    pub enable: bool
+    pub stack: TunStack
+    pub auto_route: bool
+    pub auto_detect_interface: bool
+    pub strict_route: bool
+    pub mtu: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GuardState {
+    pub enabled: bool
+    pub consecutive_failures: u64
+    pub max_failures: u64
+    pub duration_sec: u64
+}
+
+pub fn validate_tun_mtu(mtu: u64) -> bool {
+    mtu >= 1280 && mtu <= 9000
+}
+
+pub fn record_guard_result(g: GuardState, ok: bool) -> GuardState {
+    if !g.enabled {
+        return g
+    }
+    if ok {
+        return GuardState { enabled: true, consecutive_failures: 0, max_failures: g.max_failures, duration_sec: g.duration_sec }
+    }
+    let next_f: u64 = g.consecutive_failures + 1
+    let still_on: bool = g.max_failures == 0 || next_f < g.max_failures
+    GuardState { enabled: still_on, consecutive_failures: next_f, max_failures: g.max_failures, duration_sec: g.duration_sec }
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn append_unique_non_empty(dst: Vec<str>, src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < dst.len() {
+        out.push(dst[k].clone())
+        k += 1
+    }
+    let i: u64 = 0
+    while i < src.len() {
+        let entry = trim_ascii(src[i].clone())
+        if entry.len() > 0 && !contains_str(out.clone(), entry.clone()) {
+            out.push(entry)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn merge_bypass_list(defaults: Vec<str>, custom: Vec<str>) -> Vec<str> {
+    let empty: Vec<str> = []
+    let after = append_unique_non_empty(empty, defaults)
+    append_unique_non_empty(after, custom)
+}

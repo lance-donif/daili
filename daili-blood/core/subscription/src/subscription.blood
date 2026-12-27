@@ -1,0 +1,227 @@
+namespace daili_subscription
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SubscriptionInfo {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    pub expire: u64,
+}
+
+pub fn empty_info() -> SubscriptionInfo {
+    SubscriptionInfo {
+        upload: 0,
+        download: 0,
+        total: 0,
+        expire: 0,
+    }
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0
+    while i < a.len() {
+        if to_lower_ascii(a.byte(i)) != to_lower_ascii(b.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn find_byte(s: str, target: u8) -> i64 {
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn parse_u64_strict(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let max_u64: u64 = 18446744073709551615
+    let acc: u64 = 0
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        let d = (b - 48).to_u64()
+        if acc > (max_u64 - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    .Some(acc)
+}
+
+fn split_semicolons(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0
+    let i = 0
+    while i < raw.len() {
+        if raw.byte(i) == 59 {
+            out.push(raw[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(raw[start..raw.len()].clone())
+    out
+}
+
+pub fn parse_userinfo_header(raw: str) -> SubscriptionInfo {
+    let info = empty_info()
+    let parts = split_semicolons(raw)
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq = find_byte(trimmed, 61)
+        if eq < 0 {
+            continue
+        }
+        let eq_u = eq.to_u64()
+        let key = trimmed[0..eq_u].trim()
+        let raw_val = trimmed[(eq_u + 1)..trimmed.len()]
+        let value = match parse_u64_strict(raw_val) {
+            .Some(v) => v
+            .None => continue
+        }
+        if eq_ignore_ascii_case(key, "upload") {
+            info = SubscriptionInfo {
+                upload: value,
+                download: info.download,
+                total: info.total,
+                expire: info.expire,
+            }
+        } else if eq_ignore_ascii_case(key, "download") {
+            info = SubscriptionInfo {
+                upload: info.upload,
+                download: value,
+                total: info.total,
+                expire: info.expire,
+            }
+        } else if eq_ignore_ascii_case(key, "total") {
+            info = SubscriptionInfo {
+                upload: info.upload,
+                download: info.download,
+                total: value,
+                expire: info.expire,
+            }
+        } else if eq_ignore_ascii_case(key, "expire") {
+            info = SubscriptionInfo {
+                upload: info.upload,
+                download: info.download,
+                total: info.total,
+                expire: value,
+            }
+        }
+    }
+    info
+}
+
+pub fn used_bytes(info: SubscriptionInfo) -> u64 {
+    let max_u64: u64 = 18446744073709551615
+    if info.upload > max_u64 - info.download {
+        max_u64
+    } else {
+        info.upload + info.download
+    }
+}
+
+pub fn remaining_bytes(info: SubscriptionInfo) -> u64 {
+    let used = used_bytes(info)
+    if used >= info.total {
+        0
+    } else {
+        info.total - used
+    }
+}
+
+pub fn usage_percent(info: SubscriptionInfo) -> u64 {
+    if info.total == 0 {
+        return 0
+    }
+    let used = used_bytes(info)
+    if used >= info.total {
+        return 100
+    }
+    let max_u64: u64 = 18446744073709551615
+    if used <= max_u64 / 100 {
+        (used * 100) / info.total
+    } else {
+        let hundredth = info.total / 100
+        if hundredth == 0 {
+            100
+        } else {
+            let pct = used / hundredth
+            if pct > 100 { 100 } else { pct }
+        }
+    }
+}
+
+pub fn is_expired(info: SubscriptionInfo, now_unix: u64) -> bool {
+    info.expire != 0 && now_unix >= info.expire
+}
+
+pub fn normalize_profile_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == 47 {
+        end = end - 1
+    }
+    trimmed[0..end].clone()
+}
+
+fn unquote_filename(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2 && trimmed.byte(0) == 34 && trimmed.byte(trimmed.len() - 1) == 34 {
+        trimmed[1..(trimmed.len() - 1)].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn extract_filename_from_disposition(header: str) -> Option<str> {
+    let parts = split_semicolons(header)
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq = find_byte(trimmed, 61)
+        if eq < 0 {
+            continue
+        }
+        let eq_u = eq.to_u64()
+        let key = trimmed[0..eq_u].trim()
+        let raw_val = trimmed[(eq_u + 1)..trimmed.len()]
+        if eq_ignore_ascii_case(key, "filename") {
+            let name = unquote_filename(raw_val).trim()
+            if !name.is_empty() {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}

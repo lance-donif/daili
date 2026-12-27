@@ -1,0 +1,82 @@
+namespace daili_subscription_v2
+
+pub struct SubMeta {
+    pub url: str
+    pub update_interval_min: u64
+    pub last_updated_unix: u64
+    pub auto_update: bool
+    pub upload: u64
+    pub download: u64
+    pub total: u64
+    pub expire: u64
+}
+
+pub fn should_auto_update(m: SubMeta, now_unix: u64) -> bool {
+    if !m.auto_update || m.update_interval_min == 0 {
+        return false
+    }
+    if now_unix < m.last_updated_unix {
+        return false
+    }
+    let max_u64: u64 = 18446744073709551615
+    let max_min: u64 = max_u64 / 60
+    if m.update_interval_min > max_min {
+        return false
+    }
+    let interval_sec: u64 = m.update_interval_min * 60
+    let elapsed: u64 = now_unix - m.last_updated_unix
+    elapsed >= interval_sec
+}
+
+pub fn next_update_unix(m: SubMeta) -> u64 {
+    if !m.auto_update || m.update_interval_min == 0 {
+        return 0
+    }
+    let max_u64: u64 = 18446744073709551615
+    let max_min: u64 = max_u64 / 60
+    if m.update_interval_min > max_min {
+        return max_u64
+    }
+    let interval_sec: u64 = m.update_interval_min * 60
+    if m.last_updated_unix > max_u64 - interval_sec {
+        return max_u64
+    }
+    m.last_updated_unix + interval_sec
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+pub fn is_https_url(url: str) -> bool {
+    if url.len() < 8 {
+        return false
+    }
+    ascii_lower_byte(url.byte(0)) == 104
+        && ascii_lower_byte(url.byte(1)) == 116
+        && ascii_lower_byte(url.byte(2)) == 116
+        && ascii_lower_byte(url.byte(3)) == 112
+        && ascii_lower_byte(url.byte(4)) == 115
+        && url.byte(5) == 58
+        && url.byte(6) == 47
+        && url.byte(7) == 47
+}
+
+pub fn redact_url_query(url: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = url.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = url.byte(i)
+        if b == 63 {
+            return out.to_str() ?? ""
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    url.clone()
+}

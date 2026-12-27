@@ -1,0 +1,6 @@
+Package {
+    name: "daili_sysproxy_tun"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

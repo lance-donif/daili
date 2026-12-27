@@ -1,0 +1,106 @@
+namespace daili_runtime_bundle
+
+// Port plan for a managed proxy core runtime bundle.
+// A port value of 0 indicates that the listener is disabled / unset.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PortPlan {
+    mixed_port: u64
+    socks_port: u64
+    http_port: u64
+    redir_port: u64
+    tproxy_port: u64
+    controller_port: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BundleError {
+    InvalidPort
+    PortConflict
+    EmptyBundleId
+    EmptyCoreName
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuntimeBundle {
+    id: str
+    core_name: str
+    version: str
+    ports: PortPlan
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UnlockVerdict {
+    Yes
+    No
+    Failed
+    Unknown
+}
+
+priv fn same_nonzero(a: u64, b: u64) -> bool {
+    a != 0u64 && a == b
+}
+
+priv fn check_port_if_set(p: u64) fails { BundleError } {
+    if p != 0u64 && !is_valid_port(p) {
+        fail BundleError.InvalidPort
+    }
+}
+
+pub fn is_valid_port(p: u64) -> bool {
+    p >= 1u64 && p <= 65535u64
+}
+
+pub fn has_port_conflict(plan: PortPlan) -> bool {
+    let m = plan.mixed_port
+    let s = plan.socks_port
+    let h = plan.http_port
+    let r = plan.redir_port
+    let t = plan.tproxy_port
+    let c = plan.controller_port
+
+    same_nonzero(m, s)
+        || same_nonzero(m, h)
+        || same_nonzero(m, r)
+        || same_nonzero(m, t)
+        || same_nonzero(m, c)
+        || same_nonzero(s, h)
+        || same_nonzero(s, r)
+        || same_nonzero(s, t)
+        || same_nonzero(s, c)
+        || same_nonzero(h, r)
+        || same_nonzero(h, t)
+        || same_nonzero(h, c)
+        || same_nonzero(r, t)
+        || same_nonzero(r, c)
+        || same_nonzero(t, c)
+}
+
+pub fn validate_bundle(b: RuntimeBundle) fails { BundleError } {
+    if b.id.trim().len() == 0u64 {
+        fail BundleError.EmptyBundleId
+    }
+    if b.core_name.trim().len() == 0u64 {
+        fail BundleError.EmptyCoreName
+    }
+    check_port_if_set(b.ports.mixed_port)?
+    check_port_if_set(b.ports.socks_port)?
+    check_port_if_set(b.ports.http_port)?
+    check_port_if_set(b.ports.redir_port)?
+    check_port_if_set(b.ports.tproxy_port)?
+    check_port_if_set(b.ports.controller_port)?
+    if has_port_conflict(b.ports) {
+        fail BundleError.PortConflict
+    }
+}
+
+pub fn classify_http_status(status: u64) -> UnlockVerdict {
+    if status == 200u64 || status == 204u64 {
+        UnlockVerdict.Yes
+    } else if status == 403u64 || status == 451u64 {
+        UnlockVerdict.No
+    } else if status == 0u64 || (status >= 500u64 && status <= 599u64) {
+        UnlockVerdict.Failed
+    } else {
+        UnlockVerdict.Unknown
+    }
+}

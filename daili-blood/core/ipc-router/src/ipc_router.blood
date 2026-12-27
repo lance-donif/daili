@@ -1,0 +1,102 @@
+namespace daili_ipc_router
+
+@derive(Copy, Eq, Show)
+pub enum CmdDomain {
+    Config
+    Profile
+    Proxy
+    Backup
+    Logging
+    MediaUnlock
+    UiNotice
+    CoreService
+    SystemUpdater
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct CmdRoute {
+    pub name: str
+    pub domain: CmdDomain
+    pub requires_blood: bool
+    pub requires_os_shell: bool
+}
+
+pub fn domain_requires_blood(domain: CmdDomain) -> bool {
+    match domain {
+        .Unknown => false
+        _ => true
+    }
+}
+
+pub fn domain_requires_os_shell(domain: CmdDomain) -> bool {
+    match domain {
+        .CoreService => true
+        .SystemUpdater => true
+        _ => false
+    }
+}
+
+pub fn classify_command(name: str) -> CmdDomain {
+    match name {
+        "get_clash_info" | "patch_clash_config" | "patch_clash_mode" | "get_verge_config" | "patch_verge_config" | "get_dns_config" | "update_dns_config" => .Config
+        "get_profiles" | "enhance_profiles" | "patch_profiles_config" | "create_profile" | "import_profile" | "delete_profile" | "read_profile_file" => .Profile
+        "get_proxies" | "get_providers_proxies" | "select_node_for_group" | "clash_api_get_proxy_delay" | "proxy_delay_test" | "update_proxy_chain_config_in_runtime" => .Proxy
+        "save_webdav_config" | "create_webdav_backup" | "list_webdav_backup" | "delete_webdav_backup" | "restore_webdav_backup" | "create_local_backup" | "list_local_backup" => .Backup
+        "get_clash_logs" | "clear_logs" | "get_app_dir" | "export_diagnostic_info" | "get_runtime_logs" => .Logging
+        "get_unlock_items" | "check_media_unlock" | "check_youtube_unlock" | "check_netflix_unlock" | "check_disney_unlock" => .MediaUnlock
+        "get_system_info" | "get_pending_notices" | "dismiss_notice" | "copy_clash_env" | "update_ui_stage" => .UiNotice
+        "start_core" | "stop_core" | "restart_core" | "change_clash_core" | "install_service" | "uninstall_service" => .CoreService
+        "get_sys_proxy" | "get_auto_proxy" | "open_web_url" | "open_devtools" | "check_update" | "invoke_uwp_tool" => .SystemUpdater
+        _ => .Unknown
+    }
+}
+
+priv fn has_prefix(s: str, p: str) -> bool {
+    if s.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < p.len() {
+        if s.byte(i) != p.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_mutating_command(name: str) -> bool {
+    !(has_prefix(name.clone(), "get_") || has_prefix(name.clone(), "list_") || has_prefix(name, "read_"))
+}
+
+pub fn resolve_route(name: str) -> CmdRoute {
+    let domain = classify_command(name.clone())
+    CmdRoute {
+        name: name.clone()
+        domain: domain
+        requires_blood: domain_requires_blood(domain)
+        requires_os_shell: domain_requires_os_shell(domain)
+    }
+}
+
+pub fn all_core_routes() -> Vec<CmdRoute> {
+    let names: Vec<str> = [
+        "get_clash_info", "patch_clash_config", "patch_clash_mode", "get_verge_config", "patch_verge_config", "get_dns_config", "update_dns_config",
+        "get_profiles", "enhance_profiles", "patch_profiles_config", "create_profile", "import_profile", "delete_profile", "read_profile_file",
+        "get_proxies", "get_providers_proxies", "select_node_for_group", "clash_api_get_proxy_delay", "proxy_delay_test", "update_proxy_chain_config_in_runtime",
+        "save_webdav_config", "create_webdav_backup", "list_webdav_backup", "delete_webdav_backup", "restore_webdav_backup", "create_local_backup", "list_local_backup",
+        "get_clash_logs", "clear_logs", "get_app_dir", "export_diagnostic_info", "get_runtime_logs",
+        "get_unlock_items", "check_media_unlock", "check_youtube_unlock", "check_netflix_unlock", "check_disney_unlock",
+        "get_system_info", "get_pending_notices", "dismiss_notice", "copy_clash_env", "update_ui_stage",
+        "start_core", "stop_core", "restart_core", "change_clash_core", "install_service", "uninstall_service",
+        "get_sys_proxy", "get_auto_proxy", "open_web_url", "open_devtools", "check_update", "invoke_uwp_tool",
+    ]
+    let out: Vec<CmdRoute> = []
+    let i: u64 = 0
+    while i < names.len() {
+        out.push(resolve_route(names[i].clone()))
+        i += 1
+    }
+    out
+}

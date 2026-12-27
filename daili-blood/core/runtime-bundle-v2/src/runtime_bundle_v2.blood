@@ -1,0 +1,105 @@
+namespace daili_runtime_bundle_v2
+
+@derive(Copy, Eq, Show)
+pub enum BundleMode {
+    Rule
+    Global
+    Direct
+    Script
+}
+
+@derive(Eq, Show)
+pub struct BundleManifest {
+    pub id: str
+    pub core_version: str
+    pub mode: BundleMode
+    pub mixed_port: u64
+    pub controller_port: u64
+    pub tun_enabled: bool
+    pub ipv6_enabled: bool
+    pub checksum_hex: str
+}
+
+pub fn is_valid_port_range(p: u64) -> bool {
+    p >= 1 && p <= 65535
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+pub fn is_hex_string(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_hex_byte(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_manifest(m: BundleManifest) -> bool {
+    if m.id.len() == 0 || m.core_version.len() == 0 {
+        return false
+    }
+    if !is_valid_port_range(m.mixed_port) || !is_valid_port_range(m.controller_port) {
+        return false
+    }
+    if m.mixed_port == m.controller_port {
+        return false
+    }
+    is_hex_string(m.checksum_hex.clone(), 64)
+}
+
+priv fn is_port_blocked(port: u64, blocked: Vec<u64>) -> bool {
+    let i: u64 = 0
+    while i < blocked.len() {
+        if blocked[i] == port {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn resolve_free_port(preferred: u64, blocked: Vec<u64>) -> u64 {
+    if is_valid_port_range(preferred) && !is_port_blocked(preferred, blocked.clone()) {
+        return preferred
+    }
+    if preferred >= 65535 {
+        return 0
+    }
+    let candidate: u64 = if preferred == 0 { 1 } else { preferred + 1 }
+    while candidate <= 65535 {
+        if !is_port_blocked(candidate, blocked.clone()) {
+            return candidate
+        }
+        candidate += 1
+    }
+    0
+}
+
+pub fn mode_label(mode: BundleMode) -> str {
+    match mode {
+        .Rule => "rule"
+        .Global => "global"
+        .Direct => "direct"
+        .Script => "script"
+    }
+}
+
+pub fn manifest_summary(m: BundleManifest) -> str {
+    let mode_str = mode_label(m.mode)
+    let tun_str = if m.tun_enabled { "on" } else { "off" }
+    let ipv6_str = if m.ipv6_enabled { "on" } else { "off" }
+    let status_str = if validate_manifest(m.clone()) { "valid" } else { "invalid" }
+    let bid = m.id.clone()
+    let cv = m.core_version.clone()
+    let mp = m.mixed_port
+    let cp = m.controller_port
+    "bundle=${bid} core=${cv} mode=${mode_str} mixed=${mp} controller=${cp} tun=${tun_str} ipv6=${ipv6_str} status=${status_str}"
+}

@@ -1,0 +1,39 @@
+namespace daili_feat_actions
+
+test "feat_actions unit tests" {
+    let s0 = default_state("home")
+    let s1 = toggle_sys_proxy(toggle_tun_mode(s0))
+    assert s1.sys_proxy && s1.tun_mode
+    let s2 = switch_clash_mode(s1, " GLOBAL ")
+    assert s2.clash_mode == "global"
+    let s3 = begin_quit(enter_lightweight(s2))
+    assert s3.mode == .Quitting && !s3.core_running
+}
+
+test "pbt double toggle involution" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let st = FeatState { mode: .Normal, sys_proxy: random.pick(2) == 1, tun_mode: random.pick(2) == 1, clash_mode: "rule", core_running: true, active_profile: "p" }
+    assert toggle_sys_proxy(toggle_sys_proxy(st.clone())) == st
+    assert toggle_tun_mode(toggle_tun_mode(st.clone())) == st
+}
+
+test "pbt begin_quit idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let st = FeatState { mode: if random.pick(2) == 0 { .Normal } else { .Lightweight }, sys_proxy: random.pick(2) == 1, tun_mode: false, clash_mode: "rule", core_running: true, active_profile: "p" }
+    let q1 = begin_quit(st)
+    assert begin_quit(q1.clone()) == q1
+    assert enter_lightweight(q1.clone()).mode == .Quitting
+}
+
+test "pbt switch_clash_mode always valid" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = match random.pick(5) {
+        0 => "GLOBAL"
+        1 => " direct "
+        2 => "Rule"
+        3 => ""
+        _ => "invalid"
+    }
+    let next = switch_clash_mode(default_state("p"), raw)
+    assert is_valid_clash_mode(next.clash_mode)
+}

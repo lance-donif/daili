@@ -1,0 +1,114 @@
+namespace daili_sysinfo_paths
+
+@derive(Copy, Eq, Show)
+pub enum OsKind {
+    Windows
+    MacOS
+    Linux
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct AppPaths {
+    pub home_dir: str
+    pub app_dir: str
+    pub profiles_dir: str
+    pub logs_dir: str
+    pub core_dir: str
+}
+
+pub fn os_sep_byte(os: OsKind) -> u8 {
+    match os {
+        .Windows => 92
+        _ => 47
+    }
+}
+
+pub fn normalize_slashes(path: str, os: OsKind) -> str {
+    let target: u8 = os_sep_byte(os)
+    let out = std.bytes.Bytes.new()
+    let prev_sep: bool = false
+    let i: u64 = 0
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47 || b == 92 {
+            if !prev_sep {
+                out.push_byte(target)
+                prev_sep = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_sep = false
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_safe_relative_name(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        if b == 47 || b == 92 || b == 58 || b == 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn trim_trailing_sep(path: str, sep: u8) -> str {
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == sep {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < end {
+        out.push_byte(path.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_app_paths(os: OsKind, base: str, app_id: str) -> AppPaths {
+    let sep = os_sep_byte(os)
+    let clean_base = trim_trailing_sep(normalize_slashes(base, os), sep)
+    let safe_id = if is_safe_relative_name(app_id.clone()) { app_id.clone() } else { "clash-verge" }
+    let sep_one = match os {
+        .Windows => "\\"
+        _ => "/"
+    }
+    let raw_app_dir = match os {
+        .Windows => "${clean_base}\\AppData\\Roaming\\${safe_id}"
+        .MacOS => "${clean_base}/Library/Application Support/${safe_id}"
+        .Linux => "${clean_base}/.local/share/${safe_id}"
+        .Unknown => "${clean_base}/${safe_id}"
+    }
+    let app_dir = normalize_slashes(raw_app_dir, os)
+    AppPaths {
+        home_dir: clean_base
+        app_dir: app_dir.clone()
+        profiles_dir: normalize_slashes("${app_dir}${sep_one}profiles", os)
+        logs_dir: normalize_slashes("${app_dir}${sep_one}logs", os)
+        core_dir: normalize_slashes("${app_dir}${sep_one}core", os)
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+pub fn format_uptime_hms(total_sec: u64) -> str {
+    let hours: u64 = total_sec / 3600
+    let rem: u64 = total_sec % 3600
+    let mins: u64 = rem / 60
+    let secs: u64 = rem % 60
+    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}"
+}
