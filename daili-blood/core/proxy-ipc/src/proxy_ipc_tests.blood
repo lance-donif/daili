@@ -1,0 +1,26 @@
+namespace daili_proxy_ipc
+
+test "ipc endpoints match platform conventions" {
+    assert default_ipc_endpoint(.Windows) == r"\\.\pipe\daili-core"
+    assert default_ipc_endpoint(.Linux) == "/tmp/daili-core.sock"
+}
+
+test "ipc request builders produce expected routes and payloads" {
+    let r_ver = req_version()
+    assert r_ver.method == "GET"
+    assert r_ver.path == "/version"
+
+    let r_mode = req_set_mode(.Global)
+    assert r_mode.method == "PATCH"
+    assert r_mode.path == "/configs"
+    assert r_mode.body == "{\"mode\":\"global\"}"
+
+    let r_sel = req_select_proxy("PROXY", "xray-vless-tls")
+    assert r_sel.method == "PUT"
+    assert r_sel.path == "/proxies/PROXY"
+    assert r_sel.body == "{\"name\":\"xray-vless-tls\"}"
+
+    let r_del = req_close_all_connections()
+    assert r_del.method == "DELETE"
+    assert r_del.path == "/connections"
+}
