@@ -1,0 +1,62 @@
+name: Windows Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-package-windows:
+    runs-on: windows-latest
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_CACHE_MAX_GB: "2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        shell: pwsh
+        run: |
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          $dest = "$env:RUNNER_TEMP\blood"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          "$dest" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_HOME=$dest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify Blood version
+        shell: pwsh
+        run: blood --version
+
+      - name: Check workspace
+        working-directory: daili-blood
+        shell: pwsh
+        run: blood check
+
+      - name: Run unit tests (VM engine)
+        working-directory: daili-blood
+        shell: pwsh
+        run: blood test --engine vm
+
+      - name: Build Windows workspace (experimental target)
+        working-directory: daili-blood
+        shell: pwsh
+        run: |
+          blood build --target windows-x64 --release
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem -Recurse -Include *.exe,*.dll | Where-Object { $_.FullName -match "target|out|bin" } | Copy-Item -Destination dist -ErrorAction SilentlyContinue
+          Compress-Archive -Path "dist\*" -DestinationPath "daili-blood-windows-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daili-blood-windows-x64
+          path: daili-blood/daili-blood-windows-x64.zip
+          if-no-files-found: warn
