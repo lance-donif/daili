@@ -1,0 +1,50 @@
+namespace daili_proxy_ipc
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IpcPlatform {
+    Windows,
+    Linux,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcRequest {
+    pub method: str,
+    pub path: str,
+    pub body: str,
+}
+
+pub fn default_ipc_endpoint(platform: IpcPlatform) -> str {
+    match platform {
+        IpcPlatform.Windows => r"\\.\pipe\daili-core",
+        IpcPlatform.Linux => "/tmp/daili-core.sock",
+    }
+}
+
+pub fn req_version() -> IpcRequest {
+    IpcRequest { method: "GET", path: "/version", body: "" }
+}
+
+pub fn req_get_configs() -> IpcRequest {
+    IpcRequest { method: "GET", path: "/configs", body: "" }
+}
+
+pub fn req_set_mode(mode: daili_types.ProxyMode) -> IpcRequest {
+    let m = daili_types.mode_name(mode)
+    IpcRequest {
+        method: "PATCH",
+        path: "/configs",
+        body: "{\"mode\":\"$m\"}",
+    }
+}
+
+pub fn req_select_proxy(group: str, target: str) -> IpcRequest {
+    IpcRequest {
+        method: "PUT",
+        path: "/proxies/$group",
+        body: "{\"name\":\"$target\"}",
+    }
+}
+
+pub fn req_close_all_connections() -> IpcRequest {
+    IpcRequest { method: "DELETE", path: "/connections", body: "" }
+}
