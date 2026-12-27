@@ -1,0 +1,52 @@
+namespace daili_enhance
+
+pub struct EnhancePatch {
+    pub append_rules: Vec<daili_types.RuleEntry>,
+    pub prepend_rules: Vec<daili_types.RuleEntry>,
+    pub override_mode: Option<daili_types.ProxyMode>,
+    pub override_dns_mode: Option<daili_types.DnsMode>,
+    pub override_mixed_port: Option<u64>,
+}
+
+pub fn apply_patch(base: daili_types.ClientConfig, patch: EnhancePatch) -> daili_types.ClientConfig fails { daili_types.ConfigError } {
+    let next_rules: Vec<daili_types.RuleEntry> = []
+    loop (i: u64 = 0) {
+        if i >= patch.prepend_rules.len() { break }
+        next_rules.push(patch.prepend_rules[i].clone())
+        continue(i + 1)
+    }
+    loop (j: u64 = 0) {
+        if j >= base.rules.len() { break }
+        next_rules.push(base.rules[j].clone())
+        continue(j + 1)
+    }
+    loop (k: u64 = 0) {
+        if k >= patch.append_rules.len() { break }
+        next_rules.push(patch.append_rules[k].clone())
+        continue(k + 1)
+    }
+
+    let next_mode = match patch.override_mode {
+        .Some(m) => m
+        .None => base.mode
+    }
+    let next_dns = match patch.override_dns_mode {
+        .Some(d) => d
+        .None => base.dns_mode
+    }
+    let next_port = match patch.override_mixed_port {
+        .Some(p) => p
+        .None => base.mixed_port
+    }
+
+    let merged = daili_types.ClientConfig {
+        version: base.version + 1,
+        mixed_port: next_port,
+        mode: next_mode,
+        dns_mode: next_dns,
+        nodes: base.nodes.clone(),
+        rules: next_rules,
+    }
+    daili_types.validate_config(merged)?
+    merged
+}
