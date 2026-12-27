@@ -1,0 +1,101 @@
+namespace daili_types
+
+test "validate_node accepts valid vless with pinned cert" {
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let node = ProxyNode {
+        name: "xray-vless-tls",
+        protocol: .Vless,
+        server: "127.0.0.1",
+        port: 18443,
+        tls: true,
+        pinned_peer_cert_sha256: pin,
+        verify_peer_cert_by_name: "localhost",
+        allow_insecure: false,
+    }
+    validate_node(node) catch { _ => assert false }
+}
+
+test "validate_node rejects allow_insecure true" {
+    let node = ProxyNode {
+        name: "bad-node",
+        protocol: .Trojan,
+        server: "127.0.0.1",
+        port: 18444,
+        tls: true,
+        pinned_peer_cert_sha256: "",
+        verify_peer_cert_by_name: "localhost",
+        allow_insecure: true,
+    }
+    let rejected = false
+    validate_node(node) catch {
+        ConfigError.AllowInsecureForbidden => { rejected = true }
+        _ => { rejected = false }
+    }
+    assert rejected
+}
+
+test "validate_node rejects bad port and bad sha256 pin" {
+    let bad_port = ProxyNode {
+        name: "p0",
+        protocol: .Socks5,
+        server: "127.0.0.1",
+        port: 0,
+        tls: false,
+        pinned_peer_cert_sha256: "",
+        verify_peer_cert_by_name: "",
+        allow_insecure: false,
+    }
+    let port_err = false
+    validate_node(bad_port) catch {
+        ConfigError.InvalidPort => { port_err = true }
+        _ => {}
+    }
+    assert port_err
+
+    let bad_pin = ProxyNode {
+        name: "bad-pin",
+        protocol: .Trojan,
+        server: "127.0.0.1",
+        port: 18444,
+        tls: true,
+        pinned_peer_cert_sha256: "not-a-valid-sha256",
+        verify_peer_cert_by_name: "localhost",
+        allow_insecure: false,
+    }
+    let pin_err = false
+    validate_node(bad_pin) catch {
+        ConfigError.InvalidCertPin => { pin_err = true }
+        _ => {}
+    }
+    assert pin_err
+}
+
+test "json roundtrip for ClientConfig" {
+    let cfg = ClientConfig {
+        version: 1,
+        mixed_port: 17890,
+        mode: .Rule,
+        dns_mode: .FakeIp,
+        nodes: [],
+        rules: [RuleEntry { kind: .DomainSuffix, pattern: "example.test", action: .Proxy }],
+    }
+    let encoded = std.json.encode(cfg)
+    let fallback = ClientConfig {
+        version: 0,
+        mixed_port: 0,
+        mode: .Direct,
+        dns_mode: .RealIp,
+        nodes: [],
+        rules: [],
+    }
+    let decoded = std.json.decode<ClientConfig>(encoded) catch {
+        _ => {
+            assert false
+            fallback
+        }
+    }
+    assert decoded.mixed_port == 17890
+    assert decoded.version == 1
+    assert decoded.rules.len() == 1
+    assert mode_name(decoded.mode) == "rule"
+}
