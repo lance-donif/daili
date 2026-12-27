@@ -78,6 +78,36 @@ test "invalid candidate with allow_insecure preserves active config" {
     assert st.revisions_applied == 1
 }
 
+test "apply_raw_json rejects empty and malformed json without mutating state" {
+    let fallback_state = DraftState {
+        active: base_cfg(0, 0),
+        previous: .None,
+        revisions_applied: 0,
+        rollbacks: 0,
+    }
+    let st = init_draft(base_cfg(1, 17890)) catch {
+        _ => {
+            assert false
+            fallback_state
+        }
+    }
+    let empty_err = false
+    apply_raw_json(mut st, "   ") catch {
+        daili_types.ConfigError.EmptyConfig => { empty_err = true }
+        _ => {}
+    }
+    assert empty_err
+
+    let bad_json_err = false
+    apply_raw_json(mut st, "{not-valid-json") catch {
+        daili_types.ConfigError.EmptyConfig => { bad_json_err = true }
+        _ => {}
+    }
+    assert bad_json_err
+    assert st.active.version == 1
+    assert st.revisions_applied == 1
+}
+
 test "detects forbidden allowInsecure field in raw configs" {
     assert has_forbidden_legacy_field("tlsSettings: { allowInsecure: true }")
     assert has_forbidden_legacy_field("{\"allow_insecure\":true}")
