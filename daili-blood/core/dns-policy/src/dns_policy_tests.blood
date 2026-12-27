@@ -23,8 +23,15 @@ test "fake ip allocation and dns leak guard" {
     assert is_fake_ip_v4("198.19.255.10")
     assert !is_fake_ip_v4("127.0.0.1")
 
+    // Wraparound invariant: allocated Fake-IPs always remain inside 198.18.0.0/15
+    assert is_fake_ip_v4(allocate_fake_ip_v4(65533))
+    assert is_fake_ip_v4(allocate_fake_ip_v4(65534))
+    assert is_fake_ip_v4(allocate_fake_ip_v4(100000))
+
     assert !should_query_direct_dns(.FakeIp, .Proxy)
     assert !should_query_direct_dns(.FakeIp, .Reject)
     assert should_query_direct_dns(.FakeIp, .Direct)
     assert should_query_direct_dns(.RealIp, .Proxy)
+    assert should_query_direct_dns(.RealIp, .Direct)
+    assert !should_query_direct_dns(.RealIp, .Reject)
 }
