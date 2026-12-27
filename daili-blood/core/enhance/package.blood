@@ -1,0 +1,9 @@
+Package {
+    name: "daili_enhance"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
+        Dep { name: "daili_config", source: .Path { path: "../config" }, caps: [] },
+    ]
+}
