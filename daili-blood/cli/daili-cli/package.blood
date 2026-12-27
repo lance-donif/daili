@@ -2,7 +2,7 @@ Package {
     name: "daili_cli"
     version: "0.1.0"
     entry: "daili_cli.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Env, .Fs]
     windows: Windows {
         product: "daili-cli"
         description: "Clash Verge Rev Blood CLI"
@@ -15,7 +15,7 @@ Package {
         Dep { name: "daili_dns_policy", source: .Path { path: "../../core/dns-policy" }, caps: [] },
         Dep { name: "daili_proxy_ipc", source: .Path { path: "../../core/proxy-ipc" }, caps: [] },
         Dep { name: "daili_enhance", source: .Path { path: "../../core/enhance" }, caps: [] },
-        Dep { name: "daili_observability", source: .Path { path: "../../core/observability" }, caps: [] },
+        Dep { name: "daili_observability", source: .Path { path: "../../core/observability" }, caps: [.Fs] },
         Dep { name: "daili_backup", source: .Path { path: "../../core/backup" }, caps: [] },
     ]
 }
