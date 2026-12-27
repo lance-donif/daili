@@ -53,6 +53,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood build daili_cli.main --target windows-x64 --release -o dist\daili-cli.exe
 
+      - name: Smoke test daili-cli.exe runtime on Windows
+        working-directory: daili-blood
+        shell: pwsh
+        run: |
+          $sc = .\dist\daili-cli.exe self-check
+          Write-Host "self-check: $sc"
+          if ($LASTEXITCODE -ne 0 -or $sc -notmatch "daili-cli ok") { throw "self-check failed" }
+          $rt = .\dist\daili-cli.exe route rule ads.blocked.test 443
+          Write-Host "route: $rt"
+          if ($LASTEXITCODE -ne 0 -or $rt.Trim() -ne "REJECT") { throw "route failed" }
+          $fp = .\dist\daili-cli.exe fake-ip 42
+          Write-Host "fake-ip: $fp"
+          if ($LASTEXITCODE -ne 0 -or $fp.Trim() -ne "198.18.0.43") { throw "fake-ip failed" }
+          .\dist\daili-cli.exe check-legacy "allowInsecure: true"
+          if ($LASTEXITCODE -ne 1) { throw "check-legacy should return 1 for allowInsecure: true" }
+          .\dist\daili-cli.exe check-legacy "pinnedPeerCertSha256"
+          if ($LASTEXITCODE -ne 0) { throw "check-legacy should return 0 for clean config" }
+
       - name: Upload daili-cli artifact
         uses: actions/upload-artifact@v4
         with:
@@ -111,18 +129,13 @@ jobs:
             upstream/src-tauri/target/
           key: cargo-win-${{ env.UPSTREAM_TAG }}-${{ hashFiles('upstream/src-tauri/Cargo.lock') }}
 
-      - name: Inject Blood module & bridge into clash-verge-rev
+      - name: Wire Blood module & runtime call sites into clash-verge-rev
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "upstream\src-tauri\resources" | Out-Null
-          Copy-Item "blood-bin\daili-cli.exe" "upstream\src-tauri\resources\daili-cli.exe" -Force
-          Copy-Item "daili\blood-bridge\src\daili_blood.rs" "upstream\src-tauri\src\daili_blood.rs" -Force
-          $libPath = "upstream\src-tauri\src\lib.rs"
-          $content = Get-Content -Path $libPath -Raw
-          if ($content -notmatch "pub mod daili_blood;") {
-            $content = "pub mod daili_blood;`r`n" + $content
-            Set-Content -Path $libPath -Value $content -Encoding utf8
-          }
+          .\daili\blood-bridge\wire-upstream.ps1 `
+            -UpstreamDir "upstream" `
+            -BloodCliExe "blood-bin\daili-cli.exe" `
+            -BridgeRs "daili\blood-bridge\src\daili_blood.rs"
 
       - name: Install frontend dependencies
         working-directory: upstream
@@ -132,7 +145,7 @@ jobs:
       - name: Fetch upstream sidecars & resources (prebuild)
         working-directory: upstream
         shell: pwsh
-        run: pnpm prebuild
+        run: pnpm run prebuild x86_64-pc-windows-msvc
 
       - name: Build Clash Verge Rev Windows GUI installer (NSIS)
         working-directory: upstream
