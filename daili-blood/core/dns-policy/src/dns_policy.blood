@@ -1,0 +1,49 @@
+namespace daili_dns_policy
+
+pub fn matches_rule(rule: daili_types.RuleEntry, host: str, port: u64) -> bool {
+    let h = host.trim()
+    let p = rule.pattern.trim()
+    match rule.kind {
+        daili_types.MatchKind.DomainExact => h == p,
+        daili_types.MatchKind.DomainSuffix => h == p || h.ends_with(".$p"),
+        daili_types.MatchKind.DomainKeyword => h.contains(p),
+        daili_types.MatchKind.IpPrefix => h.starts_with(p),
+        daili_types.MatchKind.PortExact => p == "$port",
+    }
+}
+
+pub fn route_decision(mode: daili_types.ProxyMode, rules: [daili_types.RuleEntry], host: str, port: u64) -> daili_types.RuleAction {
+    match mode {
+        daili_types.ProxyMode.Direct => return .Direct,
+        daili_types.ProxyMode.Global => return .Proxy,
+        daili_types.ProxyMode.Rule => {}
+    }
+    for i in 0..rules.len() {
+        if matches_rule(rules[i], host, port) {
+            return rules[i].action
+        }
+    }
+    .Direct
+}
+
+pub fn should_query_direct_dns(dns_mode: daili_types.DnsMode, action: daili_types.RuleAction) -> bool {
+    match action {
+        daili_types.RuleAction.Direct => true,
+        daili_types.RuleAction.Reject => false,
+        daili_types.RuleAction.Proxy => match dns_mode {
+            daili_types.DnsMode.FakeIp => false,
+            daili_types.DnsMode.RealIp => true,
+        },
+    }
+}
+
+pub fn allocate_fake_ip_v4(slot: u64) -> str {
+    let bounded = slot % 65534
+    let third = bounded / 256
+    let fourth = (bounded % 256) + 1
+    "198.18.$third.$fourth"
+}
+
+pub fn is_fake_ip_v4(ip: str) -> bool {
+    ip.starts_with("198.18.") || ip.starts_with("198.19.")
+}
