@@ -89,7 +89,7 @@ pub fn dedupe_rules(rules: Vec<daili_types.RuleEntry>) -> Vec<daili_types.RuleEn
     loop (i: u64 = 0) {
         if i >= rules.len() { break }
         let entry = rules[i]
-        if !contains_rule(out.clone(), entry) {
+        if !contains_rule(out, entry) {
             out.push(entry.clone())
         }
         continue(i + 1)
@@ -102,7 +102,7 @@ pub fn dedupe_nodes(nodes: Vec<daili_types.ProxyNode>) -> Vec<daili_types.ProxyN
     loop (i: u64 = 0) {
         if i >= nodes.len() { break }
         let node = nodes[i]
-        if !contains_node_name(out.clone(), node.name) {
+        if !contains_node_name(out, node.name) {
             out.push(node.clone())
         }
         continue(i + 1)
