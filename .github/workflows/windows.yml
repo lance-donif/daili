@@ -64,3 +64,14 @@ jobs:
           name: daili-blood-windows-x64
           path: daili-blood/daili-blood-windows-x64.zip
           if-no-files-found: warn
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'daili-blood Windows x64 (latest)' }}
+          generate_release_notes: true
+          make_latest: "true"
+          files: |
+            daili-blood/daili-blood-windows-x64.zip
+            daili-blood/dist/daili-cli.exe
