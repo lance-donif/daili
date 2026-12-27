@@ -45,13 +45,12 @@ jobs:
         shell: pwsh
         run: blood test --engine vm
 
-      - name: Build Windows workspace (experimental target)
+      - name: Build daili-cli Windows executable
         working-directory: daili-blood
         shell: pwsh
         run: |
-          blood build --target windows-x64 --release
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Get-ChildItem -Recurse -Include *.exe,*.dll | Where-Object { $_.FullName -match "target|out|bin" } | Copy-Item -Destination dist -ErrorAction SilentlyContinue
+          blood build daili_cli.main --target windows-x64 --release -o dist\daili-cli.exe
           Compress-Archive -Path "dist\*" -DestinationPath "daili-blood-windows-x64.zip" -Force
 
       - name: Upload Windows artifact
