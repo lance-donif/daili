@@ -29,12 +29,9 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
           if (-not $bloodExe) {
-            Write-Host "Archive contents:"
-            Get-ChildItem -Path $dest -Recurse | Select-Object -First 40 FullName
             throw "blood.exe not found in extracted archive"
           }
           $bloodDir = $bloodExe.DirectoryName
-          Write-Host "Found blood.exe at: $($bloodExe.FullName)"
           "$bloodDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "BLOOD_HOME=$bloodDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -48,10 +45,10 @@ jobs:
         shell: pwsh
         run: blood check
 
-      - name: Run unit tests (VM engine)
+      - name: Run unit tests (native)
         working-directory: daili-blood
         shell: pwsh
-        run: blood test --engine vm
+        run: blood test
 
       - name: Build daili-cli Windows executable
         working-directory: daili-blood
