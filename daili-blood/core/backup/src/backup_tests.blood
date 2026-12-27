@@ -11,3 +11,26 @@ test "backup retention and totals" {
     assert total_bytes(items) == 500
     assert latest_version(items) == 3
 }
+
+test "snapshot meta json roundtrip" {
+    let snap = SnapshotMeta {
+        id: "snap-42",
+        created_unix: 1735300000,
+        bytes: 4096,
+        config_version: 7,
+        note: "pre-upgrade",
+    }
+    let enc = std.json.encode(snap)
+    let fallback = SnapshotMeta { id: "", created_unix: 0, bytes: 0, config_version: 0, note: "" }
+    let dec = std.json.decode<SnapshotMeta>(enc) catch {
+        _ => {
+            assert false
+            fallback
+        }
+    }
+    assert dec.id == "snap-42"
+    assert dec.created_unix == 1735300000
+    assert dec.bytes == 4096
+    assert dec.config_version == 7
+    assert dec.note == "pre-upgrade"
+}
