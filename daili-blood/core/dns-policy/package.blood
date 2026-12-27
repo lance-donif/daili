@@ -1,0 +1,8 @@
+Package {
+    name: "daili_dns_policy"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
+    ]
+}
