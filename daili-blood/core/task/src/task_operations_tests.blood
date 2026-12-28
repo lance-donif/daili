@@ -1,4 +1,4 @@
-namespace daili_task_v2
+namespace daili_task
 
 priv fn pick_terminal_status(tag: u64) -> TaskStatus {
     match tag {

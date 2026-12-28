@@ -1,6 +1,7 @@
 Workspace {
     members: [
         "core/types",
+        "core/runtime",
         "core/config",
         "core/profile",
         "core/dns-policy",
@@ -17,10 +18,7 @@ Workspace {
         "core/logging",
         "core/draft",
         "core/proxy-view-v2",
-        "core/subscription-v2",
         "core/profile-v2",
-        "core/task-v2",
-        "core/runtime-bundle-v2",
         "core/media-unlock",
         "core/config-render",
         "core/enhance-engine",

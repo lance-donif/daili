@@ -1,4 +1,4 @@
-namespace daili_task_v2
+namespace daili_task
 
 @derive(Copy, Eq, Show)
 pub enum TaskStatus {

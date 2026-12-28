@@ -130,3 +130,16 @@ test "pbt zip deflated roundtrip for arbitrary ascii payload" (seed: u64, mut t:
     }
     assert(restored == payload)
 }
+
+// Only these two names are ever restored. Never turn an archive path into a host path.
+pub fn read_settings_backup(bytes: [u8]) -> Option<(str, str)> {
+    let opts = zip.Options { max_entries: 2, max_archive_bytes: 17825792,
+        max_entry_bytes: 16777216, max_inflated_bytes: 17825792, max_inflate_bytes: 17825792 }
+    let z = zip.Archive.from_bytes_with(bytes, opts) catch { _ => return .None }
+    if z.entries().len() != 2 { return .None }
+    let settings = z.bytes("settings.yaml", opts) catch { _ => return .None }
+    let profile = z.bytes("profile.yaml", opts) catch { _ => return .None }
+    let text = std.text.from_utf8(settings) catch { _ => return .None }
+    let config = std.text.from_utf8(profile) catch { _ => return .None }
+    .Some((text, config))
+}

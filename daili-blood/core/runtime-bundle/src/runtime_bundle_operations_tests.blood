@@ -1,4 +1,4 @@
-namespace daili_runtime_bundle_v2
+namespace daili_runtime_bundle
 
 priv fn sample_sha256() -> str {
     "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF"

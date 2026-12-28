@@ -1,0 +1,219 @@
+namespace daili_runtime
+
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub ok: bool
+    pub text: str
+}
+
+pub fn success(text: str) -> Reply { Reply { ok: true, text: text.clone() } }
+pub fn error(text: str) -> Reply { Reply { ok: false, text: text.clone() } }
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DAILI_HOME") is .Some(dir) {
+        if !dir.is_empty() { return dir }
+    }
+    if std.os.target() is .Windows {
+        return std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? ".", "Daili")
+    }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".config")
+    std.path.join(config, "daili")
+}
+
+pub fn read_text(file: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, limit) catch { _ => return .None }
+    let text = bytes.to_str() catch { _ => return .None }
+    .Some(text)
+}
+
+pub fn settings(dir: str) -> Option<daili_config_store.VergeSettings> needs { std.sys.Fs } {
+    let .Some(raw) = read_text(std.path.join(dir, "settings.yaml"), 65536) else { return .None }
+    daili_config_store.checked_settings(raw)
+}
+
+pub fn record(dir: str, event: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = std.path.join(dir, "events.log")
+    if std.sys.Fs.exists(file)? && std.sys.Fs.stat(file)?.len >= 1048576 {
+        std.sys.Fs.rename(file, "${file}.1")?
+    }
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    daili_observability.append_log_line(file, "$time $event")?
+}
+
+pub fn initialize(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "settings.yaml")
+    if !std.sys.Fs.exists(path)? {
+        std.sys.write_text(path, daili_config_store.render_verge_settings_yaml(daili_config_store.default_verge_settings()))?
+    }
+    let profile = std.path.join(dir, "profile.yaml")
+    if !std.sys.Fs.exists(profile)? {
+        std.sys.write_text(profile, "mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n")?
+    }
+}
+
+pub fn valid_profile(raw: str) -> bool {
+    if raw.len() > 16777216 { return false }
+    let doc = yaml.parse(raw) catch { _ => return false }
+    let .Some(root) = doc.root_id() else { return false }
+    if doc.kind(root) != .Map { return false }
+    let known = false
+    for key in ["proxies", "proxy-groups", "rules", "proxy-providers", "rule-providers"] {
+        if doc.get(root, key) is .Some(id) {
+            let expected: yaml.NodeKind = if key.ends_with("providers") { .Map } else { .Seq }
+            if doc.kind(id) != expected { return false }
+            known = true
+        }
+    }
+    known
+}
+
+pub fn save_profile(dir: str, raw: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_profile(raw) { return error("invalid profile YAML") }
+    let path = std.path.join(dir, "profile.yaml")
+    if read_text(path, 16777216) is .Some(old) {
+        if valid_profile(old) && raw != old {
+            std.sys.write_text(std.path.join(dir, "profile.previous.yaml"), old) catch { _ => return error("cannot save rollback copy") }
+        }
+    }
+    std.sys.write_text(path, raw) catch { _ => return error("cannot save profile") }
+    record(dir, "profile updated") catch { _ => return error("profile saved but log failed") }
+    success("profile saved")
+}
+
+fn update_settings(dir: str, key: str, value: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = settings(dir) else { return error("invalid settings.yaml") }
+    let n = std.num.parse_u64(value) ?? 65536u64
+    let flag = value == "true"
+    if matches_any(key, ["enable_tun", "enable_sys_proxy", "auto_launch", "silent_start", "enable_proxy_guard"])
+        && !flag && value != "false" { return error("expected true or false") }
+    match key {
+        "mixed_port" => s.mixed_port = n
+        "http_port" => s.http_port = n
+        "socks_port" => s.socks_port = n
+        "language" => s.language = value.clone()
+        "enable_tun" => s.enable_tun = flag
+        "enable_sys_proxy" => s.enable_sys_proxy = flag
+        "enable_proxy_guard" => s.enable_proxy_guard = flag
+        "auto_launch" => s.auto_launch = flag
+        "silent_start" => s.silent_start = flag
+        "theme" => s.theme = match value {
+            "dark" => .Dark
+            "light" => .Light
+            "system" => .System
+            _ => return error("unknown theme")
+        }
+        _ => return error("unknown setting")
+    }
+    let issues = daili_config_store.validate_verge_settings(s)
+    if !issues.is_empty() { return error(issues[0]) }
+    let text = daili_config_store.render_verge_settings_yaml(s)
+    if text.len() > 65536 || daili_config_store.checked_settings(text).is_none() { return error("invalid settings") }
+    std.sys.write_text(std.path.join(dir, "settings.yaml"), text) catch { _ => return error("settings write failed") }
+    record(dir, "setting updated: $key") catch { _ => return error("settings saved but log failed") }
+    success(text)
+}
+
+fn backup(dir: str, file: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !file.ends_with(".zip") { return error("use a .zip file") }
+    let .Some(raw) = read_text(std.path.join(dir, "settings.yaml"), 65536) else { return error("missing settings") }
+    let .Some(profile) = read_text(std.path.join(dir, "profile.yaml"), 16777216) else { return error("missing profile") }
+    if daili_config_store.checked_settings(raw).is_none() || !valid_profile(profile) { return error("cannot back up invalid input") }
+    let data = daili_backup.pack_zip_deflated([
+        daili_backup.ZipFileEntry { path: "settings.yaml", content: raw },
+        daili_backup.ZipFileEntry { path: "profile.yaml", content: profile }
+    ]) catch { _ => return error("zip creation failed") }
+    std.sys.Fs.write(file, data) catch { _ => return error("backup write failed") }
+    record(dir, "backup created") catch { _ => return error("backup saved but log failed") }
+    success("backup created")
+}
+
+fn restore(dir: str, file: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 17825792) catch { _ => return error("cannot open archive") }
+    let .Some(pair) = daili_backup.read_settings_backup(bytes.view_of()) else { return error("invalid backup archive") }
+    let (raw, profile) = pair
+    if raw.len() > 65536 || daili_config_store.checked_settings(raw).is_none() || !valid_profile(profile) {
+        return error("invalid backup contents")
+    }
+    let path = std.path.join(dir, "settings.yaml")
+    let .Some(old) = read_text(path, 65536) else { return error("cannot read current settings") }
+    std.sys.write_text(path, raw) catch { _ => return error("settings restore failed") }
+    std.sys.write_text(std.path.join(dir, "profile.yaml"), profile) catch {
+        _ => {
+            std.sys.write_text(path, old) catch { _ => return error("restore and rollback failed") }
+            return error("profile restore failed, settings rolled back")
+        }
+    }
+    record(dir, "backup restored") catch { _ => return error("backup restored but log failed") }
+    success("backup restored")
+}
+
+pub fn local_action(dir: str, args: [str]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let cmd = args[0]
+    if cmd == "init" { return success(dir) }
+    if cmd == "settings" {
+        let .Some(s) = settings(dir) else { return error("invalid settings.yaml") }
+        return success(daili_config_store.render_verge_settings_yaml(s))
+    }
+    if cmd == "logs" { return success(read_text(std.path.join(dir, "events.log"), 2097152) ?? "") }
+    if cmd == "set" && args.len() == 3 { return update_settings(dir, args[1], args[2]) }
+    if args.len() != 2 { return error("expected a file path") }
+    if cmd == "backup" { return backup(dir, args[1]) }
+    if cmd == "restore" { return restore(dir, args[1]) }
+    if cmd == "profile-import" {
+        let .Some(raw) = read_text(args[1], 16777216) else { return error("profile read failed") }
+        return save_profile(dir, raw)
+    }
+    error("unknown command")
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub settings_yaml: str
+    pub profile_yaml: str
+}
+
+fn watch(dir: str, limit: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let previous = ""
+    let last_profile = ""
+    let i = 0u64
+    while limit == 0 || i < limit {
+        let text = read_text(std.path.join(dir, "settings.yaml"), 65536) ?? ""
+        let profile = read_text(std.path.join(dir, "profile.yaml"), 16777216) ?? ""
+        if i == 0 || previous != text || last_profile != profile {
+            let event = if daili_config_store.checked_settings(text).is_some() && valid_profile(profile) {
+                let snap = Snapshot { settings_yaml: text.clone(), profile_yaml: profile.clone() }
+                std.sys.write_text(std.path.join(dir, "active.json"), std.json.encode(snap)) catch {
+                    _ => return error("cannot publish active configuration")
+                }
+                "configuration reloaded"
+            } else { "invalid configuration rejected" }
+            record(dir, event) catch { _ => return error("log write failed") }
+            std.sys.Stdio.write_out("$event\n") catch { _ => return error("stdout closed") }
+            previous = text
+            last_profile = profile
+        }
+        i += 1
+        if limit == 0 || i < limit { std.sys.Clock.sleep(std.time.millis(250)) }
+    }
+    success("watch stopped")
+}
+
+pub fn local_command(args: [str]) -> Option<Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() || !matches_any(args[0], ["init", "settings", "logs", "set", "profile-import", "backup", "restore", "watch"]) {
+        return .None
+    }
+    let dir = home()
+    initialize(dir) catch { _ => return .Some(error("cannot initialize data directory")) }
+    if args[0] == "watch" {
+        let n = if args.len() > 1 { std.num.parse_u64(args[1]) catch { _ => return .Some(error("invalid count")) } } else { 0u64 }
+        return .Some(watch(dir, n))
+    }
+    let reply = std.sys.Fs.with_lock(std.path.join(dir, "state.lock"), .Exclusive, || { local_action(dir, args) }) catch { _ => return .Some(error("state lock failed")) }
+    .Some(reply)
+}
+
+fn matches_any(value: str, items: [str]) -> bool {
+    for item in items { if item == value { return true } }
+    false
+}

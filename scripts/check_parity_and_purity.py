@@ -48,7 +48,7 @@ UPSTREAM_CRATES = [
     ("clash-verge-draft", "core/draft", "pure_logic_done", "Thread-safe async mutex/notify runtime pending"),
     ("clash-verge-proxy-view", "core/proxy-view", "pure_logic_done", "Live Mihomo/Xray controller polling pending"),
     ("clash-verge-runtime-bundle", "core/runtime-bundle", "pure_logic_done", "Runtime bundle disk writer/spawner pending"),
-    ("clash-verge-task", "core/task-v2", "pure_logic_done", "Async executor/timer scheduler pending"),
+    ("clash-verge-task", "core/task", "pure_logic_done", "Async executor/timer scheduler pending"),
     ("clash-verge-logging", "core/logging", "complete", ""),
     ("clash-verge-profile", "core/profile", "pure_logic_done", "Live remote profile sync timer pending"),
     ("clash-verge-media-unlock", "core/media-unlock", "pure_logic_done", "13-site live HTTP unlock probes pending"),
@@ -61,7 +61,7 @@ UPSTREAM_CRATES = [
 SRC_TAURI_DOMAINS = [
     ("core/", 34, 17828, "core/core-lifecycle", "Live proxy core spawn/supervise/health loop & Win32 tray pending"),
     ("utils/", 24, 5114, "core/runtime-utils", "OS helpers, singleton mutex, embedded HTTP server pending"),
-    ("config/", 13, 3988, "core/config-store", "Official YAML 1.2.2 parser wired; live watch & atomic save pending (M1)"),
+    ("config/", 13, 3988, "core/config-store", "Disk settings + validated snapshots; see tests/local_store.py"),
     ("feat/", 17, 3558, "core/feat-actions", "Live OS actions (sysproxy, external TUN config toggle, backup, quit) pending"),
     ("cmd/", 18, 2155, "core/ipc-router", "54 routes + official jsonrpc.Server<H> wired; HTTP/Pipe transport listener pending (M3)"),
     ("enhance/", 2, 338, "core/enhance", "Patch chain + BloodJS sandbox wired in enhance-engine; full YAML-to-JSON bridge pending (M2)"),

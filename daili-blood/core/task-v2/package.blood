@@ -1,6 +1,0 @@
-Package {
-    name: "daili_task_v2"
-    version: "0.1.0"
-    caps: []
-    deps: []
-}

@@ -1,20 +1,7 @@
 namespace daili_config_store
 
 priv fn parse_u64_ascii(s: str, fallback: u64) -> u64 {
-    if s.len() == 0 {
-        return fallback
-    }
-    let acc: u64 = 0
-    let i: u64 = 0
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b < 48 || b > 57 {
-            return fallback
-        }
-        acc = acc * 10 + (b - 48).to_u64()
-        i += 1
-    }
-    acc
+    std.num.parse_u64(s) ?? fallback
 }
 
 priv fn parse_bool_ascii(s: str, fallback: bool) -> bool {
@@ -83,7 +70,7 @@ pub fn parse_verge_settings_yaml(raw: str) -> VergeSettings fails { yaml.Error }
 
 pub fn render_verge_settings_yaml(s: VergeSettings) -> str {
     let th = theme_to_str(s.theme)
-    let lang = s.language.clone()
+    let lang = std.json.encode(s.language)
     let tun = if s.enable_tun { "true" } else { "false" }
     let sysp = if s.enable_sys_proxy { "true" } else { "false" }
     let guard = if s.enable_proxy_guard { "true" } else { "false" }
@@ -143,4 +130,31 @@ test "pbt yaml verge settings roundtrip preserves ports and booleans" (seed: u64
         }
     }
     assert(parsed == s)
+}
+
+// Settings are user input. Reject ambiguous values before any write or reload.
+pub fn checked_settings(raw: str) -> Option<VergeSettings> {
+    let doc = yaml.parse(raw) catch { _ => return .None }
+    let .Some(root) = doc.root_id() else { return .None }
+    if doc.kind(root) != .Map { return .None }
+    for key in ["mixed_port", "socks_port", "http_port", "proxy_guard_duration_sec"] {
+        if doc.get(root, key) is .Some(id) {
+            let n = std.num.parse_u64(doc.as_str(id) ?? "") catch { _ => return .None }
+            if n > 65535 { return .None }
+        }
+    }
+    for key in ["enable_tun", "enable_sys_proxy", "enable_proxy_guard", "auto_launch", "silent_start"] {
+        if doc.get(root, key) is .Some(id) {
+            let value = doc.as_str(id) ?? ""
+            if !matches_any(value, ["true", "True", "TRUE", "false", "False", "FALSE"]) { return .None }
+        }
+    }
+    let s = parse_verge_settings_yaml(raw) catch { _ => return .None }
+    if !validate_verge_settings(s).is_empty() { return .None }
+    .Some(s)
+}
+
+fn matches_any(value: str, items: [str]) -> bool {
+    for item in items { if item == value { return true } }
+    false
 }

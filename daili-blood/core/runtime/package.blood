@@ -1,0 +1,11 @@
+Package {
+    name: "daili_runtime"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Clock, .Stdio, .Random, .Net, .Process]
+    deps: [
+        Dep { name: "daili_config_store", source: .Path { path: "../config-store" }, caps: [] }
+        Dep { name: "daili_backup", source: .Path { path: "../backup" }, caps: [] }
+        Dep { name: "daili_observability", source: .Path { path: "../observability" }, caps: [.Fs] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

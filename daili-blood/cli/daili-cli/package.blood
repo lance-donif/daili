@@ -2,7 +2,7 @@ Package {
     name: "daili_cli"
     version: "0.1.0"
     entry: "daili_cli.main"
-    caps: [.Stdio, .Env, .Fs, .Clock, .Random]
+    caps: [.Stdio, .Env, .Fs, .Clock, .Random, .Net, .Process]
     windows: Windows {
         product: "daili-cli"
         description: "Daili Pure Blood CLI"
@@ -10,6 +10,7 @@ Package {
         copyright: "MIT"
     }
     deps: [
+        Dep { name: "daili_runtime", source: .Path { path: "../../core/runtime" }, caps: [.Fs, .Env, .Clock, .Stdio, .Random, .Net, .Process] },
         Dep { name: "daili_types", source: .Path { path: "../../core/types" }, caps: [] },
         Dep { name: "daili_config", source: .Path { path: "../../core/config" }, caps: [] },
         Dep { name: "daili_dns_policy", source: .Path { path: "../../core/dns-policy" }, caps: [] },
@@ -30,7 +31,6 @@ Package {
         Dep { name: "daili_runtime_utils", source: .Path { path: "../../core/runtime-utils" }, caps: [] },
         Dep { name: "daili_media_unlock", source: .Path { path: "../../core/media-unlock" }, caps: [] },
         Dep { name: "daili_config_render", source: .Path { path: "../../core/config-render" }, caps: [] },
-        Dep { name: "daili_subscription_v2", source: .Path { path: "../../core/subscription-v2" }, caps: [] },
         Dep { name: "daili_profile", source: .Path { path: "../../core/profile" }, caps: [.Fs] },
         Dep { name: "daili_proxy_view", source: .Path { path: "../../core/proxy-view" }, caps: [] },
         Dep { name: "daili_runtime_bundle", source: .Path { path: "../../core/runtime-bundle" }, caps: [] },

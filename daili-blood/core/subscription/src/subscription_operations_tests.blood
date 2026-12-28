@@ -1,4 +1,4 @@
-namespace daili_subscription_v2
+namespace daili_subscription
 
 priv fn make_meta(url: str, interval_min: u64, last_updated: u64, auto_update: bool) -> SubMeta {
     SubMeta {
