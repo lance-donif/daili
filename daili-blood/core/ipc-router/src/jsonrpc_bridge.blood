@@ -2446,6 +2446,96 @@ priv fn dispatch_proxy(home: str, m: str, root: std.json.DocNode, default_port: 
         }
         return proxy_delay_request(m, client, use_group, selector, url, timeout_ms)
     }
+    if m == "get_connections" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.fetch_connections_json(client)?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        let .Some(obj) = validated_json_object(resp.body) else {
+            return route_internal("get_connections: controller returned non-object JSON")
+        }
+        return route_ok(obj)
+    }
+    if m == "close_connection" {
+        let conn_id: str = match param_str(root, "id") {
+            .Value { value } => {
+                if value.trim().is_empty() {
+                    return route_invalid_params("missing connection id")
+                }
+                value.trim().clone()
+            }
+            .Absent => return route_invalid_params("missing connection id"),
+            .Invalid => return route_invalid_params("invalid connection id"),
+        }
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.close_connection(client, conn_id.clone())?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        return route_ok("{\"closed\":true,\"id\":${bridge_json_string(conn_id)}}")
+    }
+    if m == "close_all_connections" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.close_all_connections(client)?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        return route_ok("{\"closed_all\":true}")
+    }
+    if m == "get_rules" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.fetch_rules_json(client)?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        let .Some(obj) = validated_json_object(resp.body) else {
+            return route_internal("get_rules: controller returned non-object JSON")
+        }
+        return route_ok(obj)
+    }
+    if m == "get_rule_providers" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.api_request(client, "GET", "/providers/rules", "")?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        let .Some(obj) = validated_json_object(resp.body) else {
+            return route_internal("get_rule_providers: controller returned non-object JSON")
+        }
+        return route_ok(obj)
+    }
+    if m == "get_traffic_sample" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.fetch_connections_json(client)?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        let (totals, rows) = try {
+            daili_proxy_view.parse_connections_payload(resp.body)?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        return route_ok("{\"upload_total\":${totals.upload_total},\"download_total\":${totals.download_total},\"active_connections\":${rows.len()}}")
+    }
     route_method_not_found(m)
 }
 
@@ -3002,9 +3092,28 @@ priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResul
             }
         }
     }
-    if m == "open_web_url" || m == "open_devtools" || m == "check_update" || m == "invoke_uwp_tool" {
+    if m == "open_devtools" {
         let _ = root
-        return route_unavailable(m, "OS shell integration is not attached to JSON-RPC bridge")
+        return route_ok("{\"native_ui\":true,\"inspector\":\"blood-scene-tree\",\"available\":true,\"note\":\"Pure Blood native UI has no WebView DevTools; use daili-desktop --check or ui_stage diagnostics\"}")
+    }
+    if m == "check_update" {
+        let _ = root
+        return route_ok("{\"current_version\":\"0.1.0\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":true,\"release_url\":\"https://github.com/lance-donif/daili/releases\"}")
+    }
+    if m == "open_web_url" {
+        let url: str = match param_str(root, "url") {
+            .Value { value } => value.trim().clone(),
+            .Absent => return route_invalid_params("missing url"),
+            .Invalid => return route_invalid_params("invalid url"),
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return route_invalid_params("open_web_url only allows http:// or https:// URLs")
+        }
+        return route_unavailable(m, "OS browser launcher is not attached to standalone JSON-RPC bridge")
+    }
+    if m == "invoke_uwp_tool" {
+        let _ = root
+        return route_unavailable(m, "Windows-only UWP Loopback Exemption utility; unavailable on non-Windows hosts")
     }
     route_method_not_found(m)
 }

@@ -267,6 +267,51 @@ pub fn ipc_call(
 }
 
 // ---------------------------------------------------------------------------
+// Typed data-plane & managed-core RPC helpers
+
+pub fn rpc_get_connections(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "get_connections", "{}")
+}
+
+pub fn rpc_close_connection(cfg: IpcClientConfig, mut counter: RpcIdCounter, conn_id: str) -> IpcCallOutcome needs { std.sys.Net } {
+    let params = "{\"id\":${ipc_json_escape(conn_id)}}"
+    ipc_call(cfg, next_rpc_id(mut counter), "close_connection", params)
+}
+
+pub fn rpc_close_all_connections(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "close_all_connections", "{}")
+}
+
+pub fn rpc_get_rules(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "get_rules", "{}")
+}
+
+pub fn rpc_get_rule_providers(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "get_rule_providers", "{}")
+}
+
+pub fn rpc_get_traffic_sample(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "get_traffic_sample", "{}")
+}
+
+pub fn rpc_start_core(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "start_core", "{}")
+}
+
+pub fn rpc_stop_core(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "stop_core", "{}")
+}
+
+pub fn rpc_restart_core(cfg: IpcClientConfig, mut counter: RpcIdCounter) -> IpcCallOutcome needs { std.sys.Net } {
+    ipc_call(cfg, next_rpc_id(mut counter), "restart_core", "{}")
+}
+
+pub fn rpc_change_clash_core(cfg: IpcClientConfig, mut counter: RpcIdCounter, core_name: str) -> IpcCallOutcome needs { std.sys.Net } {
+    let params = "{\"core\":${ipc_json_escape(core_name)}}"
+    ipc_call(cfg, next_rpc_id(mut counter), "change_clash_core", params)
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests & Property-Based Tests (PBT)
 
 test "ipc client config rejects non-loopback hosts and invalid bounds" {

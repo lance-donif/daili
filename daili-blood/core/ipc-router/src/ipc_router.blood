@@ -41,7 +41,7 @@ pub fn classify_command(name: str) -> CmdDomain {
     match name {
         "get_clash_info" | "patch_clash_config" | "patch_clash_mode" | "get_verge_config" | "patch_verge_config" | "get_dns_config" | "update_dns_config" => .Config
         "get_profiles" | "enhance_profiles" | "patch_profiles_config" | "create_profile" | "import_profile" | "delete_profile" | "read_profile_file" => .Profile
-        "get_proxies" | "get_providers_proxies" | "select_node_for_group" | "clash_api_get_proxy_delay" | "proxy_delay_test" | "update_proxy_chain_config_in_runtime" => .Proxy
+        "get_proxies" | "get_providers_proxies" | "select_node_for_group" | "clash_api_get_proxy_delay" | "proxy_delay_test" | "update_proxy_chain_config_in_runtime" | "get_connections" | "close_connection" | "close_all_connections" | "get_rules" | "get_rule_providers" | "get_traffic_sample" => .Proxy
         "save_webdav_config" | "create_webdav_backup" | "list_webdav_backup" | "delete_webdav_backup" | "restore_webdav_backup" | "create_local_backup" | "list_local_backup" => .Backup
         "get_clash_logs" | "clear_logs" | "get_app_dir" | "export_diagnostic_info" | "get_runtime_logs" => .Logging
         "get_unlock_items" | "check_media_unlock" | "check_youtube_unlock" | "check_netflix_unlock" | "check_disney_unlock" => .MediaUnlock
@@ -84,7 +84,7 @@ pub fn all_core_routes() -> Vec<CmdRoute> {
     let names: Vec<str> = [
         "get_clash_info", "patch_clash_config", "patch_clash_mode", "get_verge_config", "patch_verge_config", "get_dns_config", "update_dns_config",
         "get_profiles", "enhance_profiles", "patch_profiles_config", "create_profile", "import_profile", "delete_profile", "read_profile_file",
-        "get_proxies", "get_providers_proxies", "select_node_for_group", "clash_api_get_proxy_delay", "proxy_delay_test", "update_proxy_chain_config_in_runtime",
+        "get_proxies", "get_providers_proxies", "select_node_for_group", "clash_api_get_proxy_delay", "proxy_delay_test", "update_proxy_chain_config_in_runtime", "get_connections", "close_connection", "close_all_connections", "get_rules", "get_rule_providers", "get_traffic_sample",
         "save_webdav_config", "create_webdav_backup", "list_webdav_backup", "delete_webdav_backup", "restore_webdav_backup", "create_local_backup", "list_local_backup",
         "get_clash_logs", "clear_logs", "get_app_dir", "export_diagnostic_info", "get_runtime_logs",
         "get_unlock_items", "check_media_unlock", "check_youtube_unlock", "check_netflix_unlock", "check_disney_unlock",

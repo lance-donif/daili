@@ -9,7 +9,7 @@ test "ipc_router unit tests" {
     assert resolve_route("unknown_cmd").domain == .Unknown
     assert !is_mutating_command("get_clash_info")
     assert is_mutating_command("patch_verge_config")
-    assert all_core_routes().len() == 54
+    assert all_core_routes().len() == 60
 }
 
 test "pbt resolve_route matches policy" (seed: u64, mut random: std.Tape) {

@@ -348,7 +348,7 @@ test "verify: dispatch_line emits structured -32002/-32003/-32601/-32600/-32700 
         .Some(resp) => assert resp.contains("\"code\":-32003"),
         .None => assert false,
     }
-    match dispatch_line(home.clone(), expected_tok.clone(), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"open_web_url\",\"token\":\"verify-secret-token\"}") {
+    match dispatch_line(home.clone(), expected_tok.clone(), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"open_web_url\",\"params\":{\"url\":\"https://example.com\"},\"token\":\"verify-secret-token\"}") {
         .Some(resp) => assert resp.contains("\"code\":-32003"),
         .None => assert false,
     }

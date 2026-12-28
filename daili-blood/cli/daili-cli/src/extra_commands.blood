@@ -43,6 +43,8 @@ struct RequestMeta {
     valid_json: bool,
     id_json: str,
     token: str,
+    method: str,
+    core_param: str,
 }
 
 fn json_string_field(node: std.json.DocNode, key: str) -> str {
@@ -54,17 +56,26 @@ fn json_string_field(node: std.json.DocNode, key: str) -> str {
 
 fn extract_request_meta(line: str) -> RequestMeta {
     let doc = std.json.Doc.parse(line) catch {
-        std.json.Bad { .. } => return RequestMeta { valid_json: false, id_json: "null", token: "".clone() },
+        std.json.Bad { .. } => return RequestMeta { valid_json: false, id_json: "null", token: "".clone(), method: "".clone(), core_param: "".clone() },
     }
     let root = doc.root()
     if !root.is_object() {
-        return RequestMeta { valid_json: false, id_json: "null", token: "".clone() }
+        return RequestMeta { valid_json: false, id_json: "null", token: "".clone(), method: "".clone(), core_param: "".clone() }
     }
     let id_json = match root.get("id") {
         .Some(id_node) => id_node.encode(),
         .None => "null".clone(),
     }
+    let method = json_string_field(root.clone(), "method")
     let top_tok = json_string_field(root.clone(), "token")
+    let core_param = match root.get("params") {
+        .Some(params_node) => if params_node.is_object() {
+            json_string_field(params_node, "core")
+        } else {
+            "".clone()
+        },
+        .None => "".clone(),
+    }
     let tok = if !top_tok.is_empty() {
         top_tok
     } else {
@@ -77,7 +88,7 @@ fn extract_request_meta(line: str) -> RequestMeta {
             .None => "".clone(),
         }
     }
-    RequestMeta { valid_json: true, id_json: id_json, token: tok }
+    RequestMeta { valid_json: true, id_json: id_json, token: tok, method: method, core_param: core_param }
 }
 
 fn send_frame_checked(conn: std.os.Fd, payload: str, label: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
@@ -361,7 +372,7 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
     while open {
         match daili_proxy_ipc.recv_next_frame(conn, mut frame_state, cfg.clone()) {
             daili_proxy_ipc.FrameOutcome.Line { text } => {
-                if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone()) {
+                if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone(), mut svc, mut spawned_core, config_path.clone()) {
                     return cli_err("ipc-serve: write failed", 1)
                 }
             }
@@ -381,7 +392,158 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
     cli_ok("".clone())
 }
 
-fn send_response(conn: std.os.Fd, home: str, tok: str, line: str, ctrl_port: u16, ctrl_secret: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+fn core_jsonrpc_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+fn core_jsonrpc_err(id_json: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${json_escape(msg)}}}"
+}
+
+fn handle_managed_core_rpc(
+    meta: RequestMeta,
+    mut svc: daili_runtime.RuntimeServices,
+    mut spawned_core: Option<std.sys.IoChild>,
+    config_path: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let m = meta.method.clone()
+    if m == "install_service" {
+        if svc.core_binary_path.trim().is_empty() || config_path.trim().is_empty() {
+            return .None
+        }
+        if !daili_core_lifecycle.is_allowed_binary_path(svc.core_binary_path.clone()) {
+            return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "install_service: disallowed core binary"))
+        }
+        let systemd_dir = "${svc.data_dir}/systemd"
+        let _ = std.sys.Fs.make_dir_all(systemd_dir.clone()) catch { _ => {} }
+        let unit_path = "${systemd_dir}/daili-core.service"
+        let unit_body = "[Unit]\nDescription=Daili Pure-Blood Proxy Core\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=${svc.core_binary_path} -f ${config_path}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+        std.sys.Fs.write(unit_path.clone(), std.bytes.of_str(unit_body)) catch {
+            _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "install_service: failed to write systemd unit")),
+        }
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"installed\":true,\"service_name\":\"daili-core.service\",\"manager\":\"systemd-user\",\"unit_path\":${json_escape(unit_path)}}"))
+    }
+    if m == "uninstall_service" {
+        let unit_path = "${svc.data_dir}/systemd/daili-core.service"
+        let existed = std.sys.Fs.exists(unit_path.clone()) catch { _ => false }
+        if existed {
+            std.sys.Fs.remove_tree(unit_path.clone()) catch {
+                _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "uninstall_service: failed to remove systemd unit")),
+            }
+        }
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"installed\":false,\"removed\":${if existed { "true" } else { "false" }},\"service_name\":\"daili-core.service\",\"unit_path\":${json_escape(unit_path)}}"))
+    }
+    if m != "start_core" && m != "stop_core" && m != "restart_core" && m != "change_clash_core" {
+        return .None
+    }
+    if svc.core_binary_path.trim().is_empty() || config_path.trim().is_empty() {
+        return .None
+    }
+    if m == "stop_core" {
+        let prev = move spawned_core
+        spawned_core = .None
+        match prev {
+            .Some(ch) => {
+                let r = daili_runtime.stop_core_sidecar(mut svc, move ch)
+                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":false,\"detail\":${json_escape(r.text)}}"))
+            }
+            .None => {
+                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":false,\"detail\":\"already stopped\"}"))
+            }
+        }
+    }
+    if m == "start_core" {
+        let prev = move spawned_core
+        match prev {
+            .Some(ch) => {
+                spawned_core = .Some(ch)
+                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"detail\":\"already running\",\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
+            }
+            .None => {
+                let child = daili_runtime.start_core_sidecar(mut svc, config_path) catch {
+                    daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+                        spawned_core = .None
+                        return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "start_core: empty binary path"))
+                    }
+                    daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
+                        spawned_core = .None
+                        return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "start_core: disallowed binary"))
+                    }
+                    daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
+                        spawned_core = .None
+                        return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "start_core: invalid config path"))
+                    }
+                    daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
+                        spawned_core = .None
+                        return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "start_core: spawn failed"))
+                    }
+                    daili_core_lifecycle.CoreLaunchError.WaitFailed => {
+                        spawned_core = .None
+                        return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "start_core: wait failed"))
+                    }
+                }
+                spawned_core = .Some(child)
+                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"detail\":\"started\",\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
+            }
+        }
+    }
+    if m == "restart_core" {
+        let prev = move spawned_core
+        match prev {
+            .Some(ch) => {
+                let _ = daili_runtime.stop_core_sidecar(mut svc, move ch)
+            }
+            .None => {}
+        }
+        let child = daili_runtime.start_core_sidecar(mut svc, config_path) catch {
+            daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+                spawned_core = .None
+                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "restart_core: empty binary path"))
+            }
+            daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
+                spawned_core = .None
+                return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "restart_core: disallowed binary"))
+            }
+            daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
+                spawned_core = .None
+                return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "restart_core: invalid config path"))
+            }
+            daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
+                spawned_core = .None
+                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "restart_core: spawn failed"))
+            }
+            daili_core_lifecycle.CoreLaunchError.WaitFailed => {
+                spawned_core = .None
+                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "restart_core: wait failed"))
+            }
+        }
+        spawned_core = .Some(child)
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"restarted\":true,\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
+    }
+    if m == "change_clash_core" {
+        let target = meta.core_param.trim().clone()
+        if target.is_empty() {
+            return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "missing or invalid core name"))
+        }
+        if !daili_core_lifecycle.is_allowed_binary(target.clone()) {
+            return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "disallowed core binary: ${target}"))
+        }
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"core\":${json_escape(target)},\"active_binary\":${json_escape(svc.core_binary_path.clone())},\"allowed\":true}"))
+    }
+    .None
+}
+
+fn send_response(
+    conn: std.os.Fd,
+    home: str,
+    tok: str,
+    line: str,
+    ctrl_port: u16,
+    ctrl_secret: str,
+    mut svc: daili_runtime.RuntimeServices,
+    mut spawned_core: Option<std.sys.IoChild>,
+    config_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return true
@@ -399,11 +561,15 @@ fn send_response(conn: std.os.Fd, home: str, tok: str, line: str, ctrl_port: u16
         let err_wire = daili_proxy_ipc.format_error_jsonrpc(meta.id_json, info)
         return send_frame_checked(conn, err_wire, "ipc-serve")
     }
-    match daili_proxy_ipc.verify_token(tok.clone(), meta.token) {
+    match daili_proxy_ipc.verify_token(tok.clone(), meta.token.clone()) {
         .Some(info) => {
             let err_wire = daili_proxy_ipc.format_error_jsonrpc(meta.id_json, info)
             return send_frame_checked(conn, err_wire, "ipc-serve")
         }
+        .None => {},
+    }
+    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path) {
+        .Some(resp) => return send_frame_checked(conn, resp, "ipc-serve"),
         .None => {},
     }
     let resp_opt = daili_ipc_router.dispatch_line_with_controller(home, tok, trimmed, ctrl_port, ctrl_secret)

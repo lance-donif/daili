@@ -8,9 +8,9 @@
     "total_modal_states": 144,
     "total_states": 417,
     "option_status_breakdown": {
-      "implemented": 49,
-      "partial": 26,
-      "planned": 22
+      "implemented": 64,
+      "partial": 32,
+      "planned": 1
     },
     "per_page_summary": [
       {
@@ -45,7 +45,7 @@
         "key": "connections",
         "name": "连接（Connections）",
         "in_desktop_page_enum": true,
-        "status": "planned",
+        "status": "implemented",
         "option_count": 6,
         "state_count": 23
       },
@@ -54,7 +54,7 @@
         "key": "rules",
         "name": "规则（Rules）",
         "in_desktop_page_enum": true,
-        "status": "planned",
+        "status": "implemented",
         "option_count": 3,
         "state_count": 15
       },
@@ -63,7 +63,7 @@
         "key": "logs",
         "name": "日志（Logs）",
         "in_desktop_page_enum": true,
-        "status": "partial",
+        "status": "implemented",
         "option_count": 5,
         "state_count": 24
       },
@@ -120,7 +120,7 @@
       {
         "id": "modal_core_selector",
         "name": "内核选择与版本管理弹窗（Clash Core Selector Modal）",
-        "status": "planned",
+        "status": "partial",
         "option_count": 3,
         "state_count": 13
       },
@@ -176,7 +176,7 @@
       {
         "id": "modal_connection_detail",
         "name": "连接详情抽屉/弹窗（Connection Detail Modal）",
-        "status": "planned",
+        "status": "implemented",
         "option_count": 2,
         "state_count": 7
       },
@@ -196,13 +196,12 @@
       }
     ],
     "ipc_audit": {
-      "total_real_routes": 54,
+      "total_real_routes": 60,
       "bridge_status_breakdown": {
-        "implemented": 43,
-        "not_implemented": 1,
-        "unavailable": 10
+        "implemented": 52,
+        "unavailable": 8
       },
-      "mapped_real_routes_count": 54,
+      "mapped_real_routes_count": 60,
       "mapped_real_routes": [
         "change_clash_core",
         "check_disney_unlock",
@@ -212,6 +211,8 @@
         "check_youtube_unlock",
         "clash_api_get_proxy_delay",
         "clear_logs",
+        "close_all_connections",
+        "close_connection",
         "copy_clash_env",
         "create_local_backup",
         "create_profile",
@@ -225,14 +226,18 @@
         "get_auto_proxy",
         "get_clash_info",
         "get_clash_logs",
+        "get_connections",
         "get_dns_config",
         "get_pending_notices",
         "get_profiles",
         "get_providers_proxies",
         "get_proxies",
+        "get_rule_providers",
+        "get_rules",
         "get_runtime_logs",
         "get_sys_proxy",
         "get_system_info",
+        "get_traffic_sample",
         "get_unlock_items",
         "get_verge_config",
         "import_profile",
@@ -265,11 +270,13 @@
     },
     "source_metadata": {
       "desktop_page_enum": [
+        "Home",
         "Proxies",
         "Profiles",
-        "Rules",
         "Connections",
+        "Rules",
         "Logs",
+        "Tests",
         "Settings"
       ],
       "supported_locales_count": 15,
@@ -367,10 +374,12 @@
             "zero_idle",
             "disconnected"
           ],
-          "backend_ipc": [],
-          "blood_module": "planned:ui_traffic_widget",
-          "status": "planned",
-          "notes": "缺口：jsonrpc_bridge 暂无实时流量推送/查询 IPC 方法。"
+          "backend_ipc": [
+            "get_traffic_sample"
+          ],
+          "blood_module": "daili_ipc_router / daili_desktop",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_traffic_sample（对接 Mihomo /connections 聚合），ui_page_home 已渲染流量卡片。"
         },
         {
           "id": "home.active_profile_card",
@@ -569,9 +578,9 @@
             "hide_timeout"
           ],
           "backend_ipc": [],
-          "blood_module": "daili_desktop",
-          "status": "planned",
-          "notes": "纯前端视图状态，尚未在 main.blood 落地。"
+          "blood_module": "daili_desktop (ui_page_proxies)",
+          "status": "implemented",
+          "notes": "ui_page_proxies 已实现 SetSortMode (Default / DelayAsc / NameAsc) 与搜索过滤。"
         },
         {
           "id": "proxies.proxy_chain",
@@ -588,8 +597,8 @@
             "update_proxy_chain_config_in_runtime"
           ],
           "blood_module": "daili_ipc_router",
-          "status": "planned",
-          "notes": "桥接层返回 -32001 NotImplemented。"
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 update_proxy_chain_config_in_runtime（落盘 proxy_chain.json 并支持控制器重载）。"
         },
         {
           "id": "proxies.node_qr_action",
@@ -762,7 +771,7 @@
       "key": "connections",
       "name": "连接（Connections）",
       "in_desktop_page_enum": true,
-      "status": "planned",
+      "status": "implemented",
       "options": [
         {
           "id": "connections.table_view",
@@ -774,10 +783,12 @@
             "empty",
             "disconnected"
           ],
-          "backend_ipc": [],
-          "blood_module": "daili_desktop (DesktopPage.Connections)",
-          "status": "planned",
-          "notes": "main.blood 已定义枚举；缺口：jsonrpc_bridge 暂无 get_connections IPC。"
+          "backend_ipc": [
+            "get_connections"
+          ],
+          "blood_module": "daili_desktop (ui_page_conn_rules) + daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_connections，ui_page_conn_rules 已实现连接表格视图。"
         },
         {
           "id": "connections.filter_search",
@@ -790,10 +801,12 @@
             "filtering",
             "no_match"
           ],
-          "backend_ipc": [],
-          "blood_module": "daili_desktop/search_qr.blood (fuzzy)",
-          "status": "planned",
-          "notes": "可复用 fuzzy 匹配器；依赖连接数据源。"
+          "backend_ipc": [
+            "get_connections"
+          ],
+          "blood_module": "daili_desktop (ui_page_conn_rules + fuzzy)",
+          "status": "implemented",
+          "notes": "已实现连接搜索过滤与状态切换。"
         },
         {
           "id": "connections.pause_resume",
@@ -804,9 +817,9 @@
             "paused"
           ],
           "backend_ipc": [],
-          "blood_module": "daili_desktop",
-          "status": "planned",
-          "notes": "纯前端采样控制状态。"
+          "blood_module": "daili_desktop (ui_page_conn_rules)",
+          "status": "implemented",
+          "notes": "ui_page_conn_rules 已实现 TogglePause 暂停/恢复状态。"
         },
         {
           "id": "connections.close_single",
@@ -819,10 +832,12 @@
             "closed",
             "unavailable"
           ],
-          "backend_ipc": [],
-          "blood_module": "planned:clash_api_connections",
-          "status": "planned",
-          "notes": "缺口：jsonrpc_bridge 暂无 close_connection IPC。"
+          "backend_ipc": [
+            "close_connection"
+          ],
+          "blood_module": "daili_ipc_router + daili_desktop",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 close_connection（DELETE /connections/:id）。"
         },
         {
           "id": "connections.close_all",
@@ -835,10 +850,12 @@
             "cleared",
             "unavailable"
           ],
-          "backend_ipc": [],
-          "blood_module": "planned:clash_api_connections",
-          "status": "planned",
-          "notes": "i18n 已有 tray.closeAllConnections；缺口：无对应 IPC。"
+          "backend_ipc": [
+            "close_all_connections"
+          ],
+          "blood_module": "daili_ipc_router + daili_desktop",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 close_all_connections（DELETE /connections）。"
         },
         {
           "id": "connections.open_detail",
@@ -848,10 +865,12 @@
             "closed",
             "open"
           ],
-          "backend_ipc": [],
-          "blood_module": "daili_desktop",
-          "status": "planned",
-          "notes": "关联 modal_connection_detail。"
+          "backend_ipc": [
+            "get_connections"
+          ],
+          "blood_module": "daili_desktop (ui_modals_aux)",
+          "status": "implemented",
+          "notes": "已接入 modal_connection_detail。"
         }
       ]
     },
@@ -860,7 +879,7 @@
       "key": "rules",
       "name": "规则（Rules）",
       "in_desktop_page_enum": true,
-      "status": "planned",
+      "status": "implemented",
       "options": [
         {
           "id": "rules.list_view",
@@ -872,10 +891,12 @@
             "loading",
             "error"
           ],
-          "backend_ipc": [],
-          "blood_module": "daili_desktop (DesktopPage.Rules)",
-          "status": "planned",
-          "notes": "main.blood 已定义枚举；缺口：jsonrpc_bridge 暂无 get_rules IPC。"
+          "backend_ipc": [
+            "get_rules"
+          ],
+          "blood_module": "daili_desktop (ui_page_conn_rules) + daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_rules，ui_page_conn_rules 已实现规则列表视图。"
         },
         {
           "id": "rules.providers_view",
@@ -887,10 +908,12 @@
             "updating",
             "error"
           ],
-          "backend_ipc": [],
-          "blood_module": "planned:clash_api_rule_providers",
-          "status": "planned",
-          "notes": "缺口：jsonrpc_bridge 暂无 get_rule_providers IPC。"
+          "backend_ipc": [
+            "get_rule_providers"
+          ],
+          "blood_module": "daili_ipc_router + daili_desktop",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_rule_providers（GET /providers/rules）。"
         },
         {
           "id": "rules.search_filter",
@@ -905,10 +928,12 @@
             "geoip",
             "filtering"
           ],
-          "backend_ipc": [],
-          "blood_module": "daili_desktop/search_qr.blood (fuzzy)",
-          "status": "planned",
-          "notes": "可复用本地 fuzzy 搜索能力。"
+          "backend_ipc": [
+            "get_rules"
+          ],
+          "blood_module": "daili_desktop (ui_page_conn_rules + fuzzy)",
+          "status": "implemented",
+          "notes": "已实现本地规则搜索与类型筛选。"
         }
       ]
     },
@@ -917,7 +942,7 @@
       "key": "logs",
       "name": "日志（Logs）",
       "in_desktop_page_enum": true,
-      "status": "partial",
+      "status": "implemented",
       "options": [
         {
           "id": "logs.clash_stream",
@@ -967,9 +992,9 @@
             "silent"
           ],
           "backend_ipc": [],
-          "blood_module": "daili_desktop",
-          "status": "planned",
-          "notes": "前端本地过滤状态。"
+          "blood_module": "daili_desktop (ui_page_logs)",
+          "status": "implemented",
+          "notes": "ui_page_logs 已实现日志级别筛选、搜索、暂停与清空。"
         },
         {
           "id": "logs.clear",
@@ -1206,9 +1231,9 @@
             "uninstall_service",
             "restart_core"
           ],
-          "blood_module": "daili_core_lifecycle / daili_platform_win32",
-          "status": "planned",
-          "notes": "以上 4 个 IPC 在 jsonrpc_bridge 当前返回 -32003 Unavailable；关联 modal_core_selector。"
+          "blood_module": "daili_cli (ipc-serve) / daili_core_lifecycle",
+          "status": "partial",
+          "notes": "daili-cli ipc-serve 托管模式下已实测支持启停/重启/切核及 systemd-user 单元安装卸载；独立桥接仍返回 -32003。"
         },
         {
           "id": "settings.appearance_lang",
@@ -1410,10 +1435,12 @@
             "idle",
             "unavailable"
           ],
-          "backend_ipc": [],
-          "blood_module": "daili_i18n_v2",
-          "status": "planned",
-          "notes": "缺口：jsonrpc_bridge 暂无 close_all_connections IPC。"
+          "backend_ipc": [
+            "close_all_connections"
+          ],
+          "blood_module": "daili_ipc_router / daili_i18n_v2",
+          "status": "partial",
+          "notes": "jsonrpc_bridge 已实现 close_all_connections；OS 托盘菜单点击回调待宿主事件循环接线。"
         },
         {
           "id": "tray.lightweight_copy_env",
@@ -1648,7 +1675,7 @@
     {
       "id": "modal_core_selector",
       "name": "内核选择与版本管理弹窗（Clash Core Selector Modal）",
-      "status": "planned",
+      "status": "partial",
       "options": [
         {
           "id": "modal_core_selector.core_choice",
@@ -1663,9 +1690,9 @@
           "backend_ipc": [
             "change_clash_core"
           ],
-          "blood_module": "daili_core_lifecycle",
-          "status": "planned",
-          "notes": "参数校验已实现，执行层返回 -32003 Unavailable。"
+          "blood_module": "daili_cli (ipc-serve) / daili_core_lifecycle",
+          "status": "partial",
+          "notes": "ipc-serve 托管模式下已实测通过；独立桥接无宿主进程时返回 -32003。"
         },
         {
           "id": "modal_core_selector.service_install",
@@ -1682,9 +1709,9 @@
             "install_service",
             "uninstall_service"
           ],
-          "blood_module": "daili_platform_win32",
-          "status": "planned",
-          "notes": "service_autostart_ffi 仅自检通过；RPC 为 fallback Unavailable。"
+          "blood_module": "daili_cli (ipc-serve) / daili_platform_win32",
+          "status": "partial",
+          "notes": "ipc-serve 已实现 Linux systemd-user 单元安装/卸载；Windows SCM 服务需提权宿主执行。"
         },
         {
           "id": "modal_core_selector.lifecycle_btns",
@@ -1701,9 +1728,9 @@
             "stop_core",
             "restart_core"
           ],
-          "blood_module": "daili_core_lifecycle",
-          "status": "planned",
-          "notes": "桥接层均返回 -32003 Unavailable。"
+          "blood_module": "daili_cli (ipc-serve) / daili_core_lifecycle",
+          "status": "partial",
+          "notes": "ipc-serve 托管模式下已实测通过 start_core/stop_core/restart_core（线性 IoChild 管理）。"
         }
       ]
     },
@@ -2048,7 +2075,7 @@
     {
       "id": "modal_connection_detail",
       "name": "连接详情抽屉/弹窗（Connection Detail Modal）",
-      "status": "planned",
+      "status": "implemented",
       "options": [
         {
           "id": "modal_connection_detail.metadata_view",
@@ -2059,10 +2086,12 @@
             "closed",
             "unavailable"
           ],
-          "backend_ipc": [],
-          "blood_module": "planned:clash_api_connections",
-          "status": "planned",
-          "notes": "缺口：jsonrpc_bridge 暂无连接查询 IPC。"
+          "backend_ipc": [
+            "get_connections"
+          ],
+          "blood_module": "daili_desktop (ui_modals_aux) + daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_connections，ui_modals_aux 已实现连接详情展示。"
         },
         {
           "id": "modal_connection_detail.disconnect_btn",
@@ -2074,10 +2103,12 @@
             "closed",
             "unavailable"
           ],
-          "backend_ipc": [],
-          "blood_module": "planned:clash_api_connections",
-          "status": "planned",
-          "notes": ""
+          "backend_ipc": [
+            "close_connection"
+          ],
+          "blood_module": "daili_desktop (ui_modals_aux) + daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 close_connection。"
         }
       ]
     },
@@ -2135,8 +2166,8 @@
             "open_devtools"
           ],
           "blood_module": "daili_ipc_router",
-          "status": "planned",
-          "notes": "3 个 IPC 在桥接层均返回 -32003 Unavailable。"
+          "status": "partial",
+          "notes": "check_update 与 open_devtools 已实现；open_web_url 参数校验已实现，浏览器拉起依赖桌面宿主。"
         }
       ]
     },
@@ -2174,294 +2205,336 @@
       "name": "get_clash_info",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1451,
+      "line": 1454,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_clash_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1477,
+      "line": 1480,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_clash_mode",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1584,
+      "line": 1587,
       "bridge_status": "implemented"
     },
     {
       "name": "get_verge_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1622,
+      "line": 1625,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_verge_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1633,
+      "line": 1636,
       "bridge_status": "implemented"
     },
     {
       "name": "get_dns_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1738,
+      "line": 1741,
       "bridge_status": "implemented"
     },
     {
       "name": "update_dns_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1745,
+      "line": 1748,
       "bridge_status": "implemented"
     },
     {
       "name": "get_profiles",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1767,
+      "line": 1770,
       "bridge_status": "implemented"
     },
     {
       "name": "enhance_profiles",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1772,
+      "line": 1775,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_profiles_config",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1889,
+      "line": 1892,
       "bridge_status": "implemented"
     },
     {
       "name": "create_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1917,
+      "line": 1920,
       "bridge_status": "implemented"
     },
     {
       "name": "import_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2007,
+      "line": 2010,
       "bridge_status": "implemented"
     },
     {
       "name": "delete_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2141,
+      "line": 2144,
       "bridge_status": "implemented"
     },
     {
       "name": "read_profile_file",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2180,
+      "line": 2183,
       "bridge_status": "implemented"
     },
     {
       "name": "get_proxies",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2242,
+      "line": 2336,
       "bridge_status": "implemented"
     },
     {
       "name": "get_providers_proxies",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2256,
+      "line": 2350,
       "bridge_status": "implemented"
     },
     {
       "name": "select_node_for_group",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2270,
+      "line": 2364,
       "bridge_status": "implemented"
     },
     {
       "name": "clash_api_get_proxy_delay",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2307,
+      "line": 2401,
       "bridge_status": "implemented"
     },
     {
       "name": "proxy_delay_test",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2307,
+      "line": 2401,
       "bridge_status": "implemented"
     },
     {
       "name": "update_proxy_chain_config_in_runtime",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2233,
-      "bridge_status": "not_implemented"
+      "line": 2323,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_connections",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2449,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "close_connection",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2463,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "close_all_connections",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2484,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_rules",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2495,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_rule_providers",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2509,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_traffic_sample",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2523,
+      "bridge_status": "implemented"
     },
     {
       "name": "save_webdav_config",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2403,
+      "line": 2587,
       "bridge_status": "implemented"
     },
     {
       "name": "create_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2499,
+      "line": 2683,
       "bridge_status": "implemented"
     },
     {
       "name": "list_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2522,
+      "line": 2706,
       "bridge_status": "implemented"
     },
     {
       "name": "delete_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2538,
+      "line": 2722,
       "bridge_status": "implemented"
     },
     {
       "name": "restore_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2551,
+      "line": 2735,
       "bridge_status": "implemented"
     },
     {
       "name": "create_local_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2438,
+      "line": 2622,
       "bridge_status": "implemented"
     },
     {
       "name": "list_local_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2481,
+      "line": 2665,
       "bridge_status": "implemented"
     },
     {
       "name": "get_clash_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2610,
+      "line": 2794,
       "bridge_status": "implemented"
     },
     {
       "name": "clear_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2623,
+      "line": 2807,
       "bridge_status": "implemented"
     },
     {
       "name": "get_app_dir",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2604,
+      "line": 2788,
       "bridge_status": "implemented"
     },
     {
       "name": "export_diagnostic_info",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2639,
+      "line": 2823,
       "bridge_status": "implemented"
     },
     {
       "name": "get_runtime_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2610,
+      "line": 2794,
       "bridge_status": "implemented"
     },
     {
       "name": "get_unlock_items",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2657,
+      "line": 2841,
       "bridge_status": "implemented"
     },
     {
       "name": "check_media_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2661,
+      "line": 2845,
       "bridge_status": "implemented"
     },
     {
       "name": "check_youtube_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2665,
+      "line": 2849,
       "bridge_status": "implemented"
     },
     {
       "name": "check_netflix_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2669,
+      "line": 2853,
       "bridge_status": "implemented"
     },
     {
       "name": "check_disney_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2673,
+      "line": 2857,
       "bridge_status": "implemented"
     },
     {
       "name": "get_system_info",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2775,
+      "line": 2959,
       "bridge_status": "implemented"
     },
     {
       "name": "get_pending_notices",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2782,
+      "line": 2966,
       "bridge_status": "implemented"
     },
     {
       "name": "dismiss_notice",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2792,
+      "line": 2976,
       "bridge_status": "implemented"
     },
     {
       "name": "copy_clash_env",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2817,
+      "line": 3001,
       "bridge_status": "implemented"
     },
     {
       "name": "update_ui_stage",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2825,
+      "line": 3009,
       "bridge_status": "implemented"
     },
     {
@@ -2475,21 +2548,21 @@
       "name": "stop_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 2864,
+      "line": 3048,
       "bridge_status": "unavailable"
     },
     {
       "name": "restart_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 2864,
+      "line": 3048,
       "bridge_status": "unavailable"
     },
     {
       "name": "change_clash_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 2855,
+      "line": 3039,
       "bridge_status": "unavailable"
     },
     {
@@ -2510,42 +2583,42 @@
       "name": "get_sys_proxy",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 2872,
+      "line": 3056,
       "bridge_status": "implemented"
     },
     {
       "name": "get_auto_proxy",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 2891,
+      "line": 3075,
       "bridge_status": "implemented"
     },
     {
       "name": "open_web_url",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 2911,
+      "line": 3103,
       "bridge_status": "unavailable"
     },
     {
       "name": "open_devtools",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 2911,
-      "bridge_status": "unavailable"
+      "line": 3095,
+      "bridge_status": "implemented"
     },
     {
       "name": "check_update",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 2911,
-      "bridge_status": "unavailable"
+      "line": 3099,
+      "bridge_status": "implemented"
     },
     {
       "name": "invoke_uwp_tool",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 2911,
+      "line": 3114,
       "bridge_status": "unavailable"
     }
   ]

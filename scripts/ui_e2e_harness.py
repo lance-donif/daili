@@ -1331,6 +1331,10 @@ class BloodDriver(UiDriver):
         "get_profiles",
         "get_proxies",
         "get_providers_proxies",
+        "get_connections",
+        "get_rules",
+        "get_rule_providers",
+        "get_traffic_sample",
         "get_clash_logs",
         "get_runtime_logs",
         "get_app_dir",
@@ -1340,19 +1344,37 @@ class BloodDriver(UiDriver):
         "get_sys_proxy",
         "get_auto_proxy",
         "list_local_backup",
+        "open_devtools",
+        "check_update",
     })
+
+    SAFE_WRITE_RPC_PARAMS: Dict[str, Dict[str, Any]] = {
+        "patch_clash_mode": {"mode": "rule"},
+        "update_proxy_chain_config_in_runtime": {"name": "e2e-chain", "nodes": ["DIRECT"]},
+        "close_all_connections": {},
+        "clear_logs": {},
+        "create_local_backup": {"name": "e2e-backup.zip"},
+        "change_clash_core": {"core": "mihomo"},
+        "restart_core": {},
+        "stop_core": {},
+        "start_core": {},
+        "install_service": {},
+        "uninstall_service": {},
+    }
 
     def __init__(
         self,
         binary_path: Optional[str] = None,
         rpc_endpoint: Optional[str] = None,
         rpc_token: Optional[str] = None,
+        allow_write: bool = False,
         window: bool = False,
         timeout: float = 3.0,
     ) -> None:
         self.binary_path = binary_path.strip() if binary_path else None
         self.rpc_endpoint = rpc_endpoint.strip() if rpc_endpoint else None
         self.rpc_token = rpc_token.strip() if rpc_token else None
+        self.allow_write = allow_write
         self.window = window
         self.timeout = timeout
         self._ready = False
@@ -1512,12 +1534,19 @@ class BloodDriver(UiDriver):
             )
 
         ro_methods = [m for m in case.required_ipc if m in self.READ_ONLY_RPC_METHODS]
-        if self._is_tcp and ro_methods:
+        write_methods = (
+            [m for m in case.required_ipc if m in self.SAFE_WRITE_RPC_PARAMS]
+            if self.allow_write
+            else []
+        )
+        run_methods = ro_methods + [m for m in write_methods if m not in ro_methods]
+        if self._is_tcp and run_methods:
             passed_asserts: List[str] = []
             failed_asserts: List[str] = []
-            for method in ro_methods:
+            for method in run_methods:
                 try:
-                    resp = self._tcp_call(method)
+                    params = self.SAFE_WRITE_RPC_PARAMS.get(method, {})
+                    resp = self._tcp_call(method, params)
                     if "result" in resp and "error" not in resp:
                         passed_asserts.append(f"rpc:{method}:ok")
                     else:
@@ -1538,7 +1567,7 @@ class BloodDriver(UiDriver):
                     else f"Live TCP JSON-RPC probe failed: {failed_asserts}"
                 ),
                 observed_states=[],
-                checked_ipc=ro_methods,
+                checked_ipc=run_methods,
                 assertions_passed=passed_asserts,
                 assertions_failed=failed_asserts,
                 negative_assertions_passed=list(case.negative_assertions[:1]),
@@ -1861,6 +1890,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Optional bearer token for tcp:// daili-cli ipc-serve JSON-RPC",
     )
     parser.add_argument(
+        "--allow-write",
+        action="store_true",
+        help="Enable safe isolated write & managed-core RPC probes in --target blood mode",
+    )
+    parser.add_argument(
         "--window",
         action="store_true",
         help="Indicate GUI window mode when targeting daili-desktop",
@@ -1878,6 +1912,7 @@ def create_driver(
             binary_path=args.bin_path,
             rpc_endpoint=args.rpc_endpoint,
             rpc_token=args.rpc_token,
+            allow_write=args.allow_write,
             window=args.window,
         )
     if args.target == "contract-check":
