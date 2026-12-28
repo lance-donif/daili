@@ -1,0 +1,368 @@
+namespace daili_sysproxy_tun
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable GuardState and TunConfig transitions via
+// `verify.spec.explore` and checks property invariants via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum SysproxyTunModelAct {
+    GuardSuccess
+    GuardFailure
+    ToggleGuard
+    ToggleTun
+    SetStackSystem
+    SetStackGVisor
+    SetStackMixed
+    SetMtuTooLow
+    SetMtuMinValid
+    SetMtuDefault
+    SetMtuMaxValid
+    SetMtuTooHigh
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct SysproxyTunModelState {
+    pub guard_enabled: bool
+    pub consecutive_failures: u64
+    pub tun_enabled: bool
+    pub stack_tag: u64
+    pub mtu_tag: u64
+}
+
+fn stack_to_tag(stack: TunStack) -> u64 {
+    match stack {
+        .System => 0u64
+        .GVisor => 1u64
+        .Mixed => 2u64
+    }
+}
+
+fn tag_to_stack(tag: u64) -> TunStack {
+    if tag == 0u64 {
+        .System
+    } else if tag == 1u64 {
+        .GVisor
+    } else {
+        .Mixed
+    }
+}
+
+fn tag_to_mtu(tag: u64) -> u64 {
+    if tag == 0u64 {
+        1279u64
+    } else if tag == 1u64 {
+        1280u64
+    } else if tag == 2u64 {
+        1500u64
+    } else if tag == 3u64 {
+        9000u64
+    } else {
+        9001u64
+    }
+}
+
+fn model_to_guard(s: SysproxyTunModelState) -> GuardState {
+    GuardState {
+        enabled: s.guard_enabled,
+        consecutive_failures: s.consecutive_failures,
+        max_failures: 2u64,
+        duration_sec: 30u64,
+    }
+}
+
+fn model_to_tun_config(s: SysproxyTunModelState) -> TunConfig {
+    TunConfig {
+        enable: s.tun_enabled,
+        stack: tag_to_stack(s.stack_tag),
+        auto_route: true,
+        auto_detect_interface: true,
+        strict_route: false,
+        mtu: tag_to_mtu(s.mtu_tag),
+    }
+}
+
+fn toggle_tun_config(cfg: TunConfig) -> TunConfig {
+    TunConfig {
+        enable: !cfg.enable,
+        stack: cfg.stack,
+        auto_route: cfg.auto_route,
+        auto_detect_interface: cfg.auto_detect_interface,
+        strict_route: cfg.strict_route,
+        mtu: cfg.mtu,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SysproxyTunModel {}
+
+impl verify.Model<SysproxyTunModelState, SysproxyTunModelAct> for SysproxyTunModel {
+    fn init(_m: Self, mut out: Vec<SysproxyTunModelState>) {
+        out.push(SysproxyTunModelState {
+            guard_enabled: true,
+            consecutive_failures: 0u64,
+            tun_enabled: false,
+            stack_tag: 0u64,
+            mtu_tag: 2u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: SysproxyTunModelState, mut out: Vec<SysproxyTunModelAct>) {
+        out.push(.GuardSuccess)
+        out.push(.GuardFailure)
+        out.push(.ToggleGuard)
+        out.push(.ToggleTun)
+        out.push(.SetStackSystem)
+        out.push(.SetStackGVisor)
+        out.push(.SetStackMixed)
+        out.push(.SetMtuTooLow)
+        out.push(.SetMtuMinValid)
+        out.push(.SetMtuDefault)
+        out.push(.SetMtuMaxValid)
+        out.push(.SetMtuTooHigh)
+    }
+
+    fn step(_m: Self, s: SysproxyTunModelState, a: SysproxyTunModelAct) -> Option<SysproxyTunModelState> {
+        let g = model_to_guard(s)
+        let cfg = model_to_tun_config(s)
+        match a {
+            .GuardSuccess => {
+                let ng = record_guard_result(g, true)
+                .Some(SysproxyTunModelState {
+                    guard_enabled: ng.enabled,
+                    consecutive_failures: ng.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .GuardFailure => {
+                let ng = record_guard_result(g, false)
+                .Some(SysproxyTunModelState {
+                    guard_enabled: ng.enabled,
+                    consecutive_failures: ng.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .ToggleGuard => {
+                let next_enabled = !s.guard_enabled
+                let next_failures = if next_enabled { 0u64 } else { s.consecutive_failures }
+                .Some(SysproxyTunModelState {
+                    guard_enabled: next_enabled,
+                    consecutive_failures: next_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .ToggleTun => {
+                let ncfg = toggle_tun_config(cfg)
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: ncfg.enable,
+                    stack_tag: stack_to_tag(ncfg.stack),
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .SetStackSystem => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: 0u64,
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .SetStackGVisor => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: 1u64,
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .SetStackMixed => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: 2u64,
+                    mtu_tag: s.mtu_tag,
+                })
+            }
+            .SetMtuTooLow => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: 0u64,
+                })
+            }
+            .SetMtuMinValid => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: 1u64,
+                })
+            }
+            .SetMtuDefault => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: 2u64,
+                })
+            }
+            .SetMtuMaxValid => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: 3u64,
+                })
+            }
+            .SetMtuTooHigh => {
+                .Some(SysproxyTunModelState {
+                    guard_enabled: s.guard_enabled,
+                    consecutive_failures: s.consecutive_failures,
+                    tun_enabled: s.tun_enabled,
+                    stack_tag: s.stack_tag,
+                    mtu_tag: 4u64,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SysproxyTunModelState, mut broken: Vec<verify.FailureId>) {
+        let g = model_to_guard(s)
+        let cfg = model_to_tun_config(s)
+
+        if g.enabled && g.max_failures > 0u64 && g.consecutive_failures >= g.max_failures {
+            broken.push(verify.FailureId.invariant("sysproxy_tun", verify.FailureKind.Custom("guard_tripped_still_enabled")))
+        }
+        if g.max_failures > 0u64 && g.consecutive_failures > g.max_failures {
+            broken.push(verify.FailureId.invariant("sysproxy_tun", verify.FailureKind.Custom("guard_failures_exceed_max")))
+        }
+        if !g.enabled && (record_guard_result(g, true) != g || record_guard_result(g, false) != g) {
+            broken.push(verify.FailureId.invariant("sysproxy_tun", verify.FailureKind.Custom("disabled_guard_mutated")))
+        }
+
+        let mtu_ok = validate_tun_mtu(cfg.mtu)
+        if mtu_ok != (cfg.mtu >= 1280u64 && cfg.mtu <= 9000u64) {
+            broken.push(verify.FailureId.invariant("sysproxy_tun", verify.FailureKind.Custom("mtu_validation_mismatch")))
+        }
+
+        let stack_name = tun_stack_name(cfg.stack)
+        if stack_name.len() == 0u64 {
+            broken.push(verify.FailureId.invariant("sysproxy_tun", verify.FailureKind.Custom("empty_tun_stack_name")))
+        }
+
+        let plan_ok = try {
+            let plan = plan_tun_injection(cfg)?
+            let yaml = render_tun_injection_yaml(plan)
+            tun_injection_config(plan) == cfg
+                && yaml.starts_with("tun:\n  enable: ")
+                && yaml.ends_with("\n  mtu: ${cfg.mtu}\n")
+        } catch {
+            TunInjectionError.InvalidMtu { mtu } => {
+                !mtu_ok && mtu == cfg.mtu
+            }
+        }
+        if !plan_ok {
+            broken.push(verify.FailureId.invariant("sysproxy_tun", verify.FailureKind.Custom("tun_injection_plan_soundness")))
+        }
+    }
+}
+
+impl verify.Named<SysproxyTunModelAct> for SysproxyTunModel {
+    fn action_name(_m: Self, a: SysproxyTunModelAct) -> str {
+        match a {
+            .GuardSuccess => "GuardSuccess"
+            .GuardFailure => "GuardFailure"
+            .ToggleGuard => "ToggleGuard"
+            .ToggleTun => "ToggleTun"
+            .SetStackSystem => "SetStackSystem"
+            .SetStackGVisor => "SetStackGVisor"
+            .SetStackMixed => "SetStackMixed"
+            .SetMtuTooLow => "SetMtuTooLow"
+            .SetMtuMinValid => "SetMtuMinValid"
+            .SetMtuDefault => "SetMtuDefault"
+            .SetMtuMaxValid => "SetMtuMaxValid"
+            .SetMtuTooHigh => "SetMtuTooHigh"
+        }
+    }
+}
+
+test "verify: SysproxyTunModel exhaustively proves safety invariants" {
+    let sp = verify.spec<SysproxyTunModel, SysproxyTunModelState, SysproxyTunModelAct>(SysproxyTunModel {})
+    let explored = sp.explore(.{ name: "sysproxy_tun_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: validate_tun_mtu matches exact closed interval [1280, 9000]" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let mtu = t.draw<u64>()
+        validate_tun_mtu(mtu) == (mtu >= 1280u64 && mtu <= 9000u64)
+    }
+}
+
+test "verify: toggle_tun_config is an involution preserving config and plan validity" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let enable = (t.draw<u64>() % 2u64) == 1u64
+        let stack = tag_to_stack(t.draw<u64>() % 3u64)
+        let auto_route = (t.draw<u64>() % 2u64) == 1u64
+        let auto_detect = (t.draw<u64>() % 2u64) == 1u64
+        let strict_route = (t.draw<u64>() % 2u64) == 1u64
+        let mtu = t.draw<u64>() % 12000u64
+        let cfg = TunConfig {
+            enable: enable,
+            stack: stack,
+            auto_route: auto_route,
+            auto_detect_interface: auto_detect,
+            strict_route: strict_route,
+            mtu: mtu,
+        }
+        let once = toggle_tun_config(cfg)
+        let twice = toggle_tun_config(once)
+        let involution_ok = (twice == cfg) && (once.enable == !cfg.enable)
+        let plan_matches = try {
+            let plan = plan_tun_injection(twice)?
+            validate_tun_mtu(mtu) && tun_injection_config(plan) == cfg
+        } catch {
+            TunInjectionError.InvalidMtu { mtu: bad_mtu } => {
+                !validate_tun_mtu(mtu) && bad_mtu == mtu
+            }
+        }
+        involution_ok && plan_matches
+    }
+}
+
+test "verify: record_guard_result disabled-absorbing and success-resets" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let enabled = (t.draw<u64>() % 2u64) == 1u64
+        let max_f = t.draw<u64>() % 8u64
+        let cur_f = t.draw<u64>() % 8u64
+        let dur = t.draw<u64>()
+        let ok = (t.draw<u64>() % 2u64) == 1u64
+        let g = GuardState {
+            enabled: enabled,
+            consecutive_failures: cur_f,
+            max_failures: max_f,
+            duration_sec: dur,
+        }
+        if !enabled {
+            record_guard_result(g, ok) == g
+        } else {
+            let after_ok = record_guard_result(g, true)
+            after_ok.enabled && after_ok.consecutive_failures == 0u64 && after_ok.max_failures == max_f && after_ok.duration_sec == dur
+        }
+    }
+}

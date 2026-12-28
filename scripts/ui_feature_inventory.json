@@ -1,0 +1,2552 @@
+{
+  "summary": {
+    "total_pages": 9,
+    "total_page_options": 64,
+    "total_page_states": 273,
+    "total_modals": 14,
+    "total_modal_options": 33,
+    "total_modal_states": 144,
+    "total_states": 417,
+    "option_status_breakdown": {
+      "implemented": 49,
+      "partial": 26,
+      "planned": 22
+    },
+    "per_page_summary": [
+      {
+        "id": "page_home",
+        "key": "home",
+        "name": "首页 / 概览（Home / Dashboard）",
+        "in_desktop_page_enum": false,
+        "status": "partial",
+        "option_count": 9,
+        "state_count": 39
+      },
+      {
+        "id": "page_proxies",
+        "key": "proxies",
+        "name": "代理（Proxies）",
+        "in_desktop_page_enum": true,
+        "status": "partial",
+        "option_count": 8,
+        "state_count": 34
+      },
+      {
+        "id": "page_profiles",
+        "key": "profiles",
+        "name": "订阅 / 配置（Profiles）",
+        "in_desktop_page_enum": true,
+        "status": "partial",
+        "option_count": 8,
+        "state_count": 36
+      },
+      {
+        "id": "page_connections",
+        "key": "connections",
+        "name": "连接（Connections）",
+        "in_desktop_page_enum": true,
+        "status": "planned",
+        "option_count": 6,
+        "state_count": 23
+      },
+      {
+        "id": "page_rules",
+        "key": "rules",
+        "name": "规则（Rules）",
+        "in_desktop_page_enum": true,
+        "status": "planned",
+        "option_count": 3,
+        "state_count": 15
+      },
+      {
+        "id": "page_logs",
+        "key": "logs",
+        "name": "日志（Logs）",
+        "in_desktop_page_enum": true,
+        "status": "partial",
+        "option_count": 5,
+        "state_count": 24
+      },
+      {
+        "id": "page_tests",
+        "key": "tests",
+        "name": "测试 / 解锁检测（Tests / Media Unlock）",
+        "in_desktop_page_enum": false,
+        "status": "partial",
+        "option_count": 6,
+        "state_count": 29
+      },
+      {
+        "id": "page_settings",
+        "key": "settings",
+        "name": "设置（Settings）",
+        "in_desktop_page_enum": true,
+        "status": "partial",
+        "option_count": 10,
+        "state_count": 43
+      },
+      {
+        "id": "page_tray_hotkeys",
+        "key": "tray_hotkeys",
+        "name": "系统托盘菜单与全局热键（Tray & Global Hotkeys）",
+        "in_desktop_page_enum": false,
+        "status": "partial",
+        "option_count": 9,
+        "state_count": 30
+      }
+    ],
+    "per_modal_summary": [
+      {
+        "id": "modal_profile_edit",
+        "name": "新建/编辑订阅与配置弹窗（Profile Edit / Create Modal）",
+        "status": "implemented",
+        "option_count": 3,
+        "state_count": 14
+      },
+      {
+        "id": "modal_script_yaml_editor",
+        "name": "增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal）",
+        "status": "partial",
+        "option_count": 3,
+        "state_count": 11
+      },
+      {
+        "id": "modal_qr_code",
+        "name": "订阅二维码弹窗（QR Code Modal）",
+        "status": "partial",
+        "option_count": 2,
+        "state_count": 6
+      },
+      {
+        "id": "modal_core_selector",
+        "name": "内核选择与版本管理弹窗（Clash Core Selector Modal）",
+        "status": "planned",
+        "option_count": 3,
+        "state_count": 13
+      },
+      {
+        "id": "modal_sysproxy_tun_guard",
+        "name": "系统代理与 TUN 设置弹窗（SysProxy / TUN Guard Modal）",
+        "status": "partial",
+        "option_count": 3,
+        "state_count": 12
+      },
+      {
+        "id": "modal_dns_config",
+        "name": "DNS 覆写设置弹窗（DNS Config Modal）",
+        "status": "implemented",
+        "option_count": 2,
+        "state_count": 7
+      },
+      {
+        "id": "modal_network_ports",
+        "name": "网络接口与端口设置弹窗（Network / Ports Modal）",
+        "status": "implemented",
+        "option_count": 2,
+        "state_count": 8
+      },
+      {
+        "id": "modal_webdav_backup",
+        "name": "WebDAV 备份与恢复弹窗（WebDAV Backup / Restore Modal）",
+        "status": "implemented",
+        "option_count": 2,
+        "state_count": 12
+      },
+      {
+        "id": "modal_local_backup",
+        "name": "本地备份/导出/导入弹窗（Local Backup Modal）",
+        "status": "implemented",
+        "option_count": 2,
+        "state_count": 8
+      },
+      {
+        "id": "modal_hotkey_recorder",
+        "name": "全局热键录制弹窗（Hotkey Recorder Modal）",
+        "status": "partial",
+        "option_count": 2,
+        "state_count": 9
+      },
+      {
+        "id": "modal_theme_layout_misc",
+        "name": "外观主题与语言设置弹窗（Theme / Layout / Misc Settings Modal）",
+        "status": "partial",
+        "option_count": 3,
+        "state_count": 21
+      },
+      {
+        "id": "modal_connection_detail",
+        "name": "连接详情抽屉/弹窗（Connection Detail Modal）",
+        "status": "planned",
+        "option_count": 2,
+        "state_count": 7
+      },
+      {
+        "id": "modal_about_diagnostics",
+        "name": "关于与诊断/更新弹窗（About / Diagnostics Modal）",
+        "status": "partial",
+        "option_count": 3,
+        "state_count": 10
+      },
+      {
+        "id": "modal_confirm_danger",
+        "name": "确认/危险操作弹窗（Confirm Dialog: 删除配置/清空日志/重启内核/关闭连接等）",
+        "status": "partial",
+        "option_count": 1,
+        "state_count": 6
+      }
+    ],
+    "ipc_audit": {
+      "total_real_routes": 54,
+      "bridge_status_breakdown": {
+        "implemented": 43,
+        "not_implemented": 1,
+        "unavailable": 10
+      },
+      "mapped_real_routes_count": 54,
+      "mapped_real_routes": [
+        "change_clash_core",
+        "check_disney_unlock",
+        "check_media_unlock",
+        "check_netflix_unlock",
+        "check_update",
+        "check_youtube_unlock",
+        "clash_api_get_proxy_delay",
+        "clear_logs",
+        "copy_clash_env",
+        "create_local_backup",
+        "create_profile",
+        "create_webdav_backup",
+        "delete_profile",
+        "delete_webdav_backup",
+        "dismiss_notice",
+        "enhance_profiles",
+        "export_diagnostic_info",
+        "get_app_dir",
+        "get_auto_proxy",
+        "get_clash_info",
+        "get_clash_logs",
+        "get_dns_config",
+        "get_pending_notices",
+        "get_profiles",
+        "get_providers_proxies",
+        "get_proxies",
+        "get_runtime_logs",
+        "get_sys_proxy",
+        "get_system_info",
+        "get_unlock_items",
+        "get_verge_config",
+        "import_profile",
+        "install_service",
+        "invoke_uwp_tool",
+        "list_local_backup",
+        "list_webdav_backup",
+        "open_devtools",
+        "open_web_url",
+        "patch_clash_config",
+        "patch_clash_mode",
+        "patch_profiles_config",
+        "patch_verge_config",
+        "proxy_delay_test",
+        "read_profile_file",
+        "restart_core",
+        "restore_webdav_backup",
+        "save_webdav_config",
+        "select_node_for_group",
+        "start_core",
+        "stop_core",
+        "uninstall_service",
+        "update_dns_config",
+        "update_proxy_chain_config_in_runtime",
+        "update_ui_stage"
+      ],
+      "unmapped_real_routes_count": 0,
+      "unmapped_real_routes": [],
+      "unknown_frontend_ipc_refs": []
+    },
+    "source_metadata": {
+      "desktop_page_enum": [
+        "Proxies",
+        "Profiles",
+        "Rules",
+        "Connections",
+        "Logs",
+        "Settings"
+      ],
+      "supported_locales_count": 15,
+      "supported_locales": [
+        "ar",
+        "de",
+        "en",
+        "es",
+        "fa",
+        "id",
+        "jp",
+        "ko",
+        "pt",
+        "ru",
+        "tr",
+        "tt",
+        "vi",
+        "zh",
+        "zhtw"
+      ]
+    }
+  },
+  "pages": [
+    {
+      "id": "page_home",
+      "key": "home",
+      "name": "首页 / 概览（Home / Dashboard）",
+      "in_desktop_page_enum": false,
+      "status": "partial",
+      "options": [
+        {
+          "id": "home.mode_switch",
+          "name": "出站模式切换（Rule / Global / Direct）",
+          "description": "顶部快捷切换 Clash 出站模式并持久化 active_mode。",
+          "states": [
+            "rule",
+            "global",
+            "direct",
+            "switching",
+            "error"
+          ],
+          "backend_ipc": [
+            "patch_clash_mode",
+            "get_clash_info"
+          ],
+          "blood_module": "daili_feat_actions / daili_desktop",
+          "status": "implemented",
+          "notes": "main.blood 支持 set_mode；jsonrpc_bridge 已实现 patch_clash_mode。"
+        },
+        {
+          "id": "home.sysproxy_toggle",
+          "name": "系统代理开关卡片",
+          "description": "一键开关系统代理并显示监听端口（127.0.0.1:mixed_port）。",
+          "states": [
+            "enabled",
+            "disabled",
+            "applying",
+            "guard_stopped",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_sys_proxy",
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_feat_actions / daili_platform_win32",
+          "status": "partial",
+          "notes": "核心状态机与 Win32 plan 已实现；OS 真实代理写入需 Windows Shell 绑定。"
+        },
+        {
+          "id": "home.tun_toggle",
+          "name": "TUN 虚拟网卡开关卡片",
+          "description": "显示 TUN 启用状态与 MTU 校验结果，切换 TUN 模式。",
+          "states": [
+            "enabled",
+            "disabled",
+            "invalid_mtu",
+            "requires_service",
+            "error"
+          ],
+          "backend_ipc": [
+            "patch_verge_config",
+            "get_verge_config"
+          ],
+          "blood_module": "daili_sysproxy_tun / daili_feat_actions",
+          "status": "partial",
+          "notes": "MTU 校验与注入计划已实现；实际网卡拉起依赖 CoreService。"
+        },
+        {
+          "id": "home.traffic_summary",
+          "name": "实时上下行速率与流量汇总卡片",
+          "description": "展示当前上传/下载速率、总流量与折线趋势。",
+          "states": [
+            "streaming",
+            "paused",
+            "zero_idle",
+            "disconnected"
+          ],
+          "backend_ipc": [],
+          "blood_module": "planned:ui_traffic_widget",
+          "status": "planned",
+          "notes": "缺口：jsonrpc_bridge 暂无实时流量推送/查询 IPC 方法。"
+        },
+        {
+          "id": "home.active_profile_card",
+          "name": "当前订阅信息卡片",
+          "description": "展示激活配置名称、更新时间、剩余流量与快捷更新按钮。",
+          "states": [
+            "loaded",
+            "empty",
+            "updating",
+            "expired",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_profiles",
+            "enhance_profiles"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": "数据来自 get_profiles，增强执行走 enhance_profiles。"
+        },
+        {
+          "id": "home.core_status_card",
+          "name": "内核运行状态卡片",
+          "description": "展示 Clash/Mihomo 运行状态、内核名称与版本、重启入口。",
+          "states": [
+            "running",
+            "stopped",
+            "restarting",
+            "unavailable",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_clash_info",
+            "restart_core",
+            "start_core",
+            "stop_core"
+          ],
+          "blood_module": "daili_core_lifecycle",
+          "status": "partial",
+          "notes": "get_clash_info 可用；start_core/stop_core/restart_core 在桥接层返回 -32003 Unavailable。"
+        },
+        {
+          "id": "home.notices_banner",
+          "name": "系统通知与警告横幅",
+          "description": "展示待处理通知（如代理守护停止、内核冲突）并支持忽略。",
+          "states": [
+            "visible",
+            "empty",
+            "dismissing",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_pending_notices",
+            "dismiss_notice"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "notices.json 持久化读写已在 jsonrpc_bridge 实现。"
+        },
+        {
+          "id": "home.ip_info_card",
+          "name": "出口 IP 与系统信息摘要",
+          "description": "展示系统信息与快捷环境复制入口。",
+          "states": [
+            "loaded",
+            "loading",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "get_system_info",
+            "copy_clash_env"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "partial",
+          "notes": "get_system_info 与 copy_clash_env 已实现；公网 IP 检测无独立 IPC。"
+        },
+        {
+          "id": "home.dashboard_customization",
+          "name": "首页卡片显隐与轻量模式入口",
+          "description": "切换进入轻量模式（仅托盘运行）及 UI 阶段状态同步。",
+          "states": [
+            "normal",
+            "lightweight",
+            "quitting"
+          ],
+          "backend_ipc": [
+            "update_ui_stage"
+          ],
+          "blood_module": "daili_feat_actions",
+          "status": "implemented",
+          "notes": "update_ui_stage 驱动 AppMode（normal / lightweight / quitting）。"
+        }
+      ]
+    },
+    {
+      "id": "page_proxies",
+      "key": "proxies",
+      "name": "代理（Proxies）",
+      "in_desktop_page_enum": true,
+      "status": "partial",
+      "options": [
+        {
+          "id": "proxies.group_list",
+          "name": "策略组列表与节点网格",
+          "description": "展示所有代理策略组（Selector/URLTest/Fallback/LoadBalance）及成员节点。",
+          "states": [
+            "loaded",
+            "empty",
+            "loading",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_proxies"
+          ],
+          "blood_module": "daili_desktop / daili_ipc_router",
+          "status": "implemented",
+          "notes": "main.blood DesktopPage.Proxies 为默认首页。"
+        },
+        {
+          "id": "proxies.node_select",
+          "name": "节点切换",
+          "description": "在指定策略组中选择目标代理节点。",
+          "states": [
+            "selected",
+            "switching",
+            "failed"
+          ],
+          "backend_ipc": [
+            "select_node_for_group"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 select_node_for_group。"
+        },
+        {
+          "id": "proxies.providers_view",
+          "name": "代理集合（Proxy Providers）",
+          "description": "展示外部代理集合及节点明细。",
+          "states": [
+            "loaded",
+            "empty",
+            "updating",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_providers_proxies"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_providers_proxies。"
+        },
+        {
+          "id": "proxies.delay_test",
+          "name": "节点/分组延迟测速",
+          "description": "对单个节点或整个策略组发起 URL 延迟测试。",
+          "states": [
+            "idle",
+            "testing",
+            "fast",
+            "medium",
+            "slow",
+            "timeout",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "clash_api_get_proxy_delay",
+            "proxy_delay_test"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "partial",
+          "notes": "已接入 loopback Mihomo controller（proxy_delay_request），依赖受管内核控制器可达。"
+        },
+        {
+          "id": "proxies.fuzzy_search",
+          "name": "节点模糊搜索",
+          "description": "按名称模糊匹配过滤节点列表。",
+          "states": [
+            "idle",
+            "filtering",
+            "matched",
+            "no_match"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop/search_qr.blood (fuzzy)",
+          "status": "implemented",
+          "notes": "纯本地调用 fuzzy_search_nodes，无需后端 IPC。"
+        },
+        {
+          "id": "proxies.sort_filter",
+          "name": "节点排序与状态筛选",
+          "description": "按默认/延迟/名称排序，支持隐藏不可用节点。",
+          "states": [
+            "default",
+            "by_delay_asc",
+            "by_name_asc",
+            "hide_timeout"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop",
+          "status": "planned",
+          "notes": "纯前端视图状态，尚未在 main.blood 落地。"
+        },
+        {
+          "id": "proxies.proxy_chain",
+          "name": "代理链（链式代理）运行时配置",
+          "description": "在运行时更新链式代理节点组合。",
+          "states": [
+            "disabled",
+            "active",
+            "updating",
+            "unavailable",
+            "error"
+          ],
+          "backend_ipc": [
+            "update_proxy_chain_config_in_runtime"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "planned",
+          "notes": "桥接层返回 -32001 NotImplemented。"
+        },
+        {
+          "id": "proxies.node_qr_action",
+          "name": "节点二维码分享按钮",
+          "description": "从节点卡片打开二维码弹窗分享 URI。",
+          "states": [
+            "ready",
+            "encoded",
+            "encode_failed"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop/search_qr.blood (qr)",
+          "status": "implemented",
+          "notes": "本地调用 encode_node_qr_size / qr.encode_str。"
+        }
+      ]
+    },
+    {
+      "id": "page_profiles",
+      "key": "profiles",
+      "name": "订阅 / 配置（Profiles）",
+      "in_desktop_page_enum": true,
+      "status": "partial",
+      "options": [
+        {
+          "id": "profiles.list",
+          "name": "订阅/配置卡片列表",
+          "description": "列出本地与远程订阅配置，标识当前激活项。",
+          "states": [
+            "loaded",
+            "empty",
+            "loading",
+            "corrupted"
+          ],
+          "backend_ipc": [
+            "get_profiles"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": "main.blood DesktopPage.Profiles 已注册。"
+        },
+        {
+          "id": "profiles.create_import",
+          "name": "新建 / URL 导入配置",
+          "description": "支持新建空白配置或从订阅 URL / 文件导入。",
+          "states": [
+            "idle",
+            "creating",
+            "importing",
+            "validating",
+            "success",
+            "error"
+          ],
+          "backend_ipc": [
+            "create_profile",
+            "import_profile"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 create_profile 与 import_profile。"
+        },
+        {
+          "id": "profiles.activate_switch",
+          "name": "激活 / 切换配置",
+          "description": "切换当前生效的订阅并触发配置覆写。",
+          "states": [
+            "active",
+            "inactive",
+            "switching",
+            "error"
+          ],
+          "backend_ipc": [
+            "patch_profiles_config"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": "通过 patch_profiles_config 更新 current。"
+        },
+        {
+          "id": "profiles.enhance_merge",
+          "name": "应用增强配置（Merge / Script）",
+          "description": "合并全局与单配置的覆写/脚本并重新渲染。",
+          "states": [
+            "idle",
+            "enhancing",
+            "success",
+            "failed"
+          ],
+          "backend_ipc": [
+            "enhance_profiles"
+          ],
+          "blood_module": "daili_profile / daili_config_render",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 enhance_profiles。"
+        },
+        {
+          "id": "profiles.read_edit",
+          "name": "查看 / 编辑配置文件内容",
+          "description": "读取 YAML/Script 文件内容并拉起语法高亮编辑器。",
+          "states": [
+            "closed",
+            "loading",
+            "editing",
+            "dirty",
+            "syntax_error",
+            "saved"
+          ],
+          "backend_ipc": [
+            "read_profile_file",
+            "patch_profiles_config"
+          ],
+          "blood_module": "daili_profile / daili_desktop/search_qr.blood (syntax)",
+          "status": "partial",
+          "notes": "read_profile_file 与 syntax 高亮已就绪；保存覆写与编辑器 UI 待完善。"
+        },
+        {
+          "id": "profiles.delete",
+          "name": "删除配置（二次确认）",
+          "description": "删除指定订阅配置并防止误删当前激活项。",
+          "states": [
+            "idle",
+            "confirming",
+            "deleting",
+            "deleted",
+            "error"
+          ],
+          "backend_ipc": [
+            "delete_profile"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": "删除前触发 modal_confirm_danger。"
+        },
+        {
+          "id": "profiles.qr_share",
+          "name": "订阅二维码展示",
+          "description": "生成并展示订阅链接/节点 URI 的二维码。",
+          "states": [
+            "ready",
+            "modal_open",
+            "encode_failed"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop/search_qr.blood (qr)",
+          "status": "implemented",
+          "notes": "调用 modal_qr_code。"
+        },
+        {
+          "id": "profiles.reactivate_update_all",
+          "name": "全部更新 / 重新激活订阅",
+          "description": "批量刷新所有远程订阅并触发通知。",
+          "states": [
+            "idle",
+            "updating_all",
+            "partial_failure",
+            "completed"
+          ],
+          "backend_ipc": [
+            "enhance_profiles",
+            "get_profiles"
+          ],
+          "blood_module": "daili_profile",
+          "status": "partial",
+          "notes": "缺口：暂无独立的 update_all_profiles IPC，需前端循环触发或后续新增。"
+        }
+      ]
+    },
+    {
+      "id": "page_connections",
+      "key": "connections",
+      "name": "连接（Connections）",
+      "in_desktop_page_enum": true,
+      "status": "planned",
+      "options": [
+        {
+          "id": "connections.table_view",
+          "name": "活跃连接列表 / 表格视图",
+          "description": "展示目标地址、协议、规则、代理链、上传/下载与时长。",
+          "states": [
+            "streaming",
+            "paused",
+            "empty",
+            "disconnected"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop (DesktopPage.Connections)",
+          "status": "planned",
+          "notes": "main.blood 已定义枚举；缺口：jsonrpc_bridge 暂无 get_connections IPC。"
+        },
+        {
+          "id": "connections.filter_search",
+          "name": "连接关键词搜索与状态筛选",
+          "description": "按主机、IP、进程名、代理组过滤活跃或已关闭连接。",
+          "states": [
+            "all",
+            "active_only",
+            "closed_only",
+            "filtering",
+            "no_match"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop/search_qr.blood (fuzzy)",
+          "status": "planned",
+          "notes": "可复用 fuzzy 匹配器；依赖连接数据源。"
+        },
+        {
+          "id": "connections.pause_resume",
+          "name": "暂停 / 恢复实时刷新",
+          "description": "冻结当前连接快照以便排查问题。",
+          "states": [
+            "live",
+            "paused"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop",
+          "status": "planned",
+          "notes": "纯前端采样控制状态。"
+        },
+        {
+          "id": "connections.close_single",
+          "name": "关闭单条连接",
+          "description": "断开选中的单条活跃连接。",
+          "states": [
+            "idle",
+            "confirming",
+            "closing",
+            "closed",
+            "unavailable"
+          ],
+          "backend_ipc": [],
+          "blood_module": "planned:clash_api_connections",
+          "status": "planned",
+          "notes": "缺口：jsonrpc_bridge 暂无 close_connection IPC。"
+        },
+        {
+          "id": "connections.close_all",
+          "name": "关闭全部连接",
+          "description": "一键断开当前所有活跃连接（弹出确认）。",
+          "states": [
+            "idle",
+            "confirming",
+            "closing",
+            "cleared",
+            "unavailable"
+          ],
+          "backend_ipc": [],
+          "blood_module": "planned:clash_api_connections",
+          "status": "planned",
+          "notes": "i18n 已有 tray.closeAllConnections；缺口：无对应 IPC。"
+        },
+        {
+          "id": "connections.open_detail",
+          "name": "打开连接详情抽屉",
+          "description": "点击任意连接行查看完整元数据与分流链。",
+          "states": [
+            "closed",
+            "open"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop",
+          "status": "planned",
+          "notes": "关联 modal_connection_detail。"
+        }
+      ]
+    },
+    {
+      "id": "page_rules",
+      "key": "rules",
+      "name": "规则（Rules）",
+      "in_desktop_page_enum": true,
+      "status": "planned",
+      "options": [
+        {
+          "id": "rules.list_view",
+          "name": "路由规则列表",
+          "description": "展示当前生效规则的类型、载荷、目标策略与命中次数。",
+          "states": [
+            "loaded",
+            "empty",
+            "loading",
+            "error"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop (DesktopPage.Rules)",
+          "status": "planned",
+          "notes": "main.blood 已定义枚举；缺口：jsonrpc_bridge 暂无 get_rules IPC。"
+        },
+        {
+          "id": "rules.providers_view",
+          "name": "规则集合（Rule Providers）",
+          "description": "展示外部规则集名称、行为模式、条目数与更新时间。",
+          "states": [
+            "loaded",
+            "empty",
+            "updating",
+            "error"
+          ],
+          "backend_ipc": [],
+          "blood_module": "planned:clash_api_rule_providers",
+          "status": "planned",
+          "notes": "缺口：jsonrpc_bridge 暂无 get_rule_providers IPC。"
+        },
+        {
+          "id": "rules.search_filter",
+          "name": "规则搜索与类型筛选",
+          "description": "按 DOMAIN / IP-CIDR / PROCESS-NAME 等规则类型筛选与模糊搜索。",
+          "states": [
+            "all",
+            "domain",
+            "ip_cidr",
+            "process",
+            "geosite",
+            "geoip",
+            "filtering"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop/search_qr.blood (fuzzy)",
+          "status": "planned",
+          "notes": "可复用本地 fuzzy 搜索能力。"
+        }
+      ]
+    },
+    {
+      "id": "page_logs",
+      "key": "logs",
+      "name": "日志（Logs）",
+      "in_desktop_page_enum": true,
+      "status": "partial",
+      "options": [
+        {
+          "id": "logs.clash_stream",
+          "name": "Clash 内核日志视图",
+          "description": "展示内核运行日志，支持按级别过滤与自动滚动。",
+          "states": [
+            "streaming",
+            "paused",
+            "empty",
+            "loading",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_clash_logs"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_clash_logs。"
+        },
+        {
+          "id": "logs.runtime_logs",
+          "name": "应用运行时日志视图",
+          "description": "切换查看 daili 自身运行时日志。",
+          "states": [
+            "loaded",
+            "empty",
+            "loading",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_runtime_logs"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 get_runtime_logs。"
+        },
+        {
+          "id": "logs.level_filter",
+          "name": "日志级别筛选",
+          "description": "按 debug / info / warning / error / silent 过滤日志。",
+          "states": [
+            "all",
+            "debug",
+            "info",
+            "warning",
+            "error",
+            "silent"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop",
+          "status": "planned",
+          "notes": "前端本地过滤状态。"
+        },
+        {
+          "id": "logs.clear",
+          "name": "清空日志（二次确认）",
+          "description": "清空本地日志文件并刷新视图。",
+          "states": [
+            "idle",
+            "confirming",
+            "clearing",
+            "cleared",
+            "error"
+          ],
+          "backend_ipc": [
+            "clear_logs"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "触发 modal_confirm_danger，确认后调用 clear_logs。"
+        },
+        {
+          "id": "logs.open_dir_export",
+          "name": "获取日志目录 / 导出诊断包",
+          "description": "查询应用目录并导出诊断信息。",
+          "states": [
+            "ready",
+            "exporting",
+            "exported",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_app_dir",
+            "export_diagnostic_info"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "get_app_dir 与 export_diagnostic_info 均已实现。"
+        }
+      ]
+    },
+    {
+      "id": "page_tests",
+      "key": "tests",
+      "name": "测试 / 解锁检测（Tests / Media Unlock）",
+      "in_desktop_page_enum": false,
+      "status": "partial",
+      "options": [
+        {
+          "id": "tests.unlock_items",
+          "name": "解锁检测项列表",
+          "description": "获取所有预设的流媒体与 AI 服务解锁检测项。",
+          "states": [
+            "loaded",
+            "empty",
+            "loading",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_unlock_items"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "后端已实现；main.blood DesktopPage 暂未加入 Tests 枚举。"
+        },
+        {
+          "id": "tests.check_all_media",
+          "name": "一键全部解锁检测",
+          "description": "批量运行所有流媒体解锁探测。",
+          "states": [
+            "idle",
+            "testing",
+            "unlocked",
+            "restricted",
+            "failed"
+          ],
+          "backend_ipc": [
+            "check_media_unlock"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 check_media_unlock。"
+        },
+        {
+          "id": "tests.check_youtube",
+          "name": "YouTube Premium 解锁检测",
+          "description": "单项检测 YouTube 区域与 Premium 支持。",
+          "states": [
+            "idle",
+            "testing",
+            "yes",
+            "no",
+            "failed"
+          ],
+          "backend_ipc": [
+            "check_youtube_unlock"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 check_youtube_unlock。"
+        },
+        {
+          "id": "tests.check_netflix",
+          "name": "Netflix 解锁检测",
+          "description": "单项检测 Netflix 原创/非原创解锁状态。",
+          "states": [
+            "idle",
+            "testing",
+            "yes",
+            "originals_only",
+            "no",
+            "failed"
+          ],
+          "backend_ipc": [
+            "check_netflix_unlock"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 check_netflix_unlock。"
+        },
+        {
+          "id": "tests.check_disney",
+          "name": "Disney+ 解锁检测",
+          "description": "单项检测 Disney+ 解锁区域。",
+          "states": [
+            "idle",
+            "testing",
+            "yes",
+            "no",
+            "failed"
+          ],
+          "backend_ipc": [
+            "check_disney_unlock"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge 已实现 check_disney_unlock。"
+        },
+        {
+          "id": "tests.custom_url_test",
+          "name": "自定义 URL 延迟测试卡片",
+          "description": "类似 Clash Verge Rev 的 Tests 页自定义站点测速。",
+          "states": [
+            "idle",
+            "testing",
+            "reachable",
+            "timeout"
+          ],
+          "backend_ipc": [
+            "proxy_delay_test"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "partial",
+          "notes": "proxy_delay_test 已接入 loopback Mihomo controller（proxy_delay_request），依赖受管内核控制器可达。"
+        }
+      ]
+    },
+    {
+      "id": "page_settings",
+      "key": "settings",
+      "name": "设置（Settings）",
+      "in_desktop_page_enum": true,
+      "status": "partial",
+      "options": [
+        {
+          "id": "settings.system_proxy_tun",
+          "name": "系统代理 / 代理守护 / TUN 设置入口",
+          "description": "开关系统代理、守护进程与 TUN 模式，或打开详设弹窗。",
+          "states": [
+            "enabled",
+            "disabled",
+            "applying",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_verge_config",
+            "patch_verge_config",
+            "get_sys_proxy",
+            "get_auto_proxy"
+          ],
+          "blood_module": "daili_config_store / daili_feat_actions",
+          "status": "partial",
+          "notes": "关联 modal_sysproxy_tun_guard；OS 代理写入与 TUN 拉起依赖宿主 Shell/CoreService。"
+        },
+        {
+          "id": "settings.clash_ports_network",
+          "name": "混合/SOCKS/HTTP 端口与 Clash 基础配置入口",
+          "description": "查看与编辑端口（默认 7897）并校验端口冲突。",
+          "states": [
+            "valid",
+            "port_collision",
+            "saving",
+            "saved",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_clash_info",
+            "patch_clash_config",
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_config_store",
+          "status": "implemented",
+          "notes": "has_port_collision 在后端强校验；关联 modal_network_ports。"
+        },
+        {
+          "id": "settings.dns_override",
+          "name": "DNS 覆写配置入口",
+          "description": "开启或配置 Clash DNS 覆写规则。",
+          "states": [
+            "enabled",
+            "disabled",
+            "invalid_dns",
+            "saved"
+          ],
+          "backend_ipc": [
+            "get_dns_config",
+            "update_dns_config"
+          ],
+          "blood_module": "daili_config_store / daili_ipc_router",
+          "status": "implemented",
+          "notes": "关联 modal_dns_config；token 不会写入 DNS 配置。"
+        },
+        {
+          "id": "settings.core_service",
+          "name": "Clash 内核选择与系统服务管理",
+          "description": "切换内核版本及安装/卸载后台服务。",
+          "states": [
+            "running",
+            "stopped",
+            "switching",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "change_clash_core",
+            "install_service",
+            "uninstall_service",
+            "restart_core"
+          ],
+          "blood_module": "daili_core_lifecycle / daili_platform_win32",
+          "status": "planned",
+          "notes": "以上 4 个 IPC 在 jsonrpc_bridge 当前返回 -32003 Unavailable；关联 modal_core_selector。"
+        },
+        {
+          "id": "settings.appearance_lang",
+          "name": "主题模式与界面语言设置",
+          "description": "切换 System / Light / Dark 主题及 15 种语言。",
+          "states": [
+            "system",
+            "light",
+            "dark",
+            "locale_applied"
+          ],
+          "backend_ipc": [
+            "get_verge_config",
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_desktop / daili_i18n_v2",
+          "status": "implemented",
+          "notes": "locales.blood 已内置 15 种语言：ar, de, en, es, fa, id, jp, ko, pt, ru, tr, tt, vi, zh, zhtw。"
+        },
+        {
+          "id": "settings.autolaunch_silent",
+          "name": "开机自启与静默启动",
+          "description": "控制 auto_launch 与 silent_start。",
+          "states": [
+            "enabled",
+            "disabled",
+            "invalid_path",
+            "applying"
+          ],
+          "backend_ipc": [
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_platform_win32 / daili_feat_actions",
+          "status": "partial",
+          "notes": "注册表值拼装与校验已实现；真实写入需 Windows Shell。"
+        },
+        {
+          "id": "settings.backup_webdav_local",
+          "name": "WebDAV 与本地备份入口",
+          "description": "配置 WebDAV 或执行本地快照备份与恢复。",
+          "states": [
+            "unconfigured",
+            "ready",
+            "backing_up",
+            "restoring",
+            "error"
+          ],
+          "backend_ipc": [
+            "save_webdav_config",
+            "create_webdav_backup",
+            "list_webdav_backup",
+            "delete_webdav_backup",
+            "restore_webdav_backup",
+            "create_local_backup",
+            "list_local_backup"
+          ],
+          "blood_module": "daili_webdav_backup / daili_ipc_router",
+          "status": "implemented",
+          "notes": "关联 modal_webdav_backup 与 modal_local_backup。"
+        },
+        {
+          "id": "settings.hotkeys_entry",
+          "name": "全局热键配置入口",
+          "description": "打开热键录制弹窗绑定快捷键。",
+          "states": [
+            "idle",
+            "recording",
+            "bound",
+            "conflict"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_platform_win32 / daili_feat_actions",
+          "status": "partial",
+          "notes": "Win32 修饰键与 WM_HOTKEY 解码自检已实现；关联 modal_hotkey_recorder。"
+        },
+        {
+          "id": "settings.about_diag_update",
+          "name": "关于 / 诊断导出 / 检查更新 / UWP / DevTools",
+          "description": "打开关于与诊断弹窗，调用系统工具。",
+          "states": [
+            "ready",
+            "checking_update",
+            "exporting",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "export_diagnostic_info",
+            "get_app_dir",
+            "check_update",
+            "open_web_url",
+            "open_devtools",
+            "invoke_uwp_tool"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "partial",
+          "notes": "export_diagnostic_info/get_app_dir 可用；check_update/open_web_url/open_devtools/invoke_uwp_tool 返回 -32003。"
+        },
+        {
+          "id": "settings.ipc_connection",
+          "name": "本地 JSON-RPC 2.0 回环连接诊断",
+          "description": "验证 127.0.0.1 回环地址、token 鉴权、超时与重试上限。",
+          "states": [
+            "valid",
+            "non_loopback_rejected",
+            "empty_token",
+            "retry_exceeded",
+            "bare_bool_rejected"
+          ],
+          "backend_ipc": [
+            "get_verge_config"
+          ],
+          "blood_module": "daili_desktop/ipc_client.blood",
+          "status": "implemented",
+          "notes": "默认 timeout=5000ms (max 60000ms)，max_retries=1 (hard max 3)。"
+        }
+      ]
+    },
+    {
+      "id": "page_tray_hotkeys",
+      "key": "tray_hotkeys",
+      "name": "系统托盘菜单与全局热键（Tray & Global Hotkeys）",
+      "in_desktop_page_enum": false,
+      "status": "partial",
+      "options": [
+        {
+          "id": "tray.dashboard_toggle",
+          "name": "托盘：打开/隐藏主窗口（Dashboard）",
+          "description": "对应 i18n tray.dashboard 与 CMD_TOGGLE_DASHBOARD。",
+          "states": [
+            "visible",
+            "hidden",
+            "lightweight"
+          ],
+          "backend_ipc": [
+            "update_ui_stage"
+          ],
+          "blood_module": "daili_platform_win32 / daili_i18n_v2",
+          "status": "partial",
+          "notes": "菜单 ID 与状态机自检已实现，真实窗口绑定需 Windows 运行时 WndProc。"
+        },
+        {
+          "id": "tray.outbound_modes",
+          "name": "托盘：出站模式子菜单（Rule / Global / Direct）",
+          "description": "对应 tray.outboundModes / ruleMode / globalMode / directMode。",
+          "states": [
+            "rule",
+            "global",
+            "direct"
+          ],
+          "backend_ipc": [
+            "patch_clash_mode"
+          ],
+          "blood_module": "daili_feat_actions / daili_i18n_v2",
+          "status": "implemented",
+          "notes": "15 语言均含对应翻译键。"
+        },
+        {
+          "id": "tray.profiles_proxies_quick",
+          "name": "托盘：订阅与节点快捷切换菜单",
+          "description": "对应 tray.profiles 与 tray.proxies。",
+          "states": [
+            "loaded",
+            "empty",
+            "switching"
+          ],
+          "backend_ipc": [
+            "get_profiles",
+            "patch_profiles_config",
+            "get_proxies",
+            "select_node_for_group"
+          ],
+          "blood_module": "daili_profile / daili_ipc_router",
+          "status": "partial",
+          "notes": "后端能力已就绪，托盘动态菜单构建待接 UI Shell。"
+        },
+        {
+          "id": "tray.sysproxy_tun_toggle",
+          "name": "托盘：系统代理与 TUN 快捷开关",
+          "description": "对应 tray.systemProxy、tray.tunMode 与 tooltip 状态文案。",
+          "states": [
+            "sys_on_tun_off",
+            "sys_off_tun_on",
+            "both_on",
+            "both_off"
+          ],
+          "backend_ipc": [
+            "get_sys_proxy",
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_platform_win32 / daili_feat_actions",
+          "status": "partial",
+          "notes": "dispatch_tray_menu_command 已映射 ToggleSystemProxy。"
+        },
+        {
+          "id": "tray.close_all_connections",
+          "name": "托盘：关闭所有连接",
+          "description": "对应 tray.closeAllConnections。",
+          "states": [
+            "idle",
+            "unavailable"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_i18n_v2",
+          "status": "planned",
+          "notes": "缺口：jsonrpc_bridge 暂无 close_all_connections IPC。"
+        },
+        {
+          "id": "tray.lightweight_copy_env",
+          "name": "托盘：轻量模式与复制环境变量",
+          "description": "对应 tray.lightweightMode 与 tray.copyEnv。",
+          "states": [
+            "normal",
+            "lightweight",
+            "copied"
+          ],
+          "backend_ipc": [
+            "update_ui_stage",
+            "copy_clash_env"
+          ],
+          "blood_module": "daili_feat_actions / daili_ipc_router",
+          "status": "implemented",
+          "notes": "update_ui_stage 与 copy_clash_env 均已实现。"
+        },
+        {
+          "id": "tray.open_dirs_logs",
+          "name": "托盘：打开配置/内核/日志目录",
+          "description": "对应 tray.confDir / coreDir / logsDir / openDir / appLog / coreLog。",
+          "states": [
+            "ready",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "get_app_dir",
+            "get_clash_logs",
+            "get_runtime_logs"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "partial",
+          "notes": "目录路径查询已实现；OS 文件管理器调起待接 Shell。"
+        },
+        {
+          "id": "tray.restart_exit",
+          "name": "托盘：重启内核 / 重启应用 / 退出",
+          "description": "对应 tray.restartClash / restartApp / exit。",
+          "states": [
+            "running",
+            "restarting",
+            "quitting",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "restart_core",
+            "update_ui_stage"
+          ],
+          "blood_module": "daili_platform_win32 / daili_feat_actions",
+          "status": "partial",
+          "notes": "CMD_QUIT 已映射 TrayMenuAction.Quit；restart_core 返回 -32003。"
+        },
+        {
+          "id": "hotkeys.global_register",
+          "name": "全局热键监听与分发（WM_HOTKEY）",
+          "description": "支持 Ctrl/Alt/Shift/Win/NoRepeat 组合键注册、注销与事件解码。",
+          "states": [
+            "unregistered",
+            "registered",
+            "triggered",
+            "invalid_id",
+            "invalid_vk",
+            "unsupported_os"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_platform_win32 / daili_feat_actions",
+          "status": "partial",
+          "notes": "plan_hotkey_register_action / decode_wm_hotkey 自检已实现；仅 Windows 平台生效。"
+        }
+      ]
+    }
+  ],
+  "modals": [
+    {
+      "id": "modal_profile_edit",
+      "name": "新建/编辑订阅与配置弹窗（Profile Edit / Create Modal）",
+      "status": "implemented",
+      "options": [
+        {
+          "id": "modal_profile_edit.type_select",
+          "name": "配置类型选择（Remote / Local / Merge / Script）",
+          "description": "选择新建配置的种类并切换对应表单字段。",
+          "states": [
+            "remote",
+            "local",
+            "merge",
+            "script"
+          ],
+          "backend_ipc": [
+            "create_profile"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_profile_edit.fields",
+          "name": "名称、描述、订阅 URL、更新间隔表单",
+          "description": "校验 URL 格式与必填字段。",
+          "states": [
+            "empty",
+            "editing",
+            "valid",
+            "invalid_url",
+            "missing_name"
+          ],
+          "backend_ipc": [
+            "create_profile",
+            "import_profile",
+            "patch_profiles_config"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_profile_edit.submit_cancel",
+          "name": "保存 / 导入 / 取消按钮",
+          "description": "提交表单并刷新配置列表。",
+          "states": [
+            "idle",
+            "submitting",
+            "success",
+            "error",
+            "closed"
+          ],
+          "backend_ipc": [
+            "create_profile",
+            "import_profile"
+          ],
+          "blood_module": "daili_profile",
+          "status": "implemented",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "modal_script_yaml_editor",
+      "name": "增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_script_yaml_editor.syntax_highlight",
+          "name": "YAML 语法高亮渲染（syntax 包）",
+          "description": "使用 syntax.start(\"yaml\") 与 syntax.lex_line 生成词法高亮 span。",
+          "states": [
+            "loading",
+            "highlighted",
+            "plain_fallback"
+          ],
+          "backend_ipc": [
+            "read_profile_file"
+          ],
+          "blood_module": "daili_desktop/search_qr.blood (syntax)",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_script_yaml_editor.edit_validate",
+          "name": "编辑缓冲与 YAML/JS 校验",
+          "description": "跟踪 dirty 状态与基础语法错误提示。",
+          "states": [
+            "clean",
+            "dirty",
+            "valid",
+            "syntax_error"
+          ],
+          "backend_ipc": [
+            "read_profile_file",
+            "enhance_profiles"
+          ],
+          "blood_module": "daili_config_store / daili_profile",
+          "status": "partial",
+          "notes": "缺口：暂无通用 write_profile_file IPC，需通过 enhance/patch 写入。"
+        },
+        {
+          "id": "modal_script_yaml_editor.save_apply",
+          "name": "保存并应用增强配置",
+          "description": "写入后触发 enhance_profiles 重新渲染。",
+          "states": [
+            "idle",
+            "saving",
+            "applied",
+            "error"
+          ],
+          "backend_ipc": [
+            "enhance_profiles",
+            "patch_profiles_config"
+          ],
+          "blood_module": "daili_profile",
+          "status": "partial",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "modal_qr_code",
+      "name": "订阅二维码弹窗（QR Code Modal）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_qr_code.matrix_render",
+          "name": "二维码矩阵生成（qr 包）",
+          "description": "调用 qr.encode_str 编码订阅链接或节点 URI。",
+          "states": [
+            "encoding",
+            "rendered",
+            "encode_failed"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop/search_qr.blood (qr)",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_qr_code.copy_uri",
+          "name": "复制链接 / 关闭弹窗",
+          "description": "将原始 URI 复制到剪贴板并关闭窗口。",
+          "states": [
+            "idle",
+            "copied",
+            "closed"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_desktop",
+          "status": "partial",
+          "notes": "剪贴板写入依赖 OS Shell。"
+        }
+      ]
+    },
+    {
+      "id": "modal_core_selector",
+      "name": "内核选择与版本管理弹窗（Clash Core Selector Modal）",
+      "status": "planned",
+      "options": [
+        {
+          "id": "modal_core_selector.core_choice",
+          "name": "选择内核二进制（Mihomo / Clash Meta）",
+          "description": "校验允许的内核二进制名称（is_allowed_binary）。",
+          "states": [
+            "selected",
+            "disallowed",
+            "switching",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "change_clash_core"
+          ],
+          "blood_module": "daili_core_lifecycle",
+          "status": "planned",
+          "notes": "参数校验已实现，执行层返回 -32003 Unavailable。"
+        },
+        {
+          "id": "modal_core_selector.service_install",
+          "name": "安装 / 卸载系统服务",
+          "description": "请求管理员权限安装或卸载后台服务。",
+          "states": [
+            "not_installed",
+            "installed",
+            "start_pending",
+            "stop_pending",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "install_service",
+            "uninstall_service"
+          ],
+          "blood_module": "daili_platform_win32",
+          "status": "planned",
+          "notes": "service_autostart_ffi 仅自检通过；RPC 为 fallback Unavailable。"
+        },
+        {
+          "id": "modal_core_selector.lifecycle_btns",
+          "name": "启动 / 停止 / 重启内核",
+          "description": "控制受管内核进程生命周期。",
+          "states": [
+            "running",
+            "stopped",
+            "restarting",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "start_core",
+            "stop_core",
+            "restart_core"
+          ],
+          "blood_module": "daili_core_lifecycle",
+          "status": "planned",
+          "notes": "桥接层均返回 -32003 Unavailable。"
+        }
+      ]
+    },
+    {
+      "id": "modal_sysproxy_tun_guard",
+      "name": "系统代理与 TUN 设置弹窗（SysProxy / TUN Guard Modal）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_sysproxy_tun_guard.proxy_guard",
+          "name": "系统代理守护开关与间隔（秒）",
+          "description": "配置 enable_proxy_guard 与 proxy_guard_duration_sec。",
+          "states": [
+            "enabled",
+            "disabled",
+            "saving",
+            "saved",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_auto_proxy",
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_config_store",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_sysproxy_tun_guard.tun_mtu",
+          "name": "TUN 模式与 MTU 设置",
+          "description": "校验并配置 TUN MTU（默认 1500）。",
+          "states": [
+            "valid_mtu",
+            "invalid_mtu",
+            "saved",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_verge_config",
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_sysproxy_tun",
+          "status": "partial",
+          "notes": "后端当前硬编码 MTU=1500，尚未支持持久化自定义 MTU。"
+        },
+        {
+          "id": "modal_sysproxy_tun_guard.uwp_loopback",
+          "name": "Windows UWP 回环豁免工具入口",
+          "description": "调起 UWP 工具解除应用回环限制。",
+          "states": [
+            "ready",
+            "unavailable",
+            "unsupported_os"
+          ],
+          "backend_ipc": [
+            "invoke_uwp_tool"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "planned",
+          "notes": "桥接层返回 -32003 Unavailable。"
+        }
+      ]
+    },
+    {
+      "id": "modal_dns_config",
+      "name": "DNS 覆写设置弹窗（DNS Config Modal）",
+      "status": "implemented",
+      "options": [
+        {
+          "id": "modal_dns_config.enable_toggle",
+          "name": "启用 DNS 覆写开关",
+          "description": "控制 DNS JSON 中 enable 布尔值。",
+          "states": [
+            "enabled",
+            "disabled",
+            "invalid"
+          ],
+          "backend_ipc": [
+            "get_dns_config",
+            "update_dns_config"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_dns_config.nameservers",
+          "name": "Nameserver 列表编辑",
+          "description": "强校验字符串数组（非空、无控制字节）。",
+          "states": [
+            "editing",
+            "valid",
+            "invalid_entry",
+            "saved"
+          ],
+          "backend_ipc": [
+            "update_dns_config"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": "jsonrpc_bridge normalized_object_json 严格过滤 token 并校验 nameserver。"
+        }
+      ]
+    },
+    {
+      "id": "modal_network_ports",
+      "name": "网络接口与端口设置弹窗（Network / Ports Modal）",
+      "status": "implemented",
+      "options": [
+        {
+          "id": "modal_network_ports.port_inputs",
+          "name": "Mixed / SOCKS / HTTP 端口配置",
+          "description": "设置本地代理监听端口（默认 mixed_port=7897）。",
+          "states": [
+            "valid",
+            "out_of_range",
+            "port_collision",
+            "saved"
+          ],
+          "backend_ipc": [
+            "get_verge_config",
+            "patch_verge_config",
+            "patch_clash_config"
+          ],
+          "blood_module": "daili_config_store",
+          "status": "implemented",
+          "notes": "settings_valid 调用 has_port_collision。"
+        },
+        {
+          "id": "modal_network_ports.draft_revision",
+          "name": "设置草稿提交 / 修订冲突保护",
+          "description": "基于 DraftBox 修订号提交，避免并发覆盖。",
+          "states": [
+            "clean",
+            "draft_pending",
+            "revision_conflict",
+            "committed"
+          ],
+          "backend_ipc": [
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_draft",
+          "status": "implemented",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "modal_webdav_backup",
+      "name": "WebDAV 备份与恢复弹窗（WebDAV Backup / Restore Modal）",
+      "status": "implemented",
+      "options": [
+        {
+          "id": "modal_webdav_backup.config_form",
+          "name": "WebDAV URL / 用户名 / 密码配置",
+          "description": "保存 WebDAV 连接凭据。",
+          "states": [
+            "unconfigured",
+            "editing",
+            "saved",
+            "error"
+          ],
+          "backend_ipc": [
+            "save_webdav_config"
+          ],
+          "blood_module": "daili_webdav_backup",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_webdav_backup.backup_list",
+          "name": "远程备份列表与创建/恢复/删除",
+          "description": "执行 WebDAV 备份增删查与恢复（校验文件名安全）。",
+          "states": [
+            "loading",
+            "listed",
+            "empty",
+            "uploading",
+            "restoring",
+            "deleting",
+            "unsafe_name",
+            "error"
+          ],
+          "backend_ipc": [
+            "create_webdav_backup",
+            "list_webdav_backup",
+            "restore_webdav_backup",
+            "delete_webdav_backup"
+          ],
+          "blood_module": "daili_webdav_backup",
+          "status": "implemented",
+          "notes": "依赖已配置 WebDAV 服务端。"
+        }
+      ]
+    },
+    {
+      "id": "modal_local_backup",
+      "name": "本地备份/导出/导入弹窗（Local Backup Modal）",
+      "status": "implemented",
+      "options": [
+        {
+          "id": "modal_local_backup.create_snapshot",
+          "name": "创建本地备份快照",
+          "description": "生成带字节大小记录的本地备份索引项。",
+          "states": [
+            "idle",
+            "creating",
+            "created",
+            "error"
+          ],
+          "backend_ipc": [
+            "create_local_backup"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_local_backup.list_backups",
+          "name": "查看本地备份列表",
+          "description": "列出 backup index 中所有本地快照。",
+          "states": [
+            "loading",
+            "listed",
+            "empty",
+            "error"
+          ],
+          "backend_ipc": [
+            "list_local_backup"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "modal_hotkey_recorder",
+      "name": "全局热键录制弹窗（Hotkey Recorder Modal）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_hotkey_recorder.key_capture",
+          "name": "修饰键与虚拟键捕获",
+          "description": "录制 Ctrl / Alt / Shift / Win / NoRepeat + VK。",
+          "states": [
+            "idle",
+            "listening",
+            "captured",
+            "invalid_vk",
+            "conflict"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_platform_win32 / daili_feat_actions",
+          "status": "partial",
+          "notes": "build_hotkey_modifiers / is_valid_virtual_key 已实现。"
+        },
+        {
+          "id": "modal_hotkey_recorder.save_clear",
+          "name": "绑定 / 注销全局热键",
+          "description": "执行 HotkeyRegister / HotkeyUnregister ActionPlan。",
+          "states": [
+            "unbound",
+            "bound",
+            "unsupported_os",
+            "error"
+          ],
+          "backend_ipc": [],
+          "blood_module": "daili_feat_actions",
+          "status": "partial",
+          "notes": "execute_action 仅 Windows 平台生效。"
+        }
+      ]
+    },
+    {
+      "id": "modal_theme_layout_misc",
+      "name": "外观主题与语言设置弹窗（Theme / Layout / Misc Settings Modal）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_theme_layout_misc.theme_mode",
+          "name": "主题切换（System / Light / Dark）",
+          "description": "切换 GDI / 桌面主题配色。",
+          "states": [
+            "system",
+            "light",
+            "dark"
+          ],
+          "backend_ipc": [
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_desktop / daili_platform_win32",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_theme_layout_misc.language_select",
+          "name": "界面语言选择（15 种语言）",
+          "description": "动态切换 daili_i18n_v2 支持的 15 个语言包。",
+          "states": [
+            "ar",
+            "de",
+            "en",
+            "es",
+            "fa",
+            "id",
+            "jp",
+            "ko",
+            "pt",
+            "ru",
+            "tr",
+            "tt",
+            "vi",
+            "zh",
+            "zhtw"
+          ],
+          "backend_ipc": [
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_i18n_v2",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_theme_layout_misc.autostart_misc",
+          "name": "开机自启与静默启动开关",
+          "description": "切换 auto_launch 与 silent_start。",
+          "states": [
+            "enabled",
+            "disabled",
+            "saved"
+          ],
+          "backend_ipc": [
+            "patch_verge_config"
+          ],
+          "blood_module": "daili_config_store",
+          "status": "partial",
+          "notes": "与 settings.autolaunch_silent 口径统一：注册表值拼装与校验已实现，真实写入需 Windows Shell。"
+        }
+      ]
+    },
+    {
+      "id": "modal_connection_detail",
+      "name": "连接详情抽屉/弹窗（Connection Detail Modal）",
+      "status": "planned",
+      "options": [
+        {
+          "id": "modal_connection_detail.metadata_view",
+          "name": "连接元数据与分流链展示",
+          "description": "展示目标 Host、源/目 IP、协议、匹配规则、代理链、上传/下载。",
+          "states": [
+            "open",
+            "closed",
+            "unavailable"
+          ],
+          "backend_ipc": [],
+          "blood_module": "planned:clash_api_connections",
+          "status": "planned",
+          "notes": "缺口：jsonrpc_bridge 暂无连接查询 IPC。"
+        },
+        {
+          "id": "modal_connection_detail.disconnect_btn",
+          "name": "断开当前连接按钮",
+          "description": "在详情抽屉内快速关闭该连接。",
+          "states": [
+            "idle",
+            "confirming",
+            "closed",
+            "unavailable"
+          ],
+          "backend_ipc": [],
+          "blood_module": "planned:clash_api_connections",
+          "status": "planned",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "modal_about_diagnostics",
+      "name": "关于与诊断/更新弹窗（About / Diagnostics Modal）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_about_diagnostics.system_info",
+          "name": "版本与系统信息展示",
+          "description": "显示 Verge 版本、系统信息与应用目录。",
+          "states": [
+            "loaded",
+            "loading",
+            "error"
+          ],
+          "backend_ipc": [
+            "get_system_info",
+            "get_app_dir"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_about_diagnostics.export_diag",
+          "name": "导出诊断信息包",
+          "description": "收集环境与配置摘要导出诊断 JSON。",
+          "states": [
+            "idle",
+            "exporting",
+            "exported",
+            "error"
+          ],
+          "backend_ipc": [
+            "export_diagnostic_info"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_about_diagnostics.check_update",
+          "name": "检查更新 / 打开官网 / DevTools",
+          "description": "触发更新检查与外部链接打开。",
+          "states": [
+            "idle",
+            "checking",
+            "unavailable"
+          ],
+          "backend_ipc": [
+            "check_update",
+            "open_web_url",
+            "open_devtools"
+          ],
+          "blood_module": "daili_ipc_router",
+          "status": "planned",
+          "notes": "3 个 IPC 在桥接层均返回 -32003 Unavailable。"
+        }
+      ]
+    },
+    {
+      "id": "modal_confirm_danger",
+      "name": "确认/危险操作弹窗（Confirm Dialog: 删除配置/清空日志/重启内核/关闭连接等）",
+      "status": "partial",
+      "options": [
+        {
+          "id": "modal_confirm_danger.action_confirm",
+          "name": "确认 / 取消操作按钮",
+          "description": "统一承载删除订阅、清空日志、重启内核、关闭全部连接等高危操作二次确认。",
+          "states": [
+            "open",
+            "confirmed",
+            "cancelled",
+            "executing",
+            "done",
+            "error"
+          ],
+          "backend_ipc": [
+            "delete_profile",
+            "clear_logs",
+            "restart_core"
+          ],
+          "blood_module": "daili_desktop",
+          "status": "partial",
+          "notes": "delete_profile/clear_logs 已实现；restart_core 后端返回 -32003 Unavailable；关闭全部连接暂无后端 IPC。"
+        }
+      ]
+    }
+  ],
+  "ipc_routes": [
+    {
+      "name": "get_clash_info",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1451,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "patch_clash_config",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1477,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "patch_clash_mode",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1584,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_verge_config",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1622,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "patch_verge_config",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1633,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_dns_config",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1738,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "update_dns_config",
+      "domain": "Config",
+      "dispatch_fn": "dispatch_config",
+      "line": 1745,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_profiles",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles",
+      "line": 1767,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "enhance_profiles",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles",
+      "line": 1772,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "patch_profiles_config",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles",
+      "line": 1889,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "create_profile",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles",
+      "line": 1917,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "import_profile",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles_mutations",
+      "line": 2007,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "delete_profile",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles_mutations",
+      "line": 2141,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "read_profile_file",
+      "domain": "Profile",
+      "dispatch_fn": "dispatch_profiles_mutations",
+      "line": 2180,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_proxies",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2242,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_providers_proxies",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2256,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "select_node_for_group",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2270,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "clash_api_get_proxy_delay",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2307,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "proxy_delay_test",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2307,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "update_proxy_chain_config_in_runtime",
+      "domain": "Proxy",
+      "dispatch_fn": "dispatch_proxy",
+      "line": 2233,
+      "bridge_status": "not_implemented"
+    },
+    {
+      "name": "save_webdav_config",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2403,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "create_webdav_backup",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2499,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "list_webdav_backup",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2522,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "delete_webdav_backup",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2538,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "restore_webdav_backup",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2551,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "create_local_backup",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2438,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "list_local_backup",
+      "domain": "Backup",
+      "dispatch_fn": "dispatch_backup",
+      "line": 2481,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_clash_logs",
+      "domain": "Logging",
+      "dispatch_fn": "dispatch_logging",
+      "line": 2610,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "clear_logs",
+      "domain": "Logging",
+      "dispatch_fn": "dispatch_logging",
+      "line": 2623,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_app_dir",
+      "domain": "Logging",
+      "dispatch_fn": "dispatch_logging",
+      "line": 2604,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "export_diagnostic_info",
+      "domain": "Logging",
+      "dispatch_fn": "dispatch_logging",
+      "line": 2639,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_runtime_logs",
+      "domain": "Logging",
+      "dispatch_fn": "dispatch_logging",
+      "line": 2610,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_unlock_items",
+      "domain": "MediaUnlock",
+      "dispatch_fn": "dispatch_media",
+      "line": 2657,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "check_media_unlock",
+      "domain": "MediaUnlock",
+      "dispatch_fn": "dispatch_media",
+      "line": 2661,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "check_youtube_unlock",
+      "domain": "MediaUnlock",
+      "dispatch_fn": "dispatch_media",
+      "line": 2665,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "check_netflix_unlock",
+      "domain": "MediaUnlock",
+      "dispatch_fn": "dispatch_media",
+      "line": 2669,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "check_disney_unlock",
+      "domain": "MediaUnlock",
+      "dispatch_fn": "dispatch_media",
+      "line": 2673,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_system_info",
+      "domain": "UiNotice",
+      "dispatch_fn": "dispatch_ui",
+      "line": 2775,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_pending_notices",
+      "domain": "UiNotice",
+      "dispatch_fn": "dispatch_ui",
+      "line": 2782,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "dismiss_notice",
+      "domain": "UiNotice",
+      "dispatch_fn": "dispatch_ui",
+      "line": 2792,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "copy_clash_env",
+      "domain": "UiNotice",
+      "dispatch_fn": "dispatch_ui",
+      "line": 2817,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "update_ui_stage",
+      "domain": "UiNotice",
+      "dispatch_fn": "dispatch_ui",
+      "line": 2825,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "start_core",
+      "domain": "CoreService",
+      "dispatch_fn": "dispatch_core (fallback)",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "stop_core",
+      "domain": "CoreService",
+      "dispatch_fn": "dispatch_core",
+      "line": 2864,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "restart_core",
+      "domain": "CoreService",
+      "dispatch_fn": "dispatch_core",
+      "line": 2864,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "change_clash_core",
+      "domain": "CoreService",
+      "dispatch_fn": "dispatch_core",
+      "line": 2855,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "install_service",
+      "domain": "CoreService",
+      "dispatch_fn": "dispatch_core (fallback)",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "uninstall_service",
+      "domain": "CoreService",
+      "dispatch_fn": "dispatch_core (fallback)",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "get_sys_proxy",
+      "domain": "SystemUpdater",
+      "dispatch_fn": "dispatch_system",
+      "line": 2872,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "get_auto_proxy",
+      "domain": "SystemUpdater",
+      "dispatch_fn": "dispatch_system",
+      "line": 2891,
+      "bridge_status": "implemented"
+    },
+    {
+      "name": "open_web_url",
+      "domain": "SystemUpdater",
+      "dispatch_fn": "dispatch_system",
+      "line": 2911,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "open_devtools",
+      "domain": "SystemUpdater",
+      "dispatch_fn": "dispatch_system",
+      "line": 2911,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "check_update",
+      "domain": "SystemUpdater",
+      "dispatch_fn": "dispatch_system",
+      "line": 2911,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "invoke_uwp_tool",
+      "domain": "SystemUpdater",
+      "dispatch_fn": "dispatch_system",
+      "line": 2911,
+      "bridge_status": "unavailable"
+    }
+  ]
+}

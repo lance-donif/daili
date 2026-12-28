@@ -1,0 +1,244 @@
+namespace daili_desktop
+
+// Tests / Media Unlock page view for Daili Desktop (`pkg/ui`).
+// Renders the 7 preset media/service unlock targets (YouTube, Netflix, Disney+,
+// ChatGPT, TikTok, Spotify, Bilibili), status badges for all 6 UnlockTestStatus
+// variants, single/all test triggers, and honest backend IPC gating.
+
+@derive(Eq, Show)
+pub enum TestsPageUiMsg {
+    RunOne { id: str }
+    RunAll
+    CompleteOne { id: str, status: UnlockTestStatus, detail: str }
+    SetCustomUrl { url: str }
+    ResetAll
+}
+
+pub fn unlock_status_label(status: UnlockTestStatus) -> str {
+    match status {
+        .Idle => "Idle"
+        .Testing => "Testing"
+        .Unlocked => "Unlocked"
+        .Restricted => "Restricted"
+        .Timeout => "Timeout"
+        .Error => "Error"
+    }
+}
+
+pub fn count_tests_with_status(slice: TestsSlice, target: UnlockTestStatus) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        if slice.items[i].status == target {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn start_all_tests(mut slice: TestsSlice) -> u64 {
+    let started: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let item = slice.items[i].clone()
+        if start_test(mut slice, item.id) {
+            started += 1u64
+        }
+        i += 1u64
+    }
+    started
+}
+
+pub fn reset_all_tests(mut slice: TestsSlice) {
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let item = slice.items[i].clone()
+        slice.items[i] = UnlockTestItem {
+            id: item.id,
+            name: item.name,
+            url: item.url,
+            status: .Idle,
+            detail: "",
+        }
+        i += 1u64
+    }
+}
+
+// Applies a TestsPageUiMsg with honest capability gating:
+// RunOne / RunAll only transition items to Testing when `proxy_delay_ipc_ready` is true.
+pub fn tests_page_update(mut slice: TestsSlice, caps: UiCapabilities, msg: TestsPageUiMsg) -> bool {
+    let ready = page_is_available(caps, .Tests)
+    match msg {
+        .RunOne { id } => {
+            if !ready {
+                return false
+            }
+            apply_tests_msg(mut slice, .StartTest { id: id.clone() })
+        }
+        .RunAll => {
+            if !ready {
+                return false
+            }
+            let started = start_all_tests(mut slice)
+            started > 0u64
+        }
+        .CompleteOne { id, status, detail } => {
+            apply_tests_msg(mut slice, .FinishTest { id: id.clone(), status: status, detail: detail.clone() })
+        }
+        .SetCustomUrl { url } => {
+            apply_tests_msg(mut slice, .SetCustomUrl { url: url.clone() })
+        }
+        .ResetAll => {
+            reset_all_tests(mut slice)
+            true
+        }
+    }
+}
+
+priv fn draw_unlock_status_badge(mut v: ui.View<TestsPageUiMsg>, key: str, status: UnlockTestStatus, tok: ui.tokens.Theme) {
+    let label = unlock_status_label(status)
+    match status {
+        .Idle => ui.kit.badge(mut v, key, label, .Neutral, tok),
+        .Testing => ui.kit.badge(mut v, key, label, .Link, tok),
+        .Unlocked => ui.kit.badge(mut v, key, label, .Ok, tok),
+        .Restricted => ui.kit.badge(mut v, key, label, .Warn, tok),
+        .Timeout => ui.kit.badge(mut v, key, label, .Warn, tok),
+        .Error => ui.kit.badge(mut v, key, label, .Danger, tok),
+    }
+}
+
+pub fn draw_tests_page(
+    slice: TestsSlice,
+    caps: UiCapabilities,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<TestsPageUiMsg>,
+) {
+    let ready = page_is_available(caps, .Tests)
+    let reason = unavailable_reason_for_page(caps, .Tests)
+
+    let total = slice.items.len()
+    let unlocked = count_tests_with_status(slice.clone(), .Unlocked)
+    let testing = count_tests_with_status(slice.clone(), .Testing)
+    let restricted = count_tests_with_status(slice.clone(), .Restricted)
+    let timeout = count_tests_with_status(slice.clone(), .Timeout)
+    let errored = count_tests_with_status(slice.clone(), .Error)
+    let idle = count_tests_with_status(slice.clone(), .Idle)
+
+    let page_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(24.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let desc_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08))
+        border: .Some(t.accent.with_alpha(0.35))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let site_name_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+    let card_title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+
+    v.col("tests_page", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: page_st }) { mut v =>
+        v.row("tests_header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("tests_title", "Media Unlock & Tests", title_st)
+            if ready {
+                ui.kit.badge(mut v, "avail_badge", "Available", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "avail_badge", "Unavailable", .Warn, tok)
+            }
+            v.space()
+            let run_all_label = if ready { "Run All" } else { "Run All (Gated)" }
+            let run_all_kind = if ready { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+            ui.kit.button(mut v, "btn_run_all", run_all_label, ui.kit.ButtonStyle { kind: run_all_kind, size: .Sm }, tok, .RunAll)
+            ui.kit.button(mut v, "btn_reset_all", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .ResetAll)
+        }
+
+        v.text("tests_desc", "Preset streaming and AI service unlock checks with honest backend IPC gating.", desc_st)
+
+        if !ready {
+            v.col("tests_gate_banner", ui.Box { w: .Fill, gap: 6.0, style: warn_card_st }) { mut v =>
+                v.row("gate_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "gate_tag", "Unavailable", .Danger, tok)
+                    v.text("gate_title", "Backend IPC capability not ready", card_title_st)
+                }
+                let reason_text = if reason.len() > 0u64 { reason } else { "proxy delay IPC not ready" }
+                v.text("gate_reason", "Reason: ${reason_text}. Test execution is disabled until the backend probe IPC is ready; no synthetic results are shown.", desc_st)
+            }
+        }
+
+        v.row("tests_summary", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: card_st }) { mut v =>
+            v.text("sum_total", "Sites: ${total}", meta_st)
+            v.text("sum_idle", "Idle: ${idle}", meta_st)
+            v.text("sum_testing", "Testing: ${testing}", meta_st)
+            v.text("sum_unlocked", "Unlocked: ${unlocked}", meta_st)
+            v.text("sum_restricted", "Restricted: ${restricted}", meta_st)
+            v.text("sum_timeout", "Timeout: ${timeout}", meta_st)
+            v.text("sum_error", "Error: ${errored}", meta_st)
+        }
+
+        v.col("tests_list", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            v.text("list_title", "Preset Targets", card_title_st)
+            for i in 0u64..slice.items.len() {
+                let item = slice.items[i].clone()
+                let btn_label = match item.status {
+                    .Testing => "Testing...",
+                    .Idle => "Test",
+                    _ => "Retest",
+                }
+                v.row(item.id.clone(), ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
+                    v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("name", item.name.clone(), site_name_st)
+                        v.text("url", item.url.clone(), meta_st)
+                        if item.detail.len() > 0u64 {
+                            v.text("detail", item.detail.clone(), desc_st)
+                        }
+                    }
+                    v.row("right", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        draw_unlock_status_badge(mut v, "status_badge", item.status, tok)
+                        ui.kit.button(mut v, "test_btn", btn_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .RunOne { id: item.id.clone() })
+                    }
+                }
+            }
+        }
+
+        v.col("custom_url_card", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+            v.text("custom_title", "Custom Target URL", card_title_st)
+            let custom_display = if slice.custom_url.len() > 0u64 { slice.custom_url.clone() } else { "No custom URL configured" }
+            v.text("custom_value", custom_display, meta_st)
+        }
+    }
+}

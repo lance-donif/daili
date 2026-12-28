@@ -1,0 +1,234 @@
+namespace daili_backup
+
+// Formal bounded model-checking proofs and property-based checks using official Blood `pkg/verify`.
+// Exhaustively explores reachable BackupIndex retention/version transitions via `verify.spec.explore`
+// and checks pure functions in `src/backup.blood` and `src/zip_archive.blood` via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum BackupModelAct {
+    AddV1
+    AddV2
+    AddV3
+    Prune
+    DropRetention
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct BackupModelState {
+    pub count: u64
+    pub max_keep: u64
+    pub version: u64
+    pub next_ts: u64
+}
+
+fn build_items(count: u64, version: u64) -> Vec<SnapshotMeta> {
+    if count == 0u64 {
+        []
+    } else if count == 1u64 {
+        [
+            SnapshotMeta { id: "s1", created_unix: 1u64, bytes: 100u64, config_version: version, note: "m" },
+        ]
+    } else if count == 2u64 {
+        [
+            SnapshotMeta { id: "s1", created_unix: 1u64, bytes: 100u64, config_version: version, note: "m" },
+            SnapshotMeta { id: "s2", created_unix: 2u64, bytes: 100u64, config_version: version, note: "m" },
+        ]
+    } else {
+        [
+            SnapshotMeta { id: "s1", created_unix: 1u64, bytes: 100u64, config_version: version, note: "m" },
+            SnapshotMeta { id: "s2", created_unix: 2u64, bytes: 100u64, config_version: version, note: "m" },
+            SnapshotMeta { id: "s3", created_unix: 3u64, bytes: 100u64, config_version: version, note: "m" },
+        ]
+    }
+}
+
+fn model_to_real(s: BackupModelState) -> BackupIndex {
+    BackupIndex {
+        version: s.version,
+        max_keep: s.max_keep,
+        items: build_items(s.count, s.version),
+    }
+}
+
+fn real_to_model(idx: BackupIndex, next_ts: u64) -> BackupModelState {
+    BackupModelState {
+        count: if idx.items.len() > 3u64 { 3u64 } else { idx.items.len() },
+        max_keep: idx.max_keep,
+        version: idx.version,
+        next_ts: if next_ts > 4u64 { 4u64 } else { next_ts },
+    }
+}
+
+@derive(Copy, Eq)
+pub struct BackupRetentionModel {}
+
+impl verify.Model<BackupModelState, BackupModelAct> for BackupRetentionModel {
+    fn init(_m: Self, mut out: Vec<BackupModelState>) {
+        out.push(BackupModelState { count: 0u64, max_keep: 0u64, version: 0u64, next_ts: 1u64 })
+        out.push(BackupModelState { count: 0u64, max_keep: 2u64, version: 0u64, next_ts: 1u64 })
+        out.push(BackupModelState { count: 0u64, max_keep: 3u64, version: 0u64, next_ts: 1u64 })
+    }
+
+    fn actions(_m: Self, _s: BackupModelState, mut out: Vec<BackupModelAct>) {
+        out.push(BackupModelAct.AddV1)
+        out.push(BackupModelAct.AddV2)
+        out.push(BackupModelAct.AddV3)
+        out.push(BackupModelAct.Prune)
+        out.push(BackupModelAct.DropRetention)
+    }
+
+    fn step(_m: Self, s: BackupModelState, a: BackupModelAct) -> Option<BackupModelState> {
+        let real = model_to_real(s)
+        match a {
+            BackupModelAct.AddV1 => {
+                if s.next_ts >= 4u64 {
+                    Option.None
+                } else {
+                    let snap = SnapshotMeta {
+                        id: "add-v1",
+                        created_unix: s.next_ts,
+                        bytes: 100u64,
+                        config_version: 1u64,
+                        note: "v1",
+                    }
+                    Option.Some(real_to_model(add_snapshot(real, snap), s.next_ts + 1u64))
+                }
+            }
+            BackupModelAct.AddV2 => {
+                if s.next_ts >= 4u64 {
+                    Option.None
+                } else {
+                    let snap = SnapshotMeta {
+                        id: "add-v2",
+                        created_unix: s.next_ts,
+                        bytes: 100u64,
+                        config_version: 2u64,
+                        note: "v2",
+                    }
+                    Option.Some(real_to_model(add_snapshot(real, snap), s.next_ts + 1u64))
+                }
+            }
+            BackupModelAct.AddV3 => {
+                if s.next_ts >= 4u64 {
+                    Option.None
+                } else {
+                    let snap = SnapshotMeta {
+                        id: "add-v3",
+                        created_unix: s.next_ts,
+                        bytes: 100u64,
+                        config_version: 3u64,
+                        note: "v3",
+                    }
+                    Option.Some(real_to_model(add_snapshot(real, snap), s.next_ts + 1u64))
+                }
+            }
+            BackupModelAct.Prune => {
+                Option.Some(real_to_model(prune_index(real), s.next_ts))
+            }
+            BackupModelAct.DropRetention => {
+                if s.max_keep == 0u64 {
+                    Option.None
+                } else {
+                    let next_keep = if s.max_keep > 1u64 { 1u64 } else { 0u64 }
+                    let narrowed = BackupIndex {
+                        version: real.version,
+                        max_keep: next_keep,
+                        items: real.items.clone(),
+                    }
+                    Option.Some(real_to_model(prune_index(narrowed), s.next_ts))
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: BackupModelState, mut broken: Vec<verify.FailureId>) {
+        let real = model_to_real(s)
+        if real.items.len() > real.max_keep {
+            broken.push(verify.FailureId.invariant("backup", verify.FailureKind.Custom("exceeds_max_keep")))
+        }
+        if real.max_keep == 0u64 && real.items.len() != 0u64 {
+            broken.push(verify.FailureId.invariant("backup", verify.FailureKind.Custom("zero_keep_nonempty")))
+        }
+        if should_prune(real.items.len(), real.max_keep) != 0u64 {
+            broken.push(verify.FailureId.invariant("backup", verify.FailureKind.Custom("unpruned_state")))
+        }
+        if latest_version(real.items.clone()) > real.version {
+            broken.push(verify.FailureId.invariant("backup", verify.FailureKind.Custom("version_regression")))
+        }
+        let repruned = prune_index(real.clone())
+        if repruned.items.len() != real.items.len() {
+            broken.push(verify.FailureId.invariant("backup", verify.FailureKind.Custom("prune_not_idempotent")))
+        }
+        if total_bytes(real.items.clone()) != real.items.len() * 100u64 {
+            broken.push(verify.FailureId.invariant("backup", verify.FailureKind.Custom("bytes_sum_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<BackupModelAct> for BackupRetentionModel {
+    fn action_name(_m: Self, a: BackupModelAct) -> str {
+        match a {
+            BackupModelAct.AddV1 => "AddV1"
+            BackupModelAct.AddV2 => "AddV2"
+            BackupModelAct.AddV3 => "AddV3"
+            BackupModelAct.Prune => "Prune"
+            BackupModelAct.DropRetention => "DropRetention"
+        }
+    }
+}
+
+test "verify: BackupRetentionModel exhaustively proves retention and version invariants" {
+    let sp = verify.spec<BackupRetentionModel, BackupModelState, BackupModelAct>(BackupRetentionModel {})
+    let explored = sp.explore(.{ name: "backup_retention_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: should_prune obeys exact retention arithmetic" {
+    verify.property(seed: 2025, trials: 200) { mut t =>
+        let total = t.draw<u64>()
+        let max_keep = t.draw<u64>()
+        let drop_n = should_prune(total, max_keep)
+        let exact = if total <= max_keep { drop_n == 0u64 } else { drop_n == total - max_keep }
+        let bounded = drop_n <= total
+        let retained_ok = (total - drop_n) <= max_keep
+        exact && bounded && retained_ok
+    }
+}
+
+test "verify: add_snapshot and prune_index enforce cap, monotonicity, and idempotence" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let max_keep = t.draw<u64>() % 5u64
+        let v1 = t.draw<u64>() % 100u64
+        let v2 = t.draw<u64>() % 100u64
+        let b1 = t.draw<u64>() % 1000000u64
+        let b2 = t.draw<u64>() % 1000000u64
+        let ts1 = t.draw<u64>() % 100000u64
+        let ts2 = t.draw<u64>() % 100000u64
+        let empty = BackupIndex { version: 0u64, max_keep: max_keep, items: [] }
+        let s1 = SnapshotMeta { id: "s1", created_unix: ts1, bytes: b1, config_version: v1, note: "p1" }
+        let s2 = SnapshotMeta { id: "s2", created_unix: ts2, bytes: b2, config_version: v2, note: "p2" }
+        let after1 = add_snapshot(empty, s1)
+        let after2 = add_snapshot(after1.clone(), s2)
+        let repruned = prune_index(after2.clone())
+        let cap_ok = after2.items.len() <= max_keep
+        let mono_ok = after2.version >= after1.version
+        let latest_ok = latest_version(after2.items.clone()) <= after2.version
+        let clean_ok = should_prune(after2.items.len(), after2.max_keep) == 0u64
+        let idem_ok = repruned.items.len() == after2.items.len()
+        let bytes_ok = total_bytes(after2.items.clone()) <= (b1 + b2)
+        cap_ok && mono_ok && latest_ok && clean_ok && idem_ok && bytes_ok
+    }
+}
+
+test "verify: crc32_ieee is deterministic and bounded to 32 bits" {
+    verify.property(seed: 7777, trials: 200) { mut t =>
+        let b0 = (t.draw<u64>() % 256u64).to_u8()
+        let b1 = (t.draw<u64>() % 256u64).to_u8()
+        let b2 = (t.draw<u64>() % 256u64).to_u8()
+        let b3 = (t.draw<u64>() % 256u64).to_u8()
+        let buf: Vec<u8> = [b0, b1, b2, b3]
+        let c1 = crc32_ieee(buf.clone())
+        let c2 = crc32_ieee(buf)
+        (c1 == c2) && (c1 <= 4294967295u64)
+    }
+}

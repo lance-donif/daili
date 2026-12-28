@@ -1,0 +1,181 @@
+namespace daili_limiter
+
+// Formal bounded model-checking proofs and property-based tests using official Blood `pkg/verify`.
+// Exhaustively explores reachable LimiterState transitions via `verify.spec.explore`
+// and verifies core rate-limiter/debounce invariants over `new_limiter` and `check`.
+
+@derive(Copy, Eq, Show)
+pub enum LimiterModelAct {
+    CheckSame
+    CheckPlus1
+    CheckPlusPeriod
+    CheckBackward
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct LimiterModelState {
+    pub last_run_ms: u64
+    pub period_ms: u64
+    pub now_ms: u64
+    pub last_allowed: bool
+    pub has_checked: bool
+}
+
+fn model_to_real(s: LimiterModelState) -> LimiterState {
+    LimiterState {
+        last_run_ms: s.last_run_ms,
+        period_ms: s.period_ms,
+    }
+}
+
+fn apply_check(s: LimiterModelState, next_now: u64) -> LimiterModelState {
+    let real = model_to_real(s)
+    let res = check(real, next_now)
+    LimiterModelState {
+        last_run_ms: res.state.last_run_ms,
+        period_ms: res.state.period_ms,
+        now_ms: next_now,
+        last_allowed: res.allowed,
+        has_checked: true,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LimiterModel {}
+
+impl verify.Model<LimiterModelState, LimiterModelAct> for LimiterModel {
+    fn init(_m: Self, mut out: Vec<LimiterModelState>) {
+        let zero = new_limiter(0u64)
+        out.push(LimiterModelState {
+            last_run_ms: zero.last_run_ms,
+            period_ms: zero.period_ms,
+            now_ms: 0u64,
+            last_allowed: false,
+            has_checked: false,
+        })
+        let bounded = new_limiter(2u64)
+        out.push(LimiterModelState {
+            last_run_ms: bounded.last_run_ms,
+            period_ms: bounded.period_ms,
+            now_ms: 0u64,
+            last_allowed: false,
+            has_checked: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: LimiterModelState, mut out: Vec<LimiterModelAct>) {
+        out.push(LimiterModelAct.CheckSame)
+        out.push(LimiterModelAct.CheckPlus1)
+        out.push(LimiterModelAct.CheckPlusPeriod)
+        out.push(LimiterModelAct.CheckBackward)
+    }
+
+    fn step(_m: Self, s: LimiterModelState, a: LimiterModelAct) -> Option<LimiterModelState> {
+        match a {
+            LimiterModelAct.CheckSame => Option.Some(apply_check(s.clone(), s.now_ms)),
+            LimiterModelAct.CheckPlus1 => {
+                if s.now_ms < 6u64 {
+                    Option.Some(apply_check(s.clone(), s.now_ms + 1u64))
+                } else {
+                    Option.None
+                }
+            }
+            LimiterModelAct.CheckPlusPeriod => {
+                if s.now_ms + s.period_ms <= 6u64 {
+                    Option.Some(apply_check(s.clone(), s.now_ms + s.period_ms))
+                } else {
+                    Option.None
+                }
+            }
+            LimiterModelAct.CheckBackward => {
+                if s.now_ms > 0u64 {
+                    Option.Some(apply_check(s.clone(), s.now_ms - 1u64))
+                } else {
+                    Option.None
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LimiterModelState, mut broken: Vec<verify.FailureId>) {
+        let real = model_to_real(s)
+        if s.period_ms != 0u64 && s.period_ms != 2u64 {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("period_mutated")))
+        }
+        if s.has_checked && s.period_ms == 0u64 && !s.last_allowed {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("zero_period_denied")))
+        }
+        if s.has_checked && s.last_allowed && s.last_run_ms != s.now_ms {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("admit_missed_timestamp")))
+        }
+        if s.has_checked && !s.last_allowed && !(s.now_ms >= s.last_run_ms && (s.now_ms - s.last_run_ms) < s.period_ms) {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("deny_outside_period")))
+        }
+        if s.has_checked && s.period_ms > 0u64 && s.last_run_ms == s.now_ms && check(real.clone(), s.now_ms).allowed {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("immediate_repeat_allowed")))
+        }
+        if s.has_checked && s.now_ms >= s.last_run_ms && !check(real.clone(), s.last_run_ms + s.period_ms).allowed {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("boundary_denied")))
+        }
+        if s.last_run_ms > 0u64 && !check(real, s.last_run_ms - 1u64).allowed {
+            broken.push(verify.FailureId.invariant("limiter", verify.FailureKind.Custom("backward_clock_denied")))
+        }
+    }
+}
+
+impl verify.Named<LimiterModelAct> for LimiterModel {
+    fn action_name(_m: Self, a: LimiterModelAct) -> str {
+        match a {
+            LimiterModelAct.CheckSame => "CheckSame"
+            LimiterModelAct.CheckPlus1 => "CheckPlus1"
+            LimiterModelAct.CheckPlusPeriod => "CheckPlusPeriod"
+            LimiterModelAct.CheckBackward => "CheckBackward"
+        }
+    }
+}
+
+test "verify: LimiterModel exhaustively proves safety invariants" {
+    let sp = verify.spec<LimiterModel, LimiterModelState, LimiterModelAct>(LimiterModel {})
+    let explored = sp.explore(.{ name: "limiter_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: check preserves period and enforces admit-vs-deny contract" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let last = t.draw<u64>() % 1000000u64
+        let period = t.draw<u64>() % 100000u64
+        let now = t.draw<u64>() % 1000000u64
+        let s = LimiterState { last_run_ms: last, period_ms: period }
+        let r = check(s, now)
+        let period_ok = r.state.period_ms == period
+        let contract_ok = if r.allowed {
+            r.state.last_run_ms == now && !(now >= last && (now - last) < period)
+        } else {
+            r.state.last_run_ms == last && now >= last && (now - last) < period
+        }
+        period_ok && contract_ok
+    }
+}
+
+test "verify: zero period always allows and updates last_run_ms" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let last = t.draw<u64>()
+        let now = t.draw<u64>()
+        let s0 = LimiterState { last_run_ms: last, period_ms: 0u64 }
+        let r1 = check(s0, now)
+        let r2 = check(r1.state.clone(), now)
+        r1.allowed && r2.allowed && r1.state.last_run_ms == now && r2.state.last_run_ms == now && r2.state.period_ms == 0u64
+    }
+}
+
+test "verify: positive period denies immediate repeat and allows exact boundary" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let period = (t.draw<u64>() % 100000u64) + 1u64
+        let now = (t.draw<u64>() % 1000000u64) + period
+        let s0 = new_limiter(period)
+        let r1 = check(s0, now)
+        let r2 = check(r1.state.clone(), now)
+        let r3 = check(r2.state.clone(), now + period)
+        r1.allowed && !r2.allowed && r2.state.last_run_ms == now && r3.allowed && r3.state.last_run_ms == now + period
+    }
+}

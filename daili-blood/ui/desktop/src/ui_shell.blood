@@ -1,0 +1,296 @@
+namespace daili_desktop
+
+// Pure Blood desktop UI shell state machine foundation (P0/P1).
+// Does NOT depend on Linux `wgpu-native` window creation.
+
+@derive(Eq, Show)
+pub enum RequestState {
+    Idle
+    Loading
+    Ready { summary: str }
+    Error { code: i64, detail: str }
+    Timeout
+    Cancelled
+    Unavailable { reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppMode {
+    Normal
+    Lightweight
+    Quitting
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModalKind {
+    GenericDialog
+    ProfileEditor
+    HotkeyRecorder
+    DiscardConfirm
+    DeleteConfirm
+}
+
+@derive(Eq, Show)
+pub struct ModalFrame {
+    pub id: u64,
+    pub kind: ModalKind,
+    pub title: str,
+    pub draft: str,
+    pub dirty: bool,
+    pub listening: bool,
+}
+
+@derive(Eq, Show)
+pub struct ModalStack {
+    pub frames: Vec<ModalFrame>,
+    pub next_modal_id: u64,
+}
+
+pub fn empty_modal_stack() -> ModalStack {
+    let frames: Vec<ModalFrame> = []
+    ModalStack {
+        frames: frames,
+        next_modal_id: 1u64,
+    }
+}
+
+pub fn modal_depth(stack: ModalStack) -> u64 {
+    stack.frames.len()
+}
+
+pub fn top_modal(stack: ModalStack) -> Option<ModalFrame> {
+    let n = stack.frames.len()
+    if n == 0u64 {
+        return .None
+    }
+    .Some(stack.frames[n - 1u64].clone())
+}
+
+pub fn push_modal(
+    mut stack: ModalStack,
+    kind: ModalKind,
+    title: str,
+    draft: str,
+    dirty: bool,
+    listening: bool,
+) -> u64 {
+    let id = if stack.next_modal_id == 0u64 { 1u64 } else { stack.next_modal_id }
+    stack.next_modal_id = id + 1u64
+    stack.frames.push(ModalFrame {
+        id: id,
+        kind: kind,
+        title: title.clone(),
+        draft: draft.clone(),
+        dirty: dirty,
+        listening: listening,
+    })
+    id
+}
+
+pub fn pop_modal(mut stack: ModalStack) -> Option<ModalFrame> {
+    let popped = stack.frames.pop() catch {
+        std.NotFound => return .None,
+    }
+    .Some(popped)
+}
+
+@derive(Copy, Eq, Show)
+pub enum EscapeOutcome {
+    Ignored
+    StoppedHotkeyListening
+    PromptedDiscardConfirm
+    PoppedModal
+}
+
+// Tiered ESC handling:
+//   1. If the top modal is recording a hotkey (`listening == true`), exit listening first.
+//   2. If the top modal is a dirty editor (`ProfileEditor` with `dirty == true`), push a
+//      `DiscardConfirm` on top instead of dropping the underlying draft.
+//   3. Otherwise pop the top modal directly.
+pub fn consume_escape(mut stack: ModalStack) -> EscapeOutcome {
+    let n = stack.frames.len()
+    if n == 0u64 {
+        return .Ignored
+    }
+    let idx = n - 1u64
+    let top = stack.frames[idx].clone()
+    if top.kind == .HotkeyRecorder && top.listening {
+        let updated = ModalFrame {
+            id: top.id,
+            kind: top.kind,
+            title: top.title.clone(),
+            draft: top.draft.clone(),
+            dirty: top.dirty,
+            listening: false,
+        }
+        stack.frames[idx] = updated
+        return .StoppedHotkeyListening
+    }
+    if top.kind == .ProfileEditor && top.dirty {
+        let _ = push_modal(mut stack, .DiscardConfirm, "放弃未保存修改?", top.draft.clone(), false, false)
+        return .PromptedDiscardConfirm
+    }
+    let _ = stack.frames.pop() catch {
+        std.NotFound => return .Ignored,
+    }
+    .PoppedModal
+}
+
+// Honest backend capability matrix so the UI never fakes unsupported IPC features.
+@derive(Copy, Eq, Show)
+pub struct UiCapabilities {
+    pub windows_shell_available: bool,
+    pub core_lifecycle_ipc_ready: bool,
+    pub proxy_delay_ipc_ready: bool,
+    pub proxy_chain_ipc_ready: bool,
+    pub connections_ipc_ready: bool,
+    pub rules_ipc_ready: bool,
+    pub traffic_ipc_ready: bool,
+}
+
+pub fn default_ui_capabilities() -> UiCapabilities {
+    UiCapabilities {
+        windows_shell_available: std.os.target() is .Windows,
+        core_lifecycle_ipc_ready: false,
+        proxy_delay_ipc_ready: false,
+        proxy_chain_ipc_ready: false,
+        connections_ipc_ready: false,
+        rules_ipc_ready: false,
+        traffic_ipc_ready: false,
+    }
+}
+
+pub fn page_is_available(caps: UiCapabilities, page: DesktopPage) -> bool {
+    match page {
+        .Home => true
+        .Proxies => true
+        .Profiles => true
+        .Connections => caps.connections_ipc_ready
+        .Rules => caps.rules_ipc_ready
+        .Logs => true
+        .Tests => caps.proxy_delay_ipc_ready
+        .Settings => true
+    }
+}
+
+pub fn unavailable_reason_for_page(caps: UiCapabilities, page: DesktopPage) -> str {
+    match page {
+        .Connections => if !caps.connections_ipc_ready { "connections IPC not ready" } else { "" }
+        .Rules => if !caps.rules_ipc_ready { "rules IPC not ready" } else { "" }
+        .Tests => if !caps.proxy_delay_ipc_ready { "proxy delay IPC not ready" } else { "" }
+        _ => ""
+    }
+}
+
+@derive(Eq, Show)
+pub struct AppShellState {
+    pub active_page: DesktopPage,
+    pub app_mode: AppMode,
+    pub theme: ThemeMode,
+    pub locale: str,
+    pub modal_stack: ModalStack,
+    pub next_req_id: u64,
+    pub request_state: RequestState,
+    pub caps: UiCapabilities,
+}
+
+pub fn default_app_shell_state() -> AppShellState {
+    AppShellState {
+        active_page: .Home,
+        app_mode: .Normal,
+        theme: .System,
+        locale: "zh",
+        modal_stack: empty_modal_stack(),
+        next_req_id: 1u64,
+        request_state: .Idle,
+        caps: default_ui_capabilities(),
+    }
+}
+
+pub fn alloc_shell_req_id(mut state: AppShellState) -> u64 {
+    let id = if state.next_req_id == 0u64 { 1u64 } else { state.next_req_id }
+    state.next_req_id = id + 1u64
+    id
+}
+
+@derive(Eq, Show)
+pub enum ShellMsg {
+    Navigate { page: DesktopPage }
+    SetAppMode { mode: AppMode }
+    SetTheme { theme: ThemeMode }
+    SetLocale { locale: str }
+    PushModal { kind: ModalKind, title: str, draft: str, dirty: bool, listening: bool }
+    PopModal
+    PressEscape
+    BeginRequest
+    CompleteRequest { summary: str }
+    FailRequest { code: i64, detail: str }
+    TimeoutRequest
+    CancelRequest
+    MarkUnavailable { reason: str }
+    SetCapabilities { caps: UiCapabilities }
+}
+
+pub fn apply_shell_msg(mut state: AppShellState, msg: ShellMsg) -> EscapeOutcome {
+    match msg {
+        .Navigate { page } => {
+            state.active_page = page
+            if !page_is_available(state.caps, page) {
+                state.request_state = .Unavailable { reason: unavailable_reason_for_page(state.caps, page) }
+            }
+            .Ignored
+        }
+        .SetAppMode { mode } => {
+            state.app_mode = mode
+            .Ignored
+        }
+        .SetTheme { theme } => {
+            state.theme = theme
+            .Ignored
+        }
+        .SetLocale { locale } => {
+            state.locale = daili_i18n_v2.current_language(locale)
+            .Ignored
+        }
+        .PushModal { kind, title, draft, dirty, listening } => {
+            let _ = push_modal(mut state.modal_stack, kind, title, draft, dirty, listening)
+            .Ignored
+        }
+        .PopModal => {
+            let _ = pop_modal(mut state.modal_stack)
+            .PoppedModal
+        }
+        .PressEscape => {
+            consume_escape(mut state.modal_stack)
+        }
+        .BeginRequest => {
+            let _ = alloc_shell_req_id(mut state)
+            state.request_state = .Loading
+            .Ignored
+        }
+        .CompleteRequest { summary } => {
+            state.request_state = .Ready { summary: summary.clone() }
+            .Ignored
+        }
+        .FailRequest { code, detail } => {
+            state.request_state = .Error { code: code, detail: detail.clone() }
+            .Ignored
+        }
+        .TimeoutRequest => {
+            state.request_state = .Timeout
+            .Ignored
+        }
+        .CancelRequest => {
+            state.request_state = .Cancelled
+            .Ignored
+        }
+        .MarkUnavailable { reason } => {
+            state.request_state = .Unavailable { reason: reason.clone() }
+            .Ignored
+        }
+        .SetCapabilities { caps } => {
+            state.caps = caps
+            .Ignored
+        }
+    }
+}

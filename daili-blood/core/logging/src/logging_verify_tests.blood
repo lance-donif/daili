@@ -1,0 +1,334 @@
+namespace daili_logging
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable log-level filtering, ring buffer occupancy,
+// and rotation state transitions via `verify.spec.explore` and validates
+// pure helper invariants via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum LoggingModelAct {
+    SetMinInfo
+    SetMinWarn
+    SetMinOff
+    EmitDebug
+    EmitWarn
+    EmitError
+    RotateIfNeeded
+    ClearRing
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct LoggingModelState {
+    pub min_level_tag: u64
+    pub ring_len: u64
+    pub dropped: bool
+    pub current_bytes: u64
+    pub rotated: bool
+}
+
+priv fn model_ring_cap() -> u64 {
+    2u64
+}
+
+priv fn model_max_bytes() -> u64 {
+    2u64
+}
+
+priv fn model_level_to_tag(l: LogLevel) -> u64 {
+    match l {
+        LogLevel.Trace => 0u64
+        LogLevel.Debug => 1u64
+        LogLevel.Info => 2u64
+        LogLevel.Warn => 3u64
+        LogLevel.Error => 4u64
+        LogLevel.Off => 5u64
+    }
+}
+
+priv fn model_tag_to_level(t: u64) -> LogLevel {
+    if t == 0u64 {
+        LogLevel.Trace
+    } else if t == 1u64 {
+        LogLevel.Debug
+    } else if t == 2u64 {
+        LogLevel.Info
+    } else if t == 3u64 {
+        LogLevel.Warn
+    } else if t == 4u64 {
+        LogLevel.Error
+    } else {
+        LogLevel.Off
+    }
+}
+
+priv fn model_level_from_u64(n: u64) -> LogLevel {
+    let rem = n % 6u64
+    model_tag_to_level(rem)
+}
+
+priv fn verify_has_no_crlf(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn apply_model_emit(s: LoggingModelState, msg_level: LogLevel) -> Option<LoggingModelState> {
+    let min_level = model_tag_to_level(s.min_level_tag)
+    if !should_log(min_level, msg_level) {
+        return Option.None
+    }
+    let cap = model_ring_cap()
+    let max_b = model_max_bytes()
+    let next_len = if s.ring_len < cap { s.ring_len + 1u64 } else { cap }
+    let next_dropped = s.dropped || s.ring_len >= cap
+    let next_bytes = if should_rotate(s.current_bytes, max_b) {
+        s.current_bytes
+    } else {
+        s.current_bytes + 1u64
+    }
+    Option.Some(LoggingModelState {
+        min_level_tag: s.min_level_tag,
+        ring_len: next_len,
+        dropped: next_dropped,
+        current_bytes: next_bytes,
+        rotated: s.rotated,
+    })
+}
+
+@derive(Copy, Eq)
+pub struct LoggingModel {}
+
+impl verify.Model<LoggingModelState, LoggingModelAct> for LoggingModel {
+    fn init(_m: Self, mut out: Vec<LoggingModelState>) {
+        out.push(LoggingModelState {
+            min_level_tag: 2u64,
+            ring_len: 0u64,
+            dropped: false,
+            current_bytes: 0u64,
+            rotated: false,
+        })
+        out.push(LoggingModelState {
+            min_level_tag: 3u64,
+            ring_len: 0u64,
+            dropped: false,
+            current_bytes: 0u64,
+            rotated: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: LoggingModelState, mut out: Vec<LoggingModelAct>) {
+        out.push(LoggingModelAct.SetMinInfo)
+        out.push(LoggingModelAct.SetMinWarn)
+        out.push(LoggingModelAct.SetMinOff)
+        out.push(LoggingModelAct.EmitDebug)
+        out.push(LoggingModelAct.EmitWarn)
+        out.push(LoggingModelAct.EmitError)
+        out.push(LoggingModelAct.RotateIfNeeded)
+        out.push(LoggingModelAct.ClearRing)
+    }
+
+    fn step(_m: Self, s: LoggingModelState, a: LoggingModelAct) -> Option<LoggingModelState> {
+        let max_b = model_max_bytes()
+        match a {
+            LoggingModelAct.SetMinInfo => {
+                if s.min_level_tag == 2u64 {
+                    Option.None
+                } else {
+                    Option.Some(LoggingModelState {
+                        min_level_tag: 2u64,
+                        ring_len: s.ring_len,
+                        dropped: s.dropped,
+                        current_bytes: s.current_bytes,
+                        rotated: s.rotated,
+                    })
+                }
+            }
+            LoggingModelAct.SetMinWarn => {
+                if s.min_level_tag == 3u64 {
+                    Option.None
+                } else {
+                    Option.Some(LoggingModelState {
+                        min_level_tag: 3u64,
+                        ring_len: s.ring_len,
+                        dropped: s.dropped,
+                        current_bytes: s.current_bytes,
+                        rotated: s.rotated,
+                    })
+                }
+            }
+            LoggingModelAct.SetMinOff => {
+                if s.min_level_tag == 5u64 {
+                    Option.None
+                } else {
+                    Option.Some(LoggingModelState {
+                        min_level_tag: 5u64,
+                        ring_len: s.ring_len,
+                        dropped: s.dropped,
+                        current_bytes: s.current_bytes,
+                        rotated: s.rotated,
+                    })
+                }
+            }
+            LoggingModelAct.EmitDebug => apply_model_emit(s, LogLevel.Debug),
+            LoggingModelAct.EmitWarn => apply_model_emit(s, LogLevel.Warn),
+            LoggingModelAct.EmitError => apply_model_emit(s, LogLevel.Error),
+            LoggingModelAct.RotateIfNeeded => {
+                if should_rotate(s.current_bytes, max_b) {
+                    Option.Some(LoggingModelState {
+                        min_level_tag: s.min_level_tag,
+                        ring_len: s.ring_len,
+                        dropped: s.dropped,
+                        current_bytes: 0u64,
+                        rotated: true,
+                    })
+                } else {
+                    Option.None
+                }
+            }
+            LoggingModelAct.ClearRing => {
+                if s.ring_len == 0u64 && !s.dropped {
+                    Option.None
+                } else {
+                    Option.Some(LoggingModelState {
+                        min_level_tag: s.min_level_tag,
+                        ring_len: 0u64,
+                        dropped: false,
+                        current_bytes: s.current_bytes,
+                        rotated: s.rotated,
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LoggingModelState, mut broken: Vec<verify.FailureId>) {
+        let cap = model_ring_cap()
+        let max_b = model_max_bytes()
+        let min_level = model_tag_to_level(s.min_level_tag)
+
+        if s.ring_len > cap {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("ring_len_exceeds_cap")))
+        }
+        if s.dropped && s.ring_len < cap {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("dropped_before_full")))
+        }
+        if s.current_bytes > max_b {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("bytes_exceed_max")))
+        }
+        if should_rotate(s.current_bytes, 0u64) {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("zero_max_rotated")))
+        }
+        if model_level_to_tag(min_level) != s.min_level_tag {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("level_tag_mismatch")))
+        }
+        if level_rank(min_level) > 5u64 {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("level_rank_out_of_bounds")))
+        }
+        if !should_log(min_level, min_level) {
+            broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("should_log_not_reflexive")))
+        }
+        if min_level == LogLevel.Off {
+            let allows_non_off = should_log(min_level, LogLevel.Trace)
+                || should_log(min_level, LogLevel.Debug)
+                || should_log(min_level, LogLevel.Info)
+                || should_log(min_level, LogLevel.Warn)
+                || should_log(min_level, LogLevel.Error)
+            if allows_non_off {
+                broken.push(verify.FailureId.invariant("logging", verify.FailureKind.Custom("off_allows_log")))
+            }
+        }
+    }
+}
+
+impl verify.Named<LoggingModelAct> for LoggingModel {
+    fn action_name(_m: Self, a: LoggingModelAct) -> str {
+        match a {
+            LoggingModelAct.SetMinInfo => "SetMinInfo"
+            LoggingModelAct.SetMinWarn => "SetMinWarn"
+            LoggingModelAct.SetMinOff => "SetMinOff"
+            LoggingModelAct.EmitDebug => "EmitDebug"
+            LoggingModelAct.EmitWarn => "EmitWarn"
+            LoggingModelAct.EmitError => "EmitError"
+            LoggingModelAct.RotateIfNeeded => "RotateIfNeeded"
+            LoggingModelAct.ClearRing => "ClearRing"
+        }
+    }
+}
+
+test "verify: LoggingModel exhaustively proves filtering, ring buffer, and rotation invariants" {
+    let sp = verify.spec<LoggingModel, LoggingModelState, LoggingModelAct>(LoggingModel {})
+    let explored = sp.explore(.{ name: "logging_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: should_log forms a total preorder matching level_rank" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let a = model_level_from_u64(t.draw<u64>())
+        let b = model_level_from_u64(t.draw<u64>())
+        let c = model_level_from_u64(t.draw<u64>())
+        let reflexive = should_log(a, a)
+        let rank_eq = should_log(a, b) == (level_rank(b) >= level_rank(a))
+        let transitive = if should_log(a, b) && should_log(b, c) {
+            should_log(a, c)
+        } else {
+            true
+        }
+        let antisymmetric = if should_log(a, b) && should_log(b, a) {
+            a == b
+        } else {
+            true
+        }
+        reflexive && rank_eq && transitive && antisymmetric
+    }
+}
+
+test "verify: should_rotate respects zero cap and exact threshold semantics" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let current = t.draw<u64>()
+        let max_b = t.draw<u64>()
+        let zero_safe = !should_rotate(current, 0u64)
+        let threshold_ok = if max_b > 0u64 {
+            should_rotate(current, max_b) == (current >= max_b)
+        } else {
+            !should_rotate(current, max_b)
+        }
+        let monotonic = if max_b > 0u64 && should_rotate(current, max_b) && current < 18446744073709551615u64 {
+            should_rotate(current + 1u64, max_b)
+        } else {
+            true
+        }
+        zero_safe && threshold_ok && monotonic
+    }
+}
+
+test "verify: parse_level roundtrips level_label and sanitize_line strips CR/LF" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let lv = model_level_from_u64(t.draw<u64>())
+        let ts_ms = t.draw<u64>()
+        let raw_sel = t.draw<u64>() % 5u64
+        let raw = if raw_sel == 0u64 {
+            "hello\nworld"
+        } else if raw_sel == 1u64 {
+            "line1\r\nline2"
+        } else if raw_sel == 2u64 {
+            "cr\ronly"
+        } else if raw_sel == 3u64 {
+            "plain message"
+        } else {
+            ""
+        }
+        let label_roundtrip = parse_level(level_label(lv)) == lv
+        let unknown_defaults_info = parse_level("unknown") == LogLevel.Info
+        let cleaned = sanitize_line(raw.clone())
+        let clean_bounded = cleaned.len() <= raw.len()
+        let clean_no_crlf = verify_has_no_crlf(cleaned)
+        let formatted_no_crlf = verify_has_no_crlf(format_record(lv, LogType.Network, ts_ms, raw))
+        label_roundtrip && unknown_defaults_info && clean_bounded && clean_no_crlf && formatted_no_crlf
+    }
+}

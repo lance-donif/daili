@@ -1,0 +1,633 @@
+namespace daili_desktop
+
+// 7 core desktop modal state models and `pkg/ui` view rendering functions.
+// Standalone module: does not modify existing `ui_shell.blood` or `ui_views.blood`.
+
+// ---------------------------------------------------------------------------
+// 1. ProfileEditModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ProfileEditModal {
+    pub profile_id: str,
+    pub name: str,
+    pub url: str,
+    pub update_interval_hours: u64,
+    pub user_agent: str,
+    pub dirty: bool,
+    pub error_msg: str,
+}
+
+pub fn default_profile_edit_modal() -> ProfileEditModal {
+    ProfileEditModal {
+        profile_id: "default-sub",
+        name: "Default Subscription",
+        url: "https://example.com/sub.yaml",
+        update_interval_hours: 24u64,
+        user_agent: "clash-verge/daili",
+        dirty: false,
+        error_msg: "",
+    }
+}
+
+pub fn profile_edit_validate(m: ProfileEditModal) -> Option<str> {
+    if m.name.len() == 0u64 {
+        return .Some("Profile name cannot be empty.")
+    }
+    if m.url.len() == 0u64 {
+        return .Some("Subscription URL cannot be empty.")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. ScriptYamlEditorModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ScriptYamlEditorModal {
+    pub title: str,
+    pub language: str,
+    pub content: str,
+    pub syntax_spans: u64,
+    pub dirty: bool,
+    pub read_only: bool,
+    pub validation_error: str,
+}
+
+pub fn default_script_yaml_editor_modal() -> ScriptYamlEditorModal {
+    let sample = "mixed-port: 7897\nmode: rule\nlog-level: info"
+    let spans = count_yaml_syntax_spans("mixed-port: 7897")
+    ScriptYamlEditorModal {
+        title: "Edit Profile YAML",
+        language: "yaml",
+        content: sample,
+        syntax_spans: spans,
+        dirty: false,
+        read_only: false,
+        validation_error: "",
+    }
+}
+
+pub fn refresh_script_yaml_spans(mut m: ScriptYamlEditorModal) {
+    if m.language == "yaml" {
+        m.syntax_spans = count_yaml_syntax_spans(m.content.clone())
+    } else {
+        m.syntax_spans = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. QrCodeModal (uses `encode_node_qr_size` from `search_qr.blood`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct QrCodeModal {
+    pub node_name: str,
+    pub uri: str,
+    pub matrix_size: Option<u64>,
+    pub error_msg: str,
+}
+
+pub fn build_qr_code_modal(node_name: str, uri: str) -> QrCodeModal {
+    if uri.len() == 0u64 {
+        return QrCodeModal {
+            node_name: node_name.clone(),
+            uri: "",
+            matrix_size: .None,
+            error_msg: "Node URI is empty; cannot encode QR matrix.",
+        }
+    }
+    let sz = encode_node_qr_size(uri.clone())
+    let err = match sz {
+        .Some(_) => ""
+        .None => "QR encoding failed for URI."
+    }
+    QrCodeModal {
+        node_name: node_name.clone(),
+        uri: uri.clone(),
+        matrix_size: sz,
+        error_msg: err,
+    }
+}
+
+pub fn default_qr_code_modal() -> QrCodeModal {
+    build_qr_code_modal("JP Tokyo 01", "vless://user@example.com:443?security=tls#JP-01")
+}
+
+// ---------------------------------------------------------------------------
+// 4. CoreSelectorModal (honest `-32003` status for core lifecycle RPCs)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CoreSelectorModal {
+    pub active_core: str,
+    pub available_cores: Vec<str>,
+    pub start_core_code: i64,
+    pub stop_core_code: i64,
+    pub restart_core_code: i64,
+    pub lifecycle_note: str,
+}
+
+pub fn default_core_selector_modal() -> CoreSelectorModal {
+    let cores: Vec<str> = ["mihomo", "mihomo-alpha"]
+    CoreSelectorModal {
+        active_core: "mihomo",
+        available_cores: cores,
+        start_core_code: -32003i64,
+        stop_core_code: -32003i64,
+        restart_core_code: -32003i64,
+        lifecycle_note: "start_core / stop_core / restart_core still return -32003 (not implemented).",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. SysProxyTunModal (`mtu=1500`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SysProxyTunModal {
+    pub sys_proxy_enabled: bool,
+    pub tun_enabled: bool,
+    pub stack: str,
+    pub mtu: u64,
+    pub strict_route: bool,
+    pub auto_detect_interface: bool,
+    pub bypass_list: str,
+    pub dirty: bool,
+}
+
+pub fn default_sys_proxy_tun_modal() -> SysProxyTunModal {
+    SysProxyTunModal {
+        sys_proxy_enabled: false,
+        tun_enabled: false,
+        stack: "mixed",
+        mtu: 1500u64,
+        strict_route: true,
+        auto_detect_interface: true,
+        bypass_list: "localhost;127.*;10.*;172.16.*;192.168.*",
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. DnsConfigModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DnsConfigModal {
+    pub dns_enabled: bool,
+    pub ipv6: bool,
+    pub enhanced_mode: str,
+    pub fake_ip_range: str,
+    pub listen: str,
+    pub default_nameservers: Vec<str>,
+    pub nameservers: Vec<str>,
+    pub fallback: Vec<str>,
+    pub dirty: bool,
+}
+
+pub fn default_dns_config_modal() -> DnsConfigModal {
+    let default_ns: Vec<str> = ["223.5.5.5", "119.29.29.29"]
+    let ns: Vec<str> = ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"]
+    let fb: Vec<str> = ["tls://8.8.4.4:853"]
+    DnsConfigModal {
+        dns_enabled: true,
+        ipv6: false,
+        enhanced_mode: "fake-ip",
+        fake_ip_range: "198.18.0.1/16",
+        listen: "0.0.0.0:1053",
+        default_nameservers: default_ns,
+        nameservers: ns,
+        fallback: fb,
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. NetworkPortsModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct NetworkPortsModal {
+    pub mixed_port: u64,
+    pub socks_port: u64,
+    pub http_port: u64,
+    pub redir_port: u64,
+    pub tproxy_port: u64,
+    pub allow_lan: bool,
+    pub bind_address: str,
+    pub validation_error: str,
+    pub dirty: bool,
+}
+
+pub fn default_network_ports_modal() -> NetworkPortsModal {
+    NetworkPortsModal {
+        mixed_port: 7897u64,
+        socks_port: 7898u64,
+        http_port: 7899u64,
+        redir_port: 0u64,
+        tproxy_port: 0u64,
+        allow_lan: false,
+        bind_address: "127.0.0.1",
+        validation_error: "",
+        dirty: false,
+    }
+}
+
+pub fn validate_network_ports(m: NetworkPortsModal) -> Option<str> {
+    if m.mixed_port > 65535u64 || m.socks_port > 65535u64 || m.http_port > 65535u64 || m.redir_port > 65535u64 || m.tproxy_port > 65535u64 {
+        return .Some("Port values must be in range 0..=65535.")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unified state & messages for rendering and headless `ui.Scene` tests
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CoreModalKind {
+    ProfileEdit
+    ScriptYamlEditor
+    QrCode
+    CoreSelector
+    SysProxyTun
+    DnsConfig
+    NetworkPorts
+}
+
+@derive(Eq, Show)
+pub struct CoreModalsState {
+    pub theme: ThemeMode,
+    pub active_modal: Option<CoreModalKind>,
+    pub profile_edit: ProfileEditModal,
+    pub script_yaml: ScriptYamlEditorModal,
+    pub qr_code: QrCodeModal,
+    pub core_selector: CoreSelectorModal,
+    pub sys_proxy_tun: SysProxyTunModal,
+    pub dns_config: DnsConfigModal,
+    pub network_ports: NetworkPortsModal,
+}
+
+pub fn default_core_modals_state() -> CoreModalsState {
+    CoreModalsState {
+        theme: .Dark,
+        active_modal: .None,
+        profile_edit: default_profile_edit_modal(),
+        script_yaml: default_script_yaml_editor_modal(),
+        qr_code: default_qr_code_modal(),
+        core_selector: default_core_selector_modal(),
+        sys_proxy_tun: default_sys_proxy_tun_modal(),
+        dns_config: default_dns_config_modal(),
+        network_ports: default_network_ports_modal(),
+    }
+}
+
+@derive(Eq, Show)
+pub enum CoreModalMsg {
+    Open { kind: CoreModalKind }
+    Close
+    MarkProfileDirty
+    ToggleScriptReadOnly
+    SelectCore { name: str }
+    ToggleSysProxy
+    ToggleTun
+    ToggleStrictRoute
+    ToggleDnsEnabled
+    ToggleDnsIpv6
+    ToggleAllowLan
+    SaveNetworkPorts
+}
+
+pub fn core_modals_update(mut st: CoreModalsState, move msg: CoreModalMsg, move cmds: ui.Cmds<CoreModalMsg>) -> ui.Cmds<CoreModalMsg> {
+    match msg {
+        .Open { kind } => {
+            st.active_modal = .Some(kind)
+        }
+        .Close => {
+            st.active_modal = .None
+        }
+        .MarkProfileDirty => {
+            st.profile_edit.dirty = true
+            match profile_edit_validate(st.profile_edit.clone()) {
+                .Some(e) => { st.profile_edit.error_msg = e }
+                .None => { st.profile_edit.error_msg = "" }
+            }
+        }
+        .ToggleScriptReadOnly => {
+            st.script_yaml.read_only = !st.script_yaml.read_only
+        }
+        .SelectCore { name } => {
+            st.core_selector.active_core = name
+        }
+        .ToggleSysProxy => {
+            st.sys_proxy_tun.sys_proxy_enabled = !st.sys_proxy_tun.sys_proxy_enabled
+            st.sys_proxy_tun.dirty = true
+        }
+        .ToggleTun => {
+            st.sys_proxy_tun.tun_enabled = !st.sys_proxy_tun.tun_enabled
+            st.sys_proxy_tun.dirty = true
+        }
+        .ToggleStrictRoute => {
+            st.sys_proxy_tun.strict_route = !st.sys_proxy_tun.strict_route
+            st.sys_proxy_tun.dirty = true
+        }
+        .ToggleDnsEnabled => {
+            st.dns_config.dns_enabled = !st.dns_config.dns_enabled
+            st.dns_config.dirty = true
+        }
+        .ToggleDnsIpv6 => {
+            st.dns_config.ipv6 = !st.dns_config.ipv6
+            st.dns_config.dirty = true
+        }
+        .ToggleAllowLan => {
+            st.network_ports.allow_lan = !st.network_ports.allow_lan
+            st.network_ports.dirty = true
+        }
+        .SaveNetworkPorts => {
+            match validate_network_ports(st.network_ports.clone()) {
+                .Some(e) => { st.network_ports.validation_error = e }
+                .None => {
+                    st.network_ports.validation_error = ""
+                    st.network_ports.dirty = false
+                }
+            }
+        }
+    }
+    move cmds
+}
+
+priv fn modal_card_style(t: ui.Theme, mut v: ui.View<CoreModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.35
+    })
+}
+
+priv fn modal_field_style(t: ui.Theme, mut v: ui.View<CoreModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+}
+
+priv fn modal_warn_style(t: ui.Theme, mut v: ui.View<CoreModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.10))
+        border: .Some(t.accent.with_alpha(0.45))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+}
+
+pub fn draw_profile_edit_modal(m: ProfileEditModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let field_st = modal_field_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("profile_edit_modal", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Edit Profile", title_st)
+            if m.dirty {
+                ui.kit.badge(mut v, "dirty_badge", "Unsaved", .Warn, tok)
+            } else {
+                ui.kit.badge(mut v, "dirty_badge", "Clean", .Ok, tok)
+            }
+        }
+        v.col("field_name", ui.Box { w: .Fill, gap: 4.0, style: field_st }) { mut v =>
+            v.text("lbl", "Name", label_st)
+            v.text("val", m.name.clone(), val_st)
+        }
+        v.col("field_url", ui.Box { w: .Fill, gap: 4.0, style: field_st }) { mut v =>
+            v.text("lbl", "Subscription URL", label_st)
+            v.text("val", m.url.clone(), val_st)
+        }
+        v.row("meta", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("interval", "Update: ${m.update_interval_hours}h", label_st)
+            v.text("ua", "UA: ${m.user_agent}", label_st)
+        }
+        if m.error_msg.len() > 0u64 {
+            ui.kit.badge(mut v, "err_badge", m.error_msg.clone(), .Danger, tok)
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_dirty", "Mark Dirty", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .MarkProfileDirty)
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_script_yaml_editor_modal(m: ScriptYamlEditorModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let code_st = modal_field_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let code_txt_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("script_yaml_modal", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", m.title.clone(), title_st)
+            v.row("badges", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "lang_badge", m.language.clone(), .Accent, tok)
+                let ro_lbl = if m.read_only { "Read-Only" } else { "Editable" }
+                ui.kit.badge(mut v, "ro_badge", ro_lbl, .Neutral, tok)
+            }
+        }
+        v.text("spans", "Syntax spans: ${m.syntax_spans}", meta_st)
+        v.col("editor_box", ui.Box { w: .Fill, style: code_st }) { mut v =>
+            v.text("code", m.content.clone(), code_txt_st)
+        }
+        if m.validation_error.len() > 0u64 {
+            ui.kit.badge(mut v, "err_badge", m.validation_error.clone(), .Danger, tok)
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_ro", "Toggle Read-Only", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ToggleScriptReadOnly)
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_qr_code_modal(m: QrCodeModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let box_st = modal_field_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let uri_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("qr_code_modal", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Node QR Code", title_st)
+            match m.matrix_size {
+                .Some(sz) => ui.kit.badge(mut v, "qr_badge", "${sz}x${sz}", .Ok, tok)
+                .None => ui.kit.badge(mut v, "qr_badge", "Error", .Danger, tok)
+            }
+        }
+        v.text("node_name", m.node_name.clone(), meta_st)
+        v.col("uri_box", ui.Box { w: .Fill, gap: 4.0, style: box_st }) { mut v =>
+            v.text("uri_lbl", "Share URI", meta_st)
+            v.text("uri_val", m.uri.clone(), uri_st)
+        }
+        if m.error_msg.len() > 0u64 {
+            ui.kit.badge(mut v, "err_badge", m.error_msg.clone(), .Danger, tok)
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_core_selector_modal(m: CoreSelectorModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let warn_st = modal_warn_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("core_selector_modal", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Core Selector", title_st)
+            ui.kit.badge(mut v, "ipc_gate", "IPC -32003", .Danger, tok)
+        }
+        v.col("rpc_warning", ui.Box { w: .Fill, gap: 4.0, style: warn_st }) { mut v =>
+            v.text("warn_note", m.lifecycle_note.clone(), body_st)
+            v.text("warn_codes", "start_core=${m.start_core_code}, stop_core=${m.stop_core_code}, restart_core=${m.restart_core_code}", mono_st)
+        }
+        v.text("active_core", "Active core: ${m.active_core}", mono_st)
+        v.row("core_options", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let i: u64 = 0u64
+            while i < m.available_cores.len() {
+                let c = m.available_cores[i].clone()
+                let is_sel = c == m.active_core
+                let kind: ui.kit.ButtonKind = if is_sel { .Primary } else { .Secondary }
+                ui.kit.button(mut v, "core_${i}", c.clone(), ui.kit.ButtonStyle { kind: kind, size: .Sm }, tok, .SelectCore { name: c })
+                i += 1u64
+            }
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_sys_proxy_tun_modal(m: SysProxyTunModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let field_st = modal_field_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("sys_proxy_tun_modal", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "System Proxy & TUN", title_st)
+            ui.kit.badge(mut v, "mtu_badge", "mtu=${m.mtu}", .Accent, tok)
+        }
+        v.col("tun_spec", ui.Box { w: .Fill, gap: 4.0, style: field_st }) { mut v =>
+            v.text("stack_lbl", "stack=${m.stack} | mtu=${m.mtu}", mono_st)
+            v.text("bypass_lbl", "Bypass: ${m.bypass_list}", label_st)
+        }
+        v.row("toggles", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let sp_lbl = if m.sys_proxy_enabled { "SysProxy: ON" } else { "SysProxy: OFF" }
+            let tun_lbl = if m.tun_enabled { "TUN: ON" } else { "TUN: OFF" }
+            let sr_lbl = if m.strict_route { "Strict: ON" } else { "Strict: OFF" }
+            ui.kit.button(mut v, "btn_sys_proxy", sp_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ToggleSysProxy)
+            ui.kit.button(mut v, "btn_tun", tun_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ToggleTun)
+            ui.kit.button(mut v, "btn_strict", sr_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .ToggleStrictRoute)
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_dns_config_modal(m: DnsConfigModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let field_st = modal_field_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("dns_config_modal", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "DNS Configuration", title_st)
+            if m.dns_enabled {
+                ui.kit.badge(mut v, "dns_badge", "Enabled", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "dns_badge", "Disabled", .Warn, tok)
+            }
+        }
+        v.col("dns_details", ui.Box { w: .Fill, gap: 4.0, style: field_st }) { mut v =>
+            v.text("mode", "Mode: ${m.enhanced_mode} | Range: ${m.fake_ip_range}", mono_st)
+            v.text("listen", "Listen: ${m.listen} | IPv6: ${m.ipv6}", label_st)
+            v.text("counts", "Default NS: ${m.default_nameservers.len()} | NS: ${m.nameservers.len()} | Fallback: ${m.fallback.len()}", label_st)
+        }
+        v.row("toggles", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "btn_dns_toggle", "Toggle DNS", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ToggleDnsEnabled)
+            ui.kit.button(mut v, "btn_ipv6_toggle", "Toggle IPv6", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .ToggleDnsIpv6)
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_network_ports_modal(m: NetworkPortsModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<CoreModalMsg>) {
+    let card_st = modal_card_style(t, mut v)
+    let field_st = modal_field_style(t, mut v)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("network_ports_modal", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Network Ports", title_st)
+            let lan_lbl = if m.allow_lan { "LAN: Allow" } else { "LAN: Off" }
+            ui.kit.badge(mut v, "lan_badge", lan_lbl, .Neutral, tok)
+        }
+        v.col("ports_box", ui.Box { w: .Fill, gap: 4.0, style: field_st }) { mut v =>
+            v.text("ports_main", "mixed=${m.mixed_port} | socks=${m.socks_port} | http=${m.http_port}", mono_st)
+            v.text("ports_extra", "redir=${m.redir_port} | tproxy=${m.tproxy_port} | bind=${m.bind_address}", label_st)
+        }
+        if m.validation_error.len() > 0u64 {
+            ui.kit.badge(mut v, "err_badge", m.validation_error.clone(), .Danger, tok)
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_lan", "Toggle LAN", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ToggleAllowLan)
+            ui.kit.button(mut v, "btn_save", "Validate", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .SaveNetworkPorts)
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn core_modals_draw(st: CoreModalsState, mut v: ui.View<CoreModalMsg>) {
+    let t = active_ui_theme(st.theme)
+    let tok = active_token_theme(st.theme)
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+
+    v.col("core_modals_root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+        match st.active_modal {
+            .Some(.ProfileEdit) => draw_profile_edit_modal(st.profile_edit.clone(), t, tok, mut v)
+            .Some(.ScriptYamlEditor) => draw_script_yaml_editor_modal(st.script_yaml.clone(), t, tok, mut v)
+            .Some(.QrCode) => draw_qr_code_modal(st.qr_code.clone(), t, tok, mut v)
+            .Some(.CoreSelector) => draw_core_selector_modal(st.core_selector.clone(), t, tok, mut v)
+            .Some(.SysProxyTun) => draw_sys_proxy_tun_modal(st.sys_proxy_tun.clone(), t, tok, mut v)
+            .Some(.DnsConfig) => draw_dns_config_modal(st.dns_config.clone(), t, tok, mut v)
+            .Some(.NetworkPorts) => draw_network_ports_modal(st.network_ports.clone(), t, tok, mut v)
+            .None => {
+                let txt_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                v.text("empty_hint", "No core modal open.", txt_st)
+            }
+        }
+    }
+}

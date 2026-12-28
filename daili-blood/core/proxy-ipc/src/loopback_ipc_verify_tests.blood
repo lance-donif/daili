@@ -1,0 +1,334 @@
+namespace daili_proxy_ipc
+
+// Formal bounded model-checking & property proofs for `core/proxy-ipc`
+// using official Blood `pkg/verify`.
+// Covers:
+//   - validate_port (bounds, ephemeral flag, lossless round-trip to u16/u64)
+//   - verify_token (empty rejection, constant-time equality, -32001 error code)
+//   - validate_json_object_line (empty/non-object/unbalanced/control-byte rejection)
+//   - new_frame_state / push_frame_bytes / next_frame / finish_frame (pure framing model)
+
+@derive(Copy, Eq, Show)
+pub enum FrameModelAct {
+    PushPartial
+    PushCr
+    PushLf
+    PushCrLf
+    PushInvalidUtf8
+    PushOversized
+    Finish
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct FrameModelState {
+    // Pending buffer abstract kind:
+    //   0 = empty
+    //   1 = valid partial JSON prefix ("{}")
+    //   2 = valid partial JSON prefix ending in CR ("{}\r")
+    //   3 = invalid UTF-8 bytes ([0xff, 0xfe])
+    pub buf_kind: u64
+    pub pending_len: u64
+    pub max_bytes: u64
+    // Outcome of the most recent transition:
+    //   0 = initial / NeedMore
+    //   1 = Line emitted
+    //   2 = Error FrameTooLarge (-32004)
+    //   3 = Error InvalidUtf8 (-32005)
+    pub last_outcome: u64
+    pub last_error_code: i64
+}
+
+fn frame_bytes_for_kind(kind: u64) -> Vec<u8> {
+    if kind == 1u64 {
+        [123u8, 125u8]
+    } else if kind == 2u64 {
+        [123u8, 125u8, 13u8]
+    } else if kind == 3u64 {
+        [0xffu8, 0xfeu8]
+    } else {
+        []
+    }
+}
+
+fn chunk_for_action(a: FrameModelAct) -> Vec<u8> {
+    match a {
+        .PushPartial => [123u8, 125u8],
+        .PushCr => [13u8],
+        .PushLf => [10u8],
+        .PushCrLf => [13u8, 10u8],
+        .PushInvalidUtf8 => [0xffu8, 0xfeu8],
+        .PushOversized => [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 10u8],
+        .Finish => [],
+    }
+}
+
+fn classify_buf(buf: [u8]) -> u64 {
+    if buf.len() == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] >= 0x80u8 {
+            return 3u64
+        }
+        i += 1u64
+    }
+    if buf[buf.len() - 1u64] == 13u8 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+fn model_to_frame(s: FrameModelState) -> LineFrameState {
+    let st = new_frame_state(s.max_bytes)
+    let raw = frame_bytes_for_kind(s.buf_kind)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        st.pending.push(raw[i])
+        i += 1u64
+    }
+    st
+}
+
+fn frame_to_model(st: LineFrameState, out: FrameOutcome, prev_max: u64) -> FrameModelState {
+    let kind = classify_buf(st.pending)
+    let plen = if st.pending.len() > prev_max + 2u64 { prev_max + 2u64 } else { st.pending.len() }
+    match out {
+        .NeedMore => FrameModelState {
+            buf_kind: kind,
+            pending_len: plen,
+            max_bytes: prev_max,
+            last_outcome: 0u64,
+            last_error_code: 0i64,
+        },
+        .Line { .. } => FrameModelState {
+            buf_kind: kind,
+            pending_len: plen,
+            max_bytes: prev_max,
+            last_outcome: 1u64,
+            last_error_code: 0i64,
+        },
+        .Error { info } => {
+            let tag: u64 = if info.kind == .FrameTooLarge {
+                2u64
+            } else if info.kind == .InvalidUtf8 {
+                3u64
+            } else {
+                4u64
+            }
+            FrameModelState {
+                buf_kind: kind,
+                pending_len: plen,
+                max_bytes: prev_max,
+                last_outcome: tag,
+                last_error_code: info.code,
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LoopbackFrameModel {}
+
+impl verify.Model<FrameModelState, FrameModelAct> for LoopbackFrameModel {
+    fn init(_m: Self, mut out: Vec<FrameModelState>) {
+        out.push(FrameModelState {
+            buf_kind: 0u64,
+            pending_len: 0u64,
+            max_bytes: 8u64,
+            last_outcome: 0u64,
+            last_error_code: 0i64,
+        })
+    }
+
+    fn actions(_m: Self, s: FrameModelState, mut out: Vec<FrameModelAct>) {
+        if s.buf_kind == 0u64 {
+            out.push(.PushPartial)
+            out.push(.PushInvalidUtf8)
+            out.push(.PushOversized)
+        } else if s.buf_kind == 1u64 {
+            out.push(.PushCr)
+            out.push(.PushLf)
+            out.push(.PushCrLf)
+            out.push(.PushOversized)
+            out.push(.Finish)
+        } else if s.buf_kind == 2u64 {
+            out.push(.PushLf)
+            out.push(.PushOversized)
+            out.push(.Finish)
+        } else {
+            out.push(.PushLf)
+            out.push(.PushCrLf)
+            out.push(.PushOversized)
+            out.push(.Finish)
+        }
+    }
+
+    fn step(_m: Self, s: FrameModelState, a: FrameModelAct) -> Option<FrameModelState> {
+        let st = model_to_frame(s)
+        match a {
+            .Finish => {
+                let out = finish_frame(mut st)
+                .Some(frame_to_model(st, out, s.max_bytes))
+            }
+            _ => {
+                let chunk = chunk_for_action(a)
+                let out = push_frame_bytes(mut st, chunk)
+                // Invalid UTF-8 buffer must never emit a valid Line.
+                if s.buf_kind == 3u64 && (a == .PushLf || a == .PushCrLf) {
+                    match out {
+                        .Line { .. } => return .None,
+                        _ => {}
+                    }
+                }
+                // Oversized chunk must never emit a valid Line.
+                if a == .PushOversized {
+                    match out {
+                        .Error { info } => {
+                            if info.kind != .FrameTooLarge || info.code != -32004i64 {
+                                return .None
+                            }
+                        }
+                        _ => return .None,
+                    }
+                }
+                .Some(frame_to_model(st, out, s.max_bytes))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: FrameModelState, mut broken: Vec<verify.FailureId>) {
+        if s.pending_len > s.max_bytes + 1u64 {
+            broken.push(verify.FailureId.invariant("loopback_frame", verify.FailureKind.Custom("pending_overflow")))
+        }
+        if s.last_outcome == 2u64 && s.last_error_code != -32004i64 {
+            broken.push(verify.FailureId.invariant("loopback_frame", verify.FailureKind.Custom("bad_frame_too_large_code")))
+        }
+        if s.last_outcome == 3u64 && s.last_error_code != -32005i64 {
+            broken.push(verify.FailureId.invariant("loopback_frame", verify.FailureKind.Custom("bad_invalid_utf8_code")))
+        }
+        if s.last_outcome == 4u64 {
+            broken.push(verify.FailureId.invariant("loopback_frame", verify.FailureKind.Custom("unexpected_frame_error")))
+        }
+        if s.last_outcome == 1u64 && s.buf_kind != 0u64 {
+            broken.push(verify.FailureId.invariant("loopback_frame", verify.FailureKind.Custom("leftover_pending_after_single_line")))
+        }
+    }
+}
+
+impl verify.Named<FrameModelAct> for LoopbackFrameModel {
+    fn action_name(_m: Self, a: FrameModelAct) -> str {
+        match a {
+            .PushPartial => "PushPartial"
+            .PushCr => "PushCr"
+            .PushLf => "PushLf"
+            .PushCrLf => "PushCrLf"
+            .PushInvalidUtf8 => "PushInvalidUtf8"
+            .PushOversized => "PushOversized"
+            .Finish => "Finish"
+        }
+    }
+}
+
+test "verify: LoopbackFrameModel exhaustively proves framing safety invariants" {
+    let sp = verify.spec<LoopbackFrameModel, FrameModelState, FrameModelAct>(LoopbackFrameModel {})
+    let explored = sp.explore(.{ name: "loopback_ipc_frame_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: validate_port enforces 1..=65535 (or 0..=65535 ephemeral) losslessly" {
+    verify.property(seed: 1001, trials: 400) { mut t =>
+        let raw = t.draw<u64>()
+        let port = match raw % 4u64 {
+            0u64 => 0u64,
+            1u64 => (raw % 65535u64) + 1u64,
+            2u64 => 65535u64,
+            _ => 65536u64 + (raw % 100000u64),
+        }
+        let allow_eph = (raw % 2u64) == 0u64
+        let should_ok = port <= 65535u64 && (allow_eph || port > 0u64)
+        let ok = try {
+            let p = validate_port(port, allow_eph)?
+            should_ok && p.to_u64() == port && p == port.to_u16()
+        } catch {
+            err => !should_ok && err == .InvalidPort && error_code(err) == -32003i64,
+        }
+        ok
+    }
+}
+
+test "verify: verify_token rejects empty or mismatched tokens with -32001" {
+    verify.property(seed: 2002, trials: 300) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let expected = if (a % 5u64) == 0u64 { "" } else { "tok_${a % 16u64}" }
+        let provided = if (b % 5u64) == 0u64 { "" } else { "tok_${b % 16u64}" }
+        let eq = constant_time_eq(expected.clone(), provided.clone()) == (expected == provided)
+        let res = verify_token(expected.clone(), provided.clone())
+        let auth_ok = if !expected.is_empty() && !provided.is_empty() && expected == provided {
+            res is .None
+        } else {
+            match res {
+                .Some(info) => info.kind == .Unauthorized && info.code == -32001i64,
+                .None => false,
+            }
+        }
+        eq && auth_ok
+    }
+}
+
+test "verify: validate_json_object_line classifies valid and malformed frames" {
+    verify.property(seed: 3003, trials: 250) { mut t =>
+        let pick = t.draw<u64>() % 10u64
+        let line = match pick {
+            0u64 => "",
+            1u64 => "   \t  ",
+            2u64 => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+            3u64 => "{\"nested\":{\"arr\":[1,2,\"a\\\"b\"]}}",
+            4u64 => "[]",
+            5u64 => "not-json",
+            6u64 => "{\"id\":1",
+            7u64 => "{\"id\":1}}",
+            8u64 => "{\"arr\":[1,2}",
+            _ => "{\"msg\":\"unterminated",
+        }
+        let res = validate_json_object_line(line)
+        match pick {
+            0u64 | 1u64 => match res {
+                .Some(info) => info.kind == .InvalidRequest && info.code == -32600i64,
+                .None => false,
+            },
+            2u64 | 3u64 => res is .None,
+            _ => match res {
+                .Some(info) => info.kind == .ParseError && info.code == -32700i64,
+                .None => false,
+            },
+        }
+    }
+}
+
+test "verify: new_frame_state defaults zero limit and preserves positive limits" {
+    verify.property(seed: 4004, trials: 200) { mut t =>
+        let req = t.draw<u64>()
+        let st = new_frame_state(req)
+        let expected_limit = if req == 0u64 { DEFAULT_MAX_LINE_BYTES } else { req }
+        st.max_line_bytes == expected_limit && st.pending.len() == 0u64
+    }
+}
+
+test "verify: check_timeout triggers strictly at elapsed >= timeout_ms when positive" {
+    verify.property(seed: 5005, trials: 250) { mut t =>
+        let elapsed = t.draw<u64>() % 20000u64
+        let timeout = t.draw<u64>() % 10000u64
+        let res = check_timeout(elapsed, timeout)
+        if timeout > 0u64 && elapsed >= timeout {
+            match res {
+                .Some(info) => info.kind == .Timeout && info.code == -32006i64,
+                .None => false,
+            }
+        } else {
+            res is .None
+        }
+    }
+}

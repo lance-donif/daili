@@ -1,0 +1,237 @@
+namespace daili_desktop
+
+// Home page view layer built on official `pkg/ui` (`ui.View<Msg>`).
+// Keeps capability honesty: no synthetic IP or traffic values when IPC is not ready.
+
+@derive(Copy, Eq, Show)
+pub enum HomeCardKind {
+    Traffic
+    Ip
+    Proxy
+}
+
+@derive(Copy, Eq, Show)
+pub enum HomePageUiMsg {
+    SetModeRule
+    SetModeGlobal
+    SetModeDirect
+    ToggleSysproxy
+    ToggleTun
+    DismissNotice { index: u64 }
+    ClearNotices
+    ToggleCard { card: HomeCardKind }
+}
+
+pub fn home_page_update(
+    mut home: HomeSlice,
+    move msg: HomePageUiMsg,
+    move cmds: ui.Cmds<HomePageUiMsg>,
+) -> ui.Cmds<HomePageUiMsg> {
+    match msg {
+        .SetModeRule => {
+            let _ = apply_home_msg(mut home, .SetMode { mode: "rule" })
+        }
+        .SetModeGlobal => {
+            let _ = apply_home_msg(mut home, .SetMode { mode: "global" })
+        }
+        .SetModeDirect => {
+            let _ = apply_home_msg(mut home, .SetMode { mode: "direct" })
+        }
+        .ToggleSysproxy => {
+            let next = !home.sysproxy_enabled
+            let _ = apply_home_msg(mut home, .SetSysproxyEnabled { enabled: next })
+        }
+        .ToggleTun => {
+            let next = !home.tun_enabled
+            let _ = apply_home_msg(mut home, .SetTunEnabled { enabled: next })
+        }
+        .DismissNotice { index } => {
+            let _ = apply_home_msg(mut home, .DismissNotice { index: index })
+        }
+        .ClearNotices => {
+            let _ = apply_home_msg(mut home, .ClearNotices)
+        }
+        .ToggleCard { card } => {
+            let next_traffic = match card {
+                .Traffic => !home.card_show_traffic
+                _ => home.card_show_traffic
+            }
+            let next_ip = match card {
+                .Ip => !home.card_show_ip
+                _ => home.card_show_ip
+            }
+            let next_proxy = match card {
+                .Proxy => !home.card_show_proxy
+                _ => home.card_show_proxy
+            }
+            let _ = apply_home_msg(mut home, .SetCardVisibility {
+                show_traffic: next_traffic,
+                show_ip: next_ip,
+                show_proxy: next_proxy,
+            })
+        }
+    }
+    move cmds
+}
+
+priv fn format_bps(bps: u64) -> str {
+    if bps >= 1048576u64 {
+        "${bps / 1048576u64} MB/s"
+    } else if bps >= 1024u64 {
+        "${bps / 1024u64} KB/s"
+    } else {
+        "${bps} B/s"
+    }
+}
+
+priv fn mode_button_kind(active_mode: str, target: str) -> ui.kit.ButtonKind {
+    if active_mode == target { .Primary } else { .Secondary }
+}
+
+priv fn switch_button_kind(enabled: bool) -> ui.kit.ButtonKind {
+    if enabled { .Primary } else { .Secondary }
+}
+
+priv fn card_toggle_kind(visible: bool) -> ui.kit.ButtonKind {
+    if visible { .Secondary } else { .Ghost }
+}
+
+pub fn draw_home_page(
+    home: HomeSlice,
+    caps: UiCapabilities,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<HomePageUiMsg>,
+) {
+    let page_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(24.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let notice_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08))
+        border: .Some(t.accent.with_alpha(0.35))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let section_title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.text)
+    })
+
+    v.col("home_page", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: page_st }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("title", "Home", title_st)
+            if home.core_running {
+                ui.kit.badge(mut v, "core_badge", "Core Running", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "core_badge", "Core Stopped", .Neutral, tok)
+            }
+            ui.kit.badge(mut v, "mode_badge", home.mode.clone(), .Accent, tok)
+            v.space()
+            if !caps.core_lifecycle_ipc_ready {
+                ui.kit.badge(mut v, "ipc_badge", "Lifecycle IPC N/A", .Warn, tok)
+            }
+        }
+
+        if home.notices.len() > 0u64 {
+            v.col("notices_card", ui.Box { w: .Fill, gap: 8.0, style: notice_card_st }) { mut v =>
+                v.row("notices_head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("notices_title", "Notices (${home.notices.len()})", section_title_st)
+                    ui.kit.button(mut v, "btn_clear_notices", "Clear All", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .ClearNotices)
+                }
+                for i in 0u64..home.notices.len() {
+                    let row_key = "notice_${i}"
+                    let btn_key = "btn_dismiss_${i}"
+                    let text = home.notices[i].clone()
+                    v.row(row_key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("msg", text, body_st)
+                        ui.kit.button(mut v, btn_key, "Dismiss", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .DismissNotice { index: i })
+                    }
+                }
+            }
+        }
+
+        v.col("controls_card", ui.Box { w: .Fill, gap: 12.0, style: card_st }) { mut v =>
+            v.text("controls_title", "Proxy Controls", section_title_st)
+
+            v.row("mode_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("mode_label", "Mode:", body_st)
+                ui.kit.button(mut v, "btn_mode_rule", "Rule", ui.kit.ButtonStyle { kind: mode_button_kind(home.mode.clone(), "rule"), size: .Sm }, tok, .SetModeRule)
+                ui.kit.button(mut v, "btn_mode_global", "Global", ui.kit.ButtonStyle { kind: mode_button_kind(home.mode.clone(), "global"), size: .Sm }, tok, .SetModeGlobal)
+                ui.kit.button(mut v, "btn_mode_direct", "Direct", ui.kit.ButtonStyle { kind: mode_button_kind(home.mode.clone(), "direct"), size: .Sm }, tok, .SetModeDirect)
+            }
+
+            v.row("switches_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                let sys_lbl = if home.sysproxy_enabled { "System Proxy: ON" } else { "System Proxy: OFF" }
+                let tun_lbl = if home.tun_enabled { "TUN: ON" } else { "TUN: OFF" }
+                ui.kit.button(mut v, "btn_sysproxy", sys_lbl, ui.kit.ButtonStyle { kind: switch_button_kind(home.sysproxy_enabled), size: .Sm }, tok, .ToggleSysproxy)
+                ui.kit.button(mut v, "btn_tun", tun_lbl, ui.kit.ButtonStyle { kind: switch_button_kind(home.tun_enabled), size: .Sm }, tok, .ToggleTun)
+            }
+
+            v.row("card_toggles_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("cards_label", "Cards:", body_st)
+                ui.kit.button(mut v, "btn_toggle_traffic", "Traffic", ui.kit.ButtonStyle { kind: card_toggle_kind(home.card_show_traffic), size: .Sm }, tok, .ToggleCard { card: .Traffic })
+                ui.kit.button(mut v, "btn_toggle_ip", "IP Info", ui.kit.ButtonStyle { kind: card_toggle_kind(home.card_show_ip), size: .Sm }, tok, .ToggleCard { card: .Ip })
+                ui.kit.button(mut v, "btn_toggle_proxy", "Active Proxy", ui.kit.ButtonStyle { kind: card_toggle_kind(home.card_show_proxy), size: .Sm }, tok, .ToggleCard { card: .Proxy })
+            }
+        }
+
+        if home.card_show_traffic || home.card_show_ip || home.card_show_proxy {
+            v.row("cards_row", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                if home.card_show_traffic {
+                    v.col("card_traffic", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("title", "Traffic", section_title_st)
+                            if !caps.traffic_ipc_ready {
+                                ui.kit.badge(mut v, "tag", "N/A", .Warn, tok)
+                            }
+                        }
+                        if caps.traffic_ipc_ready {
+                            v.text("up", "Up: ${format_bps(home.traffic_up_bps)}", meta_st)
+                            v.text("down", "Down: ${format_bps(home.traffic_down_bps)}", meta_st)
+                        } else {
+                            v.text("unavail", "Traffic IPC not ready.", body_st)
+                        }
+                    }
+                }
+
+                if home.card_show_ip {
+                    v.col("card_ip", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                        v.text("title", "IP Info", section_title_st)
+                        v.text("hint", "No live IP lookup wired yet.", body_st)
+                    }
+                }
+
+                if home.card_show_proxy {
+                    v.col("card_proxy", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                        v.text("title", "Active Proxy", section_title_st)
+                        let prof = if home.active_profile_name.len() > 0u64 { home.active_profile_name.clone() } else { "None" }
+                        let node = if home.active_proxy_name.len() > 0u64 { home.active_proxy_name.clone() } else { "None" }
+                        v.text("profile", "Profile: ${prof}", meta_st)
+                        v.text("node", "Node: ${node}", meta_st)
+                    }
+                }
+            }
+        }
+    }
+}

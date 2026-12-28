@@ -1,0 +1,125 @@
+namespace daili_desktop
+
+// Unit and headless `ui.Scene` interaction tests for `ui_page_proxies.blood`.
+
+fn sample_proxies_slice() -> ProxiesSlice {
+    let s = new_proxies_slice()
+    let nodes_a: Vec<str> = ["SG-02", "HK-01", "JP-03"]
+    let nodes_b: Vec<str> = ["DIRECT", "REJECT"]
+    let groups: Vec<ProxyGroupSummary> = [
+        ProxyGroupSummary { name: "Proxy", kind: "select", selected: "HK-01", nodes: nodes_a },
+        ProxyGroupSummary { name: "Fallback", kind: "url-test", selected: "DIRECT", nodes: nodes_b },
+    ]
+    let _ = apply_proxies_msg(mut s, .SetGroups { groups: groups })
+    s
+}
+
+fn draw_proxies_dark(state: ProxiesSlice, mut v: ui.View<ProxiesPageUiMsg>) {
+    draw_proxies_page(state, ui.Theme.dark(), ui.tokens.Theme.Dark, mut v)
+}
+
+test "proxies_page_update switches mode, sort mode, hide unavailable, collapse, and selected node" {
+    let st = sample_proxies_slice()
+    assert st.mode == "rule"
+    assert st.sort_mode == .Default
+    assert !st.hide_unavailable
+
+    let _ = proxies_page_update(mut st, .SetMode { mode: "GLOBAL" }, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert st.mode == "global"
+
+    let _ = proxies_page_update(mut st, .SetMode { mode: "invalid" }, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert st.mode == "global"
+
+    let _ = proxies_page_update(mut st, .SetSortMode { sort_mode: .NameAsc }, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert st.sort_mode == .NameAsc
+
+    let _ = proxies_page_update(mut st, .SetSortMode { sort_mode: .DelayAsc }, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert st.sort_mode == .DelayAsc
+
+    let _ = proxies_page_update(mut st, .ToggleHideUnavailable, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert st.hide_unavailable
+    let _ = proxies_page_update(mut st, .ToggleHideUnavailable, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert !st.hide_unavailable
+
+    let _ = proxies_page_update(mut st, .ToggleGroupCollapsed { group_name: "Proxy" }, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert is_group_collapsed(st.clone(), "Proxy")
+
+    let _ = proxies_page_update(mut st, .SelectNode { group_name: "Proxy", node_name: "JP-03" }, ui.Cmds.new<ProxiesPageUiMsg>())
+    assert st.groups[0].selected == "JP-03"
+    assert st.selected_group == "Proxy"
+}
+
+test "visible_nodes_for_group sorts by NameAsc and respects search query" {
+    let st = sample_proxies_slice()
+    let g = st.groups[0].clone()
+
+    let default_nodes = visible_nodes_for_group(st.clone(), g.clone())
+    assert default_nodes.len() == 3u64
+    assert default_nodes[0] == "SG-02"
+    assert default_nodes[1] == "HK-01"
+    assert default_nodes[2] == "JP-03"
+
+    let _ = proxies_page_update(mut st, .SetSortMode { sort_mode: .NameAsc }, ui.Cmds.new<ProxiesPageUiMsg>())
+    let sorted_nodes = visible_nodes_for_group(st.clone(), g.clone())
+    assert sorted_nodes.len() == 3u64
+    assert sorted_nodes[0] == "HK-01"
+    assert sorted_nodes[1] == "JP-03"
+    assert sorted_nodes[2] == "SG-02"
+
+    let _ = apply_proxies_msg(mut st, .SetSearchQuery { query: "jp" })
+    let filtered = visible_nodes_for_group(st.clone(), g)
+    assert filtered.len() == 1u64
+    assert filtered[0] == "JP-03"
+}
+
+test "ui.Scene switches proxy mode, sort mode, and hide unavailable toggle" {
+    let st = sample_proxies_slice()
+    let scene = ui.Scene.open<ProxiesPageUiMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_proxies_dark)
+
+    let mode_global = ui.key("proxies_page").child("toolbar").child("mode_tabs").child("mode_global")
+    scene.input_with(mut st, .Activate { id: mode_global }, draw_proxies_dark, proxies_page_update)
+    assert st.mode == "global"
+
+    let mode_direct = ui.key("proxies_page").child("toolbar").child("mode_tabs").child("mode_direct")
+    scene.input_with(mut st, .Activate { id: mode_direct }, draw_proxies_dark, proxies_page_update)
+    assert st.mode == "direct"
+
+    let sort_delay = ui.key("proxies_page").child("toolbar").child("sort_tabs").child("sort_delay")
+    scene.input_with(mut st, .Activate { id: sort_delay }, draw_proxies_dark, proxies_page_update)
+    assert st.sort_mode == .DelayAsc
+
+    let sort_name = ui.key("proxies_page").child("toolbar").child("sort_tabs").child("sort_name")
+    scene.input_with(mut st, .Activate { id: sort_name }, draw_proxies_dark, proxies_page_update)
+    assert st.sort_mode == .NameAsc
+
+    let hide_btn = ui.key("proxies_page").child("toolbar").child("btn_hide_unavail")
+    scene.input_with(mut st, .Activate { id: hide_btn }, draw_proxies_dark, proxies_page_update)
+    assert st.hide_unavailable
+}
+
+test "ui.Scene toggles group collapse and selects node inside expanded group" {
+    let st = sample_proxies_slice()
+    let scene = ui.Scene.open<ProxiesPageUiMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_proxies_dark)
+
+    // Select node_2 ("JP-03") inside group_0 ("Proxy").
+    let node_2 = ui.key("proxies_page").child("groups_list").child("group_0").child("nodes").child("node_2")
+    scene.input_with(mut st, .Activate { id: node_2 }, draw_proxies_dark, proxies_page_update)
+    assert st.groups[0].selected == "JP-03"
+    assert st.selected_group == "Proxy"
+
+    // Collapse group_0 via its header row.
+    let group_0_head = ui.key("proxies_page").child("groups_list").child("group_0").child("group_head")
+    scene.input_with(mut st, .Activate { id: group_0_head }, draw_proxies_dark, proxies_page_update)
+    assert is_group_collapsed(st.clone(), "Proxy")
+
+    // Step after collapsing and click again to expand.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_proxies_dark)
+    scene.input_with(mut st, .Activate { id: group_0_head }, draw_proxies_dark, proxies_page_update)
+    assert !is_group_collapsed(st.clone(), "Proxy")
+}

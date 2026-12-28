@@ -1,0 +1,591 @@
+namespace daili_tls12
+
+// RFC 5280 / X.509 strict ASN.1/DER parser and RFC 6125 hostname matcher.
+// Pure Blood (caps: []), strictly fail-closed.
+
+@derive(Copy, Eq, Show)
+pub enum X509Error {
+    TruncatedDer
+    InvalidTag
+    InvalidLength
+    NonCanonicalLength
+    InvalidCertificate
+    HostnameMismatch
+    ExpiredCertificate
+    NotYetValid
+    MissingSanAndCn
+}
+
+@derive(Eq, Show)
+pub struct DerTlv {
+    pub tag: u8
+    pub value: Vec<u8>
+    pub total_len: u64
+}
+
+@derive(Eq, Show)
+pub struct ParsedCertSummary {
+    pub tbs_der: Vec<u8>
+    pub sig_alg_oid: Vec<u8>
+    pub signature_bytes: Vec<u8>
+    pub subject_cn: str
+    pub san_dns_names: Vec<str>
+    pub not_before_utc: str
+    pub not_after_utc: str
+}
+
+priv fn x509_slice(bytes: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = start
+    while i < end {
+        out.push(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn x509_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn x509_bytes_to_str(bytes: Vec<u8>) -> str fails { X509Error } {
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail X509Error.InvalidCertificate
+    }
+}
+
+priv fn x509_is_oid_cn(oid_bytes: Vec<u8>) -> bool {
+    // 2.5.4.3 -> 0x55 0x04 0x03
+    if oid_bytes.len() != 3u64 {
+        return false
+    }
+    oid_bytes[0u64] == 0x55u8 && oid_bytes[1u64] == 0x04u8 && oid_bytes[2u64] == 0x03u8
+}
+
+priv fn x509_is_oid_san(oid_bytes: Vec<u8>) -> bool {
+    // 2.5.29.17 -> 0x55 0x1D 0x11
+    if oid_bytes.len() != 3u64 {
+        return false
+    }
+    oid_bytes[0u64] == 0x55u8 && oid_bytes[1u64] == 0x1Du8 && oid_bytes[2u64] == 0x11u8
+}
+
+// Strict ASN.1/DER TLV decoder.
+// Rejects indefinite lengths, non-canonical long-form lengths (< 128),
+// leading zero octets in long-form length, truncation, and out-of-bounds offsets.
+pub fn parse_der_tlv(bytes: Vec<u8>, offset: u64) -> DerTlv fails { X509Error } {
+    let total: u64 = bytes.len()
+    if offset >= total {
+        fail X509Error.TruncatedDer
+    }
+    let rem: u64 = total - offset
+    if rem < 2u64 {
+        fail X509Error.TruncatedDer
+    }
+
+    let tag: u8 = bytes[offset]
+    let len_byte: u8 = bytes[offset + 1u64]
+
+    if len_byte == 0x80u8 {
+        // Indefinite length is forbidden in DER.
+        fail X509Error.InvalidLength
+    }
+
+    let header_len: u64 = 2u64
+    let val_len: u64 = 0u64
+
+    if len_byte < 0x80u8 {
+        val_len = len_byte.to_u64()
+    } else {
+        let num_len_bytes: u64 = (len_byte & 0x7Fu8).to_u64()
+        if num_len_bytes == 0u64 || num_len_bytes > 8u64 {
+            fail X509Error.InvalidLength
+        }
+        if rem - 2u64 < num_len_bytes {
+            fail X509Error.TruncatedDer
+        }
+        if bytes[offset + 2u64] == 0u8 {
+            // Leading zero byte in length encoding is non-canonical DER.
+            fail X509Error.NonCanonicalLength
+        }
+        let acc: u64 = 0u64
+        let i: u64 = 0u64
+        while i < num_len_bytes {
+            acc = (acc << 8u64) | bytes[offset + 2u64 + i].to_u64()
+            i += 1u64
+        }
+        if acc < 128u64 {
+            // Lengths < 128 must use short form in DER.
+            fail X509Error.NonCanonicalLength
+        }
+        val_len = acc
+        header_len = 2u64 + num_len_bytes
+    }
+
+    if rem < header_len {
+        fail X509Error.TruncatedDer
+    }
+    if rem - header_len < val_len {
+        fail X509Error.TruncatedDer
+    }
+
+    let val_start: u64 = offset + header_len
+    let val_end: u64 = val_start + val_len
+    let val: Vec<u8> = x509_slice(bytes, val_start, val_end)
+    DerTlv {
+        tag: tag
+        value: val
+        total_len: header_len + val_len
+    }
+}
+
+priv fn parse_alg_oid(alg_tlv_val: Vec<u8>) -> Vec<u8> fails { X509Error } {
+    let oid_tlv: DerTlv = parse_der_tlv(alg_tlv_val, 0u64)?
+    if oid_tlv.tag != 0x06u8 {
+        fail X509Error.InvalidTag
+    }
+    if oid_tlv.value.len() == 0u64 {
+        fail X509Error.InvalidCertificate
+    }
+    oid_tlv.value
+}
+
+priv fn parse_signature_bitstring(sig_val: Vec<u8>) -> Vec<u8> fails { X509Error } {
+    if sig_val.len() < 1u64 {
+        fail X509Error.InvalidCertificate
+    }
+    // Signature BIT STRING in DER must have 0 unused bits.
+    if sig_val[0u64] != 0u8 {
+        fail X509Error.InvalidCertificate
+    }
+    x509_slice(sig_val, 1u64, sig_val.len())
+}
+
+priv fn parse_time_str(tlv: DerTlv) -> str fails { X509Error } {
+    if tlv.tag != 0x17u8 && tlv.tag != 0x18u8 {
+        fail X509Error.InvalidTag
+    }
+    if tlv.value.len() == 0u64 {
+        fail X509Error.InvalidCertificate
+    }
+    x509_bytes_to_str(tlv.value)?
+}
+
+priv fn parse_subject_cn(subject_val: Vec<u8>) -> str fails { X509Error } {
+    let cn: str = ""
+    let pos: u64 = 0u64
+    let end: u64 = subject_val.len()
+    while pos < end {
+        let rdn: DerTlv = parse_der_tlv(subject_val.clone(), pos)?
+        if rdn.tag != 0x31u8 {
+            fail X509Error.InvalidTag
+        }
+        let rpos: u64 = 0u64
+        let rend: u64 = rdn.value.len()
+        while rpos < rend {
+            let atv: DerTlv = parse_der_tlv(rdn.value.clone(), rpos)?
+            if atv.tag != 0x30u8 {
+                fail X509Error.InvalidTag
+            }
+            let oid_tlv: DerTlv = parse_der_tlv(atv.value.clone(), 0u64)?
+            if oid_tlv.tag != 0x06u8 {
+                fail X509Error.InvalidTag
+            }
+            let val_tlv: DerTlv = parse_der_tlv(atv.value.clone(), oid_tlv.total_len)?
+            if oid_tlv.total_len + val_tlv.total_len != atv.value.len() {
+                fail X509Error.InvalidCertificate
+            }
+            if x509_is_oid_cn(oid_tlv.value) {
+                cn = x509_bytes_to_str(val_tlv.value)?
+            }
+            rpos += atv.total_len
+        }
+        pos += rdn.total_len
+    }
+    cn
+}
+
+priv fn parse_san_extension(ext_val: Vec<u8>) -> Vec<str> fails { X509Error } {
+    let names: Vec<str> = []
+    let gns: DerTlv = parse_der_tlv(ext_val.clone(), 0u64)?
+    if gns.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    if gns.total_len != ext_val.len() {
+        fail X509Error.InvalidCertificate
+    }
+    let pos: u64 = 0u64
+    let end: u64 = gns.value.len()
+    while pos < end {
+        let gn: DerTlv = parse_der_tlv(gns.value.clone(), pos)?
+        // Context-specific primitive [2] = dNSName (0x82).
+        if gn.tag == 0x82u8 {
+            let dns: str = x509_bytes_to_str(gn.value)?
+            names.push(dns)
+        }
+        pos += gn.total_len
+    }
+    names
+}
+
+priv fn parse_extensions_for_san(exts_explicit_val: Vec<u8>) -> Vec<str> fails { X509Error } {
+    let san_names: Vec<str> = []
+    let exts_seq: DerTlv = parse_der_tlv(exts_explicit_val.clone(), 0u64)?
+    if exts_seq.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    if exts_seq.total_len != exts_explicit_val.len() {
+        fail X509Error.InvalidCertificate
+    }
+    let pos: u64 = 0u64
+    let end: u64 = exts_seq.value.len()
+    while pos < end {
+        let ext: DerTlv = parse_der_tlv(exts_seq.value.clone(), pos)?
+        if ext.tag != 0x30u8 {
+            fail X509Error.InvalidTag
+        }
+        let oid_tlv: DerTlv = parse_der_tlv(ext.value.clone(), 0u64)?
+        if oid_tlv.tag != 0x06u8 {
+            fail X509Error.InvalidTag
+        }
+        let epos: u64 = oid_tlv.total_len
+        let next_tlv: DerTlv = parse_der_tlv(ext.value.clone(), epos)?
+        let val_tlv: DerTlv = if next_tlv.tag == 0x01u8 {
+            // Optional critical BOOLEAN.
+            epos += next_tlv.total_len
+            parse_der_tlv(ext.value.clone(), epos)?
+        } else {
+            next_tlv
+        }
+        if val_tlv.tag != 0x04u8 {
+            fail X509Error.InvalidTag
+        }
+        if epos + val_tlv.total_len != ext.value.len() {
+            fail X509Error.InvalidCertificate
+        }
+        if x509_is_oid_san(oid_tlv.value) {
+            let parsed_names: Vec<str> = parse_san_extension(val_tlv.value)?
+            let i: u64 = 0u64
+            while i < parsed_names.len() {
+                san_names.push(parsed_names[i].clone())
+                i += 1u64
+            }
+        }
+        pos += ext.total_len
+    }
+    san_names
+}
+
+// Parses an X.509 certificate encoded in strict DER format.
+pub fn parse_x509_der(cert_der: Vec<u8>) -> ParsedCertSummary fails { X509Error } {
+    let cert_tlv: DerTlv = parse_der_tlv(cert_der.clone(), 0u64)?
+    if cert_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    if cert_tlv.total_len != cert_der.len() {
+        fail X509Error.InvalidCertificate
+    }
+
+    let cval: Vec<u8> = cert_tlv.value
+    let cpos: u64 = 0u64
+
+    // 1. TBSCertificate
+    let tbs_tlv: DerTlv = parse_der_tlv(cval.clone(), cpos)?
+    if tbs_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    let tbs_der: Vec<u8> = x509_slice(cval.clone(), cpos, cpos + tbs_tlv.total_len)
+    cpos += tbs_tlv.total_len
+
+    // 2. signatureAlgorithm
+    let sig_alg_tlv: DerTlv = parse_der_tlv(cval.clone(), cpos)?
+    if sig_alg_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    let sig_alg_oid: Vec<u8> = parse_alg_oid(sig_alg_tlv.value)?
+    cpos += sig_alg_tlv.total_len
+
+    // 3. signatureValue
+    let sig_val_tlv: DerTlv = parse_der_tlv(cval.clone(), cpos)?
+    if sig_val_tlv.tag != 0x03u8 {
+        fail X509Error.InvalidTag
+    }
+    let signature_bytes: Vec<u8> = parse_signature_bitstring(sig_val_tlv.value)?
+    cpos += sig_val_tlv.total_len
+
+    if cpos != cval.len() {
+        fail X509Error.InvalidCertificate
+    }
+
+    // Parse TBSCertificate fields.
+    let tval: Vec<u8> = tbs_tlv.value
+    let tpos: u64 = 0u64
+    let tend: u64 = tval.len()
+
+    // Optional [0] EXPLICIT version
+    let first: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if first.tag == 0xA0u8 {
+        let ver_int: DerTlv = parse_der_tlv(first.value.clone(), 0u64)?
+        if ver_int.tag != 0x02u8 || ver_int.total_len != first.value.len() {
+            fail X509Error.InvalidCertificate
+        }
+        tpos += first.total_len
+    }
+
+    // serialNumber (INTEGER)
+    let serial_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if serial_tlv.tag != 0x02u8 {
+        fail X509Error.InvalidTag
+    }
+    tpos += serial_tlv.total_len
+
+    // signature AlgorithmIdentifier (SEQUENCE)
+    let tbs_sig_alg: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if tbs_sig_alg.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    let tbs_sig_oid: Vec<u8> = parse_alg_oid(tbs_sig_alg.value)?
+    if !x509_bytes_eq(tbs_sig_oid, sig_alg_oid.clone()) {
+        fail X509Error.InvalidCertificate
+    }
+    tpos += tbs_sig_alg.total_len
+
+    // issuer Name (SEQUENCE)
+    let issuer_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if issuer_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    tpos += issuer_tlv.total_len
+
+    // validity Validity (SEQUENCE)
+    let validity_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if validity_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    let nb_tlv: DerTlv = parse_der_tlv(validity_tlv.value.clone(), 0u64)?
+    let na_tlv: DerTlv = parse_der_tlv(validity_tlv.value.clone(), nb_tlv.total_len)?
+    if nb_tlv.total_len + na_tlv.total_len != validity_tlv.value.len() {
+        fail X509Error.InvalidCertificate
+    }
+    let not_before_utc: str = parse_time_str(nb_tlv)?
+    let not_after_utc: str = parse_time_str(na_tlv)?
+    tpos += validity_tlv.total_len
+
+    // subject Name (SEQUENCE)
+    let subject_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if subject_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    let subject_cn: str = parse_subject_cn(subject_tlv.value)?
+    tpos += subject_tlv.total_len
+
+    // subjectPublicKeyInfo (SEQUENCE)
+    let spki_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+    if spki_tlv.tag != 0x30u8 {
+        fail X509Error.InvalidTag
+    }
+    tpos += spki_tlv.total_len
+
+    // Optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+    let san_dns_names: Vec<str> = []
+    while tpos < tend {
+        let opt_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
+        if opt_tlv.tag == 0x81u8 || opt_tlv.tag == 0x82u8 {
+            tpos += opt_tlv.total_len
+        } else if opt_tlv.tag == 0xA3u8 {
+            let parsed_san: Vec<str> = parse_extensions_for_san(opt_tlv.value)?
+            let si: u64 = 0u64
+            while si < parsed_san.len() {
+                san_dns_names.push(parsed_san[si].clone())
+                si += 1u64
+            }
+            tpos += opt_tlv.total_len
+        } else {
+            fail X509Error.InvalidTag
+        }
+    }
+
+    ParsedCertSummary {
+        tbs_der: tbs_der
+        sig_alg_oid: sig_alg_oid
+        signature_bytes: signature_bytes
+        subject_cn: subject_cn
+        san_dns_names: san_dns_names
+        not_before_utc: not_before_utc
+        not_after_utc: not_after_utc
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_valid_host_label_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+priv fn is_valid_pattern_label_byte(b: u8) -> bool {
+    is_valid_host_label_byte(b) || b == 42u8
+}
+
+priv fn split_labels(s: str, allow_star: bool) -> Vec<str> {
+    let empty: Vec<str> = []
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return empty
+    }
+    if s.byte(0u64) == 46u8 || s.byte(n - 1u64) == 46u8 {
+        return empty
+    }
+    let labels: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 46u8 {
+            if cur.len() == 0u64 {
+                return empty
+            }
+            let lbl: str = cur.to_str() catch {
+                std.Malformed { .. } => return empty
+            }
+            labels.push(lbl)
+            cur = []
+        } else {
+            let ok: bool = if allow_star {
+                is_valid_pattern_label_byte(b)
+            } else {
+                is_valid_host_label_byte(b)
+            }
+            if !ok {
+                return empty
+            }
+            cur.push(ascii_lower(b))
+        }
+        i += 1u64
+    }
+    if cur.len() == 0u64 {
+        return empty
+    }
+    let last_lbl: str = cur.to_str() catch {
+        std.Malformed { .. } => return empty
+    }
+    labels.push(last_lbl)
+    labels
+}
+
+priv fn label_contains_star(lbl: str) -> bool {
+    let i: u64 = 0u64
+    while i < lbl.len() {
+        if lbl.byte(i) == 42u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn str_eq_ascii_exact(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Strict RFC 6125 DNS hostname matching:
+// - Case-insensitive ASCII matching.
+// - Rejects empty strings, leading/trailing dots, empty labels, and invalid chars.
+// - Wildcards allowed ONLY as a single complete leftmost label (e.g. "*.example.com").
+// - Rejects single-level wildcards ("*.com"), partial wildcards ("*a.example.com"),
+//   and multi-level wildcards ("*.*.example.com").
+pub fn match_dns_hostname(pattern: str, host: str) -> bool {
+    let p_labels: Vec<str> = split_labels(pattern, true)
+    let h_labels: Vec<str> = split_labels(host, false)
+    if p_labels.len() == 0u64 || h_labels.len() == 0u64 {
+        return false
+    }
+    if p_labels.len() != h_labels.len() {
+        return false
+    }
+
+    // No wildcard allowed in any non-leftmost label.
+    let k: u64 = 1u64
+    while k < p_labels.len() {
+        if label_contains_star(p_labels[k].clone()) {
+            return false
+        }
+        k += 1u64
+    }
+
+    let first_p: str = p_labels[0u64].clone()
+    let has_left_star: bool = label_contains_star(first_p.clone())
+
+    if has_left_star {
+        // Must be the exact single "*" label.
+        if first_p.len() != 1u64 || first_p.byte(0u64) != 42u8 {
+            return false
+        }
+        // Reject "*.com" and "*": require at least 3 labels total.
+        if p_labels.len() < 3u64 {
+            return false
+        }
+    } else {
+        if !str_eq_ascii_exact(first_p, h_labels[0u64].clone()) {
+            return false
+        }
+    }
+
+    let j: u64 = 1u64
+    while j < p_labels.len() {
+        if !str_eq_ascii_exact(p_labels[j].clone(), h_labels[j].clone()) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+// Verifies hostname against ParsedCertSummary according to RFC 6125:
+// - If SAN dNSName entries exist, ONLY SAN entries are checked (no fallback to CN).
+// - Otherwise, falls back to Subject CN.
+// - If neither SAN nor CN is present, fails with MissingSanAndCn.
+pub fn verify_cert_hostname(cert: ParsedCertSummary, host: str) -> bool fails { X509Error } {
+    if cert.san_dns_names.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < cert.san_dns_names.len() {
+            if match_dns_hostname(cert.san_dns_names[i].clone(), host) {
+                return true
+            }
+            i += 1u64
+        }
+        fail X509Error.HostnameMismatch
+    } else if cert.subject_cn.len() > 0u64 {
+        if match_dns_hostname(cert.subject_cn.clone(), host) {
+            return true
+        }
+        fail X509Error.HostnameMismatch
+    } else {
+        fail X509Error.MissingSanAndCn
+    }
+}

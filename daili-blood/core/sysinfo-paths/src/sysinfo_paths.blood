@@ -288,3 +288,96 @@ pub fn plan_known_directories(os: OsKind, home: str, app_id: str) -> Vec<KnownDi
     out
 }
 
+// ---------------------------------------------------------------------------
+// sysinfo_ffi pure platform query contract (caps: [], zero fake success).
+// Real Windows host binding must wire Win32 APIs:
+//   - GetTickCount64 (uptime_sec)
+//   - GetComputerNameW (host_name)
+//   - GetSystemInfo (arch, cpu_count)
+
+@derive(Copy, Eq, Show)
+pub enum SysinfoError {
+    UnsupportedOs
+    BufferTooSmall
+    InvalidArgument
+}
+
+@derive(Eq, Show)
+pub struct SystemInfoSnapshot {
+    pub os_name: str
+    pub host_name: str
+    pub arch: str
+    pub uptime_sec: u64
+    pub cpu_count: u32
+}
+
+// Pure contract entry point. Because this package has `caps: []` and no real
+// Windows FFI binding is linked here, all OS variants explicitly fail with
+// SysinfoError.UnsupportedOs instead of fabricating fake system metrics.
+// On a Windows host runtime, bind GetTickCount64 / GetComputerNameW /
+// GetSystemInfo before returning a real SystemInfoSnapshot.
+pub fn query_os_sysinfo_contract(os_kind: OsKind) -> SystemInfoSnapshot fails { SysinfoError } {
+    match os_kind {
+        .Windows => fail SysinfoError.UnsupportedOs
+        .MacOS => fail SysinfoError.UnsupportedOs
+        .Linux => fail SysinfoError.UnsupportedOs
+        .Unknown => fail SysinfoError.UnsupportedOs
+    }
+}
+
+priv fn is_hostname_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+// Validate an RFC 1123 ASCII hostname:
+// total length 1..=253, dot-separated labels 1..=63 bytes, [A-Za-z0-9-] only,
+// and no label may start or end with '-'.
+pub fn is_valid_hostname(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 253u64 {
+        return false
+    }
+    let label_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b == 46u8 {
+            if label_len == 0u64 || label_len > 63u64 {
+                return false
+            }
+            if name.byte(i - 1u64) == 45u8 {
+                return false
+            }
+            label_len = 0u64
+        } else {
+            let is_hyphen: bool = b == 45u8
+            if !is_hostname_alnum_byte(b) && !is_hyphen {
+                return false
+            }
+            if label_len == 0u64 && is_hyphen {
+                return false
+            }
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    if label_len == 0u64 {
+        return false
+    }
+    if name.byte(n - 1u64) == 45u8 {
+        return false
+    }
+    true
+}
+
+pub fn format_sysinfo_summary(snap: SystemInfoSnapshot) -> str {
+    let os_val = if snap.os_name.trim().len() == 0u64 { "unknown" } else { snap.os_name.clone() }
+    let host_val = if snap.host_name.trim().len() == 0u64 { "unknown" } else { snap.host_name.clone() }
+    let arch_val = if snap.arch.trim().len() == 0u64 { "unknown" } else { snap.arch.clone() }
+    let uptime_str = format_uptime_hms(snap.uptime_sec)
+    let cpus: u32 = snap.cpu_count
+    "os=${os_val} host=${host_val} arch=${arch_val} cpus=${cpus} uptime=${uptime_str}"
+}

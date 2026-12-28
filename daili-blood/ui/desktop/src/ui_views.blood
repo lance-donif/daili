@@ -1,0 +1,868 @@
+namespace daili_desktop
+
+// First-version official `ui` package (`pkg/ui`) view rendering layer for Daili Desktop.
+// Uses `ui.View<Msg>`, `ui.Theme`, `ui.Box`, `ui.Style`, `ui.Insets`, `ui.StyleId`,
+// `ui.Cmds<Msg>`, `ui.kit.badge`, `ui.kit.button`, and `ui.run`.
+// Also provides the unified `AppRootState` / `AppRootMsg` shell that integrates all
+// 8 domain pages and all 14 modals (7 core + 7 aux).
+
+@derive(Copy, Eq, Show)
+pub enum AppUiMsg {
+    Nav { page: DesktopPage }
+    ToggleTheme
+    ToggleLightweight
+    OpenModal { kind: ModalKind }
+    CloseModal
+    PressEscape
+}
+
+pub fn initial_shell_state() -> AppShellState {
+    default_app_shell_state()
+}
+
+pub fn active_ui_theme(mode: ThemeMode) -> ui.Theme {
+    match mode {
+        .Light => ui.Theme.light()
+        .Dark => ui.Theme.dark()
+        .System => ui.Theme.dark()
+    }
+}
+
+pub fn active_token_theme(mode: ThemeMode) -> ui.tokens.Theme {
+    match mode {
+        .Light => ui.tokens.Theme.Light
+        .Dark => ui.tokens.Theme.Dark
+        .System => ui.tokens.Theme.Dark
+    }
+}
+
+pub fn page_display_title(page: DesktopPage) -> str {
+    match page {
+        .Home => "Home"
+        .Proxies => "Proxies"
+        .Profiles => "Profiles"
+        .Connections => "Connections"
+        .Rules => "Rules"
+        .Logs => "Logs"
+        .Tests => "Tests"
+        .Settings => "Settings"
+    }
+}
+
+pub fn page_summary_text(page: DesktopPage) -> str {
+    match page {
+        .Home => "Overview of proxy mode, active profile, and desktop shell status."
+        .Proxies => "Proxy group and outbound node selection workspace."
+        .Profiles => "Subscription and local YAML profile management."
+        .Connections => "Live connection list (requires connections IPC)."
+        .Rules => "Routing rule inspector (requires rules IPC)."
+        .Logs => "Runtime and IPC diagnostic log stream."
+        .Tests => "Node latency testing workspace (requires proxy delay IPC)."
+        .Settings => "Appearance, lightweight mode, hotkeys, and desktop preferences."
+    }
+}
+
+pub fn modal_title_for_kind(kind: ModalKind) -> str {
+    match kind {
+        .GenericDialog => "About Daili"
+        .ProfileEditor => "Profile Editor"
+        .HotkeyRecorder => "Hotkey Recorder"
+        .DiscardConfirm => "Discard Changes?"
+        .DeleteConfirm => "Confirm Delete"
+    }
+}
+
+pub fn modal_kind_label(kind: ModalKind) -> str {
+    match kind {
+        .GenericDialog => "Dialog"
+        .ProfileEditor => "Editor"
+        .HotkeyRecorder => "Hotkey"
+        .DiscardConfirm => "Confirm"
+        .DeleteConfirm => "Danger"
+    }
+}
+
+pub fn request_state_label(req: RequestState) -> str {
+    match req {
+        .Idle => "Idle"
+        .Loading => "Loading..."
+        .Ready { summary } => "Ready: ${summary}"
+        .Error { code, detail } => "Error ${code}: ${detail}"
+        .Timeout => "Timeout"
+        .Cancelled => "Cancelled"
+        .Unavailable { reason } => "Unavailable: ${reason}"
+    }
+}
+
+pub fn app_mode_label(mode: AppMode) -> str {
+    match mode {
+        .Normal => "Normal"
+        .Lightweight => "Lightweight"
+        .Quitting => "Quitting"
+    }
+}
+
+pub fn theme_mode_label(mode: ThemeMode) -> str {
+    match mode {
+        .System => "System (Dark)"
+        .Light => "Light"
+        .Dark => "Dark"
+    }
+}
+
+pub fn app_update(mut state: AppShellState, move msg: AppUiMsg, move cmds: ui.Cmds<AppUiMsg>) -> ui.Cmds<AppUiMsg> {
+    match msg {
+        .Nav { page } => {
+            let _ = apply_shell_msg(mut state, .Navigate { page: page })
+        }
+        .ToggleTheme => {
+            let next: ThemeMode = match state.theme {
+                .Dark => .Light
+                .Light => .Dark
+                .System => .Light
+            }
+            let _ = apply_shell_msg(mut state, .SetTheme { theme: next })
+        }
+        .ToggleLightweight => {
+            let next: AppMode = match state.app_mode {
+                .Lightweight => .Normal
+                .Normal => .Lightweight
+                .Quitting => .Normal
+            }
+            let _ = apply_shell_msg(mut state, .SetAppMode { mode: next })
+        }
+        .OpenModal { kind } => {
+            let title = modal_title_for_kind(kind)
+            let draft = if kind == .ProfileEditor { "mixed-port: 7897\nmode: rule" } else { "" }
+            let dirty = kind == .ProfileEditor
+            let listening = kind == .HotkeyRecorder
+            let _ = apply_shell_msg(mut state, .PushModal {
+                kind: kind,
+                title: title,
+                draft: draft,
+                dirty: dirty,
+                listening: listening,
+            })
+        }
+        .CloseModal => {
+            let _ = apply_shell_msg(mut state, .PopModal)
+        }
+        .PressEscape => {
+            let _ = apply_shell_msg(mut state, .PressEscape)
+        }
+    }
+    move cmds
+}
+
+priv fn draw_sidebar(state: AppShellState, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AppUiMsg>) {
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        pad: ui.Insets.all(14.0)
+    })
+    let brand_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let brand_sub_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let nav_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.16))
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.22))
+        border: .Some(t.accent.with_alpha(0.45))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let nav_idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let nav_active_text = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.accent)
+    })
+    let nav_idle_text = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 6.0, style: sidebar_st }) { mut v =>
+        v.col("brand", ui.Box { gap: 2.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+            v.text("brand_title", "Daili", brand_st)
+            v.text("brand_sub", "Blood Desktop Shell", brand_sub_st)
+        }
+        v.spacer("brand_gap", .Fixed { pt: 0.0 }, .Fixed { pt: 8.0 })
+
+        let pages = all_pages()
+        for i in 0u64..pages.len() {
+            let p = pages[i]
+            let is_active = state.active_page == p
+            let is_avail = page_is_available(state.caps, p)
+            let row_key = page_id(p)
+            let row_st = if is_active { nav_active_st } else { nav_idle_st }
+            let txt_st = if is_active { nav_active_text } else { nav_idle_text }
+
+            v.row(row_key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+                v.on_click(.Nav { page: p })
+                v.text("lbl", page_display_title(p), txt_st)
+                if !is_avail {
+                    ui.kit.badge(mut v, "gate", "N/A", .Warn, tok)
+                }
+            }
+        }
+
+        v.space()
+
+        v.col("sidebar_actions", ui.Box { gap: 6.0 }) { mut v =>
+            let theme_lbl = "Theme: ${theme_mode_label(state.theme)}"
+            ui.kit.button(mut v, "btn_theme", theme_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, tok, .ToggleTheme)
+            let mode_lbl = if state.app_mode == .Lightweight { "Exit Lightweight" } else { "Lightweight Mode" }
+            ui.kit.button(mut v, "btn_lightweight", mode_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true }, tok, .ToggleLightweight)
+        }
+    }
+}
+
+priv fn draw_page_body(state: AppShellState, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AppUiMsg>) {
+    let page = state.active_page
+    let avail = page_is_available(state.caps, page)
+    let reason = unavailable_reason_for_page(state.caps, page)
+
+    let main_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(24.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let desc_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08))
+        border: .Some(t.accent.with_alpha(0.35))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let card_title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+
+    v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: main_st }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("page_title", page_display_title(page), title_st)
+            if avail {
+                ui.kit.badge(mut v, "avail_badge", "Available", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "avail_badge", "Unavailable", .Warn, tok)
+            }
+            if state.app_mode == .Lightweight {
+                ui.kit.badge(mut v, "mode_badge", "Lightweight", .Link, tok)
+            }
+            v.space()
+            ui.kit.badge(mut v, "locale_badge", state.locale.clone(), .Neutral, tok)
+        }
+
+        v.text("page_desc", page_summary_text(page), desc_st)
+
+        if !avail {
+            v.col("unavailable_banner", ui.Box { w: .Fill, gap: 6.0, style: warn_card_st }) { mut v =>
+                v.row("unavail_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "unavail_tag", "Unavailable", .Danger, tok)
+                    v.text("unavail_title", "Backend IPC capability not ready", card_title_st)
+                }
+                let reason_text = if reason.len() > 0u64 { reason } else { "This view is gated until its backend IPC handler is implemented." }
+                v.text("unavail_reason", "Reason: ${reason_text}. No synthetic or placeholder rows are shown.", desc_st)
+            }
+        }
+
+        v.col("status_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            v.text("status_title", "Shell Status", card_title_st)
+            v.text("status_req", "Request: ${request_state_label(state.request_state.clone())}", meta_st)
+            v.text("status_mode", "Mode: ${app_mode_label(state.app_mode)} | Theme: ${theme_mode_label(state.theme)} | Modals: ${modal_depth(state.modal_stack.clone())}", meta_st)
+        }
+
+        v.col("actions_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.text("actions_title", "Key Actions", card_title_st)
+            v.row("action_buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                match page {
+                    .Profiles => {
+                        ui.kit.button(mut v, "act_edit", "Edit Profile", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, tok, .OpenModal { kind: .ProfileEditor })
+                        ui.kit.button(mut v, "act_del", "Delete Profile", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, tok, .OpenModal { kind: .DeleteConfirm })
+                    }
+                    .Settings => {
+                        ui.kit.button(mut v, "act_hotkey", "Record Hotkey", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, tok, .OpenModal { kind: .HotkeyRecorder })
+                        ui.kit.button(mut v, "act_toggle_theme", "Switch Theme", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, tok, .ToggleTheme)
+                        ui.kit.button(mut v, "act_lw", "Toggle Lightweight", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, tok, .ToggleLightweight)
+                    }
+                    .Home => {
+                        ui.kit.button(mut v, "act_proxies", "Open Proxies", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, tok, .Nav { page: .Proxies })
+                        ui.kit.button(mut v, "act_about", "About Dialog", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, tok, .OpenModal { kind: .GenericDialog })
+                    }
+                    _ => {
+                        ui.kit.button(mut v, "act_about", "About Dialog", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, tok, .OpenModal { kind: .GenericDialog })
+                        ui.kit.button(mut v, "act_home", "Back to Home", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, tok, .Nav { page: .Home })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_modal_layer(state: AppShellState, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AppUiMsg>) {
+    let .Some(frame) = top_modal(state.modal_stack.clone()) else { return }
+    let depth = modal_depth(state.modal_stack.clone())
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets.all(24.0)
+    })
+    let dialog_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.35
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let draft_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let draft_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.text)
+    })
+
+    v.col("modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("modal_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: dialog_st }) { mut v =>
+            v.row("modal_head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("modal_title_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("modal_title", frame.title.clone(), title_st)
+                    ui.kit.badge(mut v, "modal_kind", modal_kind_label(frame.kind), .Accent, tok)
+                }
+                ui.kit.badge(mut v, "modal_depth", "Layer ${depth}", .Neutral, tok)
+            }
+
+            if frame.kind == .HotkeyRecorder {
+                let status = if frame.listening { "Listening for shortcut... Press ESC to stop listening." } else { "Stopped listening. Press ESC again to close." }
+                v.text("hotkey_hint", status, body_st)
+            } else if frame.kind == .DiscardConfirm {
+                v.text("discard_hint", "Unsaved edits exist in the underlying Profile Editor draft.", body_st)
+            } else if frame.kind == .DeleteConfirm {
+                v.text("delete_hint", "Confirm deletion action or press Close / ESC to cancel.", body_st)
+            } else if frame.draft.len() > 0u64 {
+                v.col("draft_box", ui.Box { w: .Fill, style: draft_st }) { mut v =>
+                    v.text("draft_text", frame.draft.clone(), draft_txt_st)
+                }
+            } else {
+                v.text("modal_body", "Daili Blood native UI shell dialog.", body_st)
+            }
+
+            v.row("modal_footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "modal_esc", "ESC", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .PressEscape)
+                ui.kit.button(mut v, "modal_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseModal)
+            }
+        }
+    }
+}
+
+pub fn app_draw(state: AppShellState, mut v: ui.View<AppUiMsg>) {
+    let t = active_ui_theme(state.theme)
+    let tok = active_token_theme(state.theme)
+
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .PressEscape)
+
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(state.clone(), t, tok, mut v)
+            draw_page_body(state.clone(), t, tok, mut v)
+        }
+        if state.modal_stack.frames.len() > 0u64 {
+            draw_modal_layer(state.clone(), t, tok, mut v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Round 3 AppRoot: integrates all 8 pages + 14 modals (7 core + 7 aux)
+// ---------------------------------------------------------------------------
+
+pub struct AppRootState {
+    pub shell: AppShellState,
+    pub home: HomeSlice,
+    pub proxies: ProxiesSlice,
+    pub profiles: ProfilesPageState,
+    pub connections: ConnectionsSlice,
+    pub rules: RulesSlice,
+    pub logs: LogsSlice,
+    pub tests: TestsSlice,
+    pub settings: SettingsSlice,
+    pub core_modals: CoreModalsState,
+    pub aux_modals: AuxModalHostState,
+}
+
+pub fn initial_app_root_state() -> AppRootState {
+    let shell = default_app_shell_state()
+    let caps = shell.caps.clone()
+    let core_m = default_core_modals_state()
+    core_m.theme = shell.theme
+    let aux_m = default_aux_modal_host(caps)
+    aux_m.theme_mode = shell.theme
+    let prof = default_profiles_page_state()
+    prof.theme = shell.theme
+    AppRootState {
+        shell: shell,
+        home: new_home_slice(),
+        proxies: new_proxies_slice(),
+        profiles: prof,
+        connections: new_connections_slice(),
+        rules: new_rules_slice(),
+        logs: new_logs_slice(),
+        tests: new_tests_slice(),
+        settings: new_settings_slice(),
+        core_modals: core_m,
+        aux_modals: aux_m,
+    }
+}
+
+pub enum AppRootMsg {
+    Nav { page: DesktopPage }
+    ToggleTheme
+    ToggleLightweight
+    PressEscape
+    OpenCoreModal { kind: CoreModalKind }
+    CloseCoreModal
+    OpenAuxModal { kind: AuxModalKind }
+    CloseAuxModal
+    Home { msg: HomePageUiMsg }
+    Proxies { msg: ProxiesPageUiMsg }
+    Profiles { msg: ProfilesPageUiMsg }
+    Connections { msg: ConnectionsMsg }
+    Rules { msg: RulesMsg }
+    Logs { msg: LogsPageUiMsg }
+    Tests { msg: TestsPageUiMsg }
+    Settings { msg: SettingsPageUiMsg }
+    CoreModal { msg: CoreModalMsg }
+    AuxModal { msg: AuxModalMsg }
+}
+
+pub fn core_modal_title(kind: CoreModalKind) -> str {
+    match kind {
+        .ProfileEdit => "Edit Profile"
+        .ScriptYamlEditor => "Script / YAML Editor"
+        .QrCode => "Node QR Code"
+        .CoreSelector => "Clash Core Selector"
+        .SysProxyTun => "System Proxy & TUN"
+        .DnsConfig => "DNS Configuration"
+        .NetworkPorts => "Network & Ports"
+    }
+}
+
+pub fn aux_modal_title(kind: AuxModalKind) -> str {
+    match kind {
+        .None => ""
+        .WebdavBackup => "WebDAV Backup"
+        .LocalBackup => "Local Backup"
+        .HotkeyRecorder => "Hotkey Recorder"
+        .ThemeLayoutMisc => "Theme & Layout"
+        .ConnectionDetail => "Connection Detail"
+        .AboutDiagnostics => "About & Diagnostics"
+        .ConfirmDanger => "Confirm Action"
+    }
+}
+
+pub fn app_root_update(mut st: AppRootState, move msg: AppRootMsg, move cmds: ui.Cmds<AppRootMsg>) -> ui.Cmds<AppRootMsg> {
+    match msg {
+        .Nav { page } => {
+            let _ = apply_shell_msg(mut st.shell, .Navigate { page: page })
+        }
+        .ToggleTheme => {
+            let next: ThemeMode = match st.shell.theme {
+                .Dark => .Light
+                .Light => .Dark
+                .System => .Light
+            }
+            let _ = apply_shell_msg(mut st.shell, .SetTheme { theme: next })
+            st.profiles.theme = next
+            st.core_modals.theme = next
+            st.aux_modals.theme_mode = next
+        }
+        .ToggleLightweight => {
+            let next: AppMode = match st.shell.app_mode {
+                .Lightweight => .Normal
+                .Normal => .Lightweight
+                .Quitting => .Normal
+            }
+            let _ = apply_shell_msg(mut st.shell, .SetAppMode { mode: next })
+        }
+        .PressEscape => {
+            if st.aux_modals.active != .None {
+                let _ = aux_modal_update(mut st.aux_modals, .PressEscape, ui.Cmds.new<AuxModalMsg>())
+            } else if match st.core_modals.active_modal { .Some(_) => true, .None => false } {
+                let _ = core_modals_update(mut st.core_modals, .Close, ui.Cmds.new<CoreModalMsg>())
+            } else {
+                let _ = apply_shell_msg(mut st.shell, .PressEscape)
+            }
+        }
+        .OpenCoreModal { kind } => {
+            st.aux_modals.active = .None
+            let _ = core_modals_update(mut st.core_modals, .Open { kind: kind }, ui.Cmds.new<CoreModalMsg>())
+        }
+        .CloseCoreModal => {
+            let _ = core_modals_update(mut st.core_modals, .Close, ui.Cmds.new<CoreModalMsg>())
+        }
+        .OpenAuxModal { kind } => {
+            st.core_modals.active_modal = .None
+            let _ = aux_modal_update(mut st.aux_modals, .Open { kind: kind }, ui.Cmds.new<AuxModalMsg>())
+        }
+        .CloseAuxModal => {
+            let _ = aux_modal_update(mut st.aux_modals, .Close, ui.Cmds.new<AuxModalMsg>())
+        }
+        .Home { msg } => {
+            let _ = home_page_update(mut st.home, move msg, ui.Cmds.new<HomePageUiMsg>())
+        }
+        .Proxies { msg } => {
+            let _ = proxies_page_update(mut st.proxies, move msg, ui.Cmds.new<ProxiesPageUiMsg>())
+        }
+        .Profiles { msg } => {
+            let _ = profiles_page_update(mut st.profiles, move msg, ui.Cmds.new<ProfilesPageUiMsg>())
+        }
+        .Connections { msg } => {
+            let _ = apply_connections_msg(mut st.connections, msg)
+        }
+        .Rules { msg } => {
+            let _ = apply_rules_msg(mut st.rules, msg)
+        }
+        .Logs { msg } => {
+            let _ = logs_page_update(mut st.logs, move msg, ui.Cmds.new<LogsPageUiMsg>())
+        }
+        .Tests { msg } => {
+            let _ = tests_page_update(mut st.tests, st.shell.caps.clone(), msg)
+        }
+        .Settings { msg } => {
+            let _ = settings_page_update(mut st.settings, move msg, ui.Cmds.new<SettingsPageUiMsg>())
+        }
+        .CoreModal { msg } => {
+            let _ = core_modals_update(mut st.core_modals, move msg, ui.Cmds.new<CoreModalMsg>())
+        }
+        .AuxModal { msg } => {
+            let _ = aux_modal_update(mut st.aux_modals, move msg, ui.Cmds.new<AuxModalMsg>())
+        }
+    }
+    move cmds
+}
+
+priv fn draw_root_sidebar(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AppRootMsg>) {
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        pad: ui.Insets.all(14.0)
+    })
+    let brand_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let nav_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.16))
+        border: .Some(t.accent.with_alpha(0.45))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let nav_idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let nav_active_text = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.accent)
+    })
+    let nav_idle_text = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 6.0, style: sidebar_st }) { mut v =>
+        v.col("brand", ui.Box { gap: 2.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+            v.text("brand_title", "Daili", brand_st)
+            v.text("brand_sub", "Pure Blood Desktop", sub_st)
+        }
+        v.spacer("brand_gap", .Fixed { pt: 0.0 }, .Fixed { pt: 6.0 })
+
+        let pages = all_pages()
+        for i in 0u64..pages.len() {
+            let p = pages[i]
+            let is_active = st.shell.active_page == p
+            let is_avail = page_is_available(st.shell.caps, p)
+            let row_st = if is_active { nav_active_st } else { nav_idle_st }
+            let txt_st = if is_active { nav_active_text } else { nav_idle_text }
+            v.row(page_id(p), ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+                v.on_click(.Nav { page: p })
+                v.text("lbl", page_display_title(p), txt_st)
+                if !is_avail {
+                    ui.kit.badge(mut v, "gate", "N/A", .Warn, tok)
+                }
+            }
+        }
+
+        v.space()
+
+        v.col("sidebar_actions", ui.Box { gap: 6.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_theme", "Theme: ${theme_mode_label(st.shell.theme)}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, tok, .ToggleTheme)
+            let lw_lbl = if st.shell.app_mode == .Lightweight { "Exit Lightweight" } else { "Lightweight Mode" }
+            ui.kit.button(mut v, "btn_lightweight", lw_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true }, tok, .ToggleLightweight)
+        }
+    }
+}
+
+priv fn draw_root_page(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AppRootMsg>) {
+    let page = st.shell.active_page
+    let avail = page_is_available(st.shell.caps, page)
+    let reason = unavailable_reason_for_page(st.shell.caps, page)
+
+    let main_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let card_st = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(16.0) })
+    let warn_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08)), border: .Some(t.accent.with_alpha(0.35)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(16.0) })
+    let h2_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
+
+    v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: main_st }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("page_title", page_display_title(page), title_st)
+            if avail {
+                ui.kit.badge(mut v, "avail_badge", "Available", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "avail_badge", "Unavailable", .Warn, tok)
+            }
+            if st.shell.app_mode == .Lightweight {
+                ui.kit.badge(mut v, "mode_badge", "Lightweight", .Link, tok)
+            }
+            v.space()
+            ui.kit.badge(mut v, "locale_badge", st.shell.locale.clone(), .Neutral, tok)
+        }
+
+        if !avail {
+            v.col("unavailable_banner", ui.Box { w: .Fill, gap: 4.0, style: warn_st }) { mut v =>
+                v.text("unavail_title", "Backend IPC capability not ready", h2_st)
+                v.text("unavail_reason", "Reason: ${reason}. No synthetic rows are shown.", body_st)
+            }
+        }
+
+        match page {
+            .Home => {
+                v.col("home_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("home_hdr", "Proxy Overview", h2_st)
+                    v.text("home_meta", "Mode: ${st.home.mode} | Profile: ${st.home.active_profile_name} | Proxy: ${st.home.active_proxy_name}", mono_st)
+                    v.text("home_flags", "Core: ${st.home.core_running} | SysProxy: ${st.home.sysproxy_enabled} | TUN: ${st.home.tun_enabled}", mono_st)
+                    v.row("home_modes", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_rule", "Rule", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Home { msg: .SetModeRule })
+                        ui.kit.button(mut v, "btn_global", "Global", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Home { msg: .SetModeGlobal })
+                        ui.kit.button(mut v, "btn_direct", "Direct", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Home { msg: .SetModeDirect })
+                        ui.kit.button(mut v, "btn_core_sel", "Core Selector", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .CoreSelector })
+                        ui.kit.button(mut v, "btn_sys_tun", "SysProxy/TUN", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .SysProxyTun })
+                    }
+                }
+            }
+            .Proxies => {
+                v.col("proxies_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("proxies_hdr", "Proxies (${st.proxies.groups.len()} groups)", h2_st)
+                    v.text("proxies_meta", "Mode: ${st.proxies.mode} | Sort: ${proxy_sort_mode_label(st.proxies.sort_mode)} | Selected: ${st.proxies.selected_group}", mono_st)
+                    v.row("proxies_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_sort_default", "Sort Default", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Proxies { msg: .SetSortMode { sort_mode: .Default } })
+                        ui.kit.button(mut v, "btn_sort_delay", "Sort Delay", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Proxies { msg: .SetSortMode { sort_mode: .DelayAsc } })
+                        ui.kit.button(mut v, "btn_hide_unavail", "Hide Unavail", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Proxies { msg: .ToggleHideUnavailable })
+                        ui.kit.button(mut v, "btn_qr", "QR Code", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .QrCode })
+                    }
+                }
+            }
+            .Profiles => {
+                v.col("profiles_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("profiles_hdr", "Profiles (${st.profiles.slice.items.len()} items)", h2_st)
+                    v.text("profiles_meta", "Active ID: ${st.profiles.slice.active_id} | Updating: ${st.profiles.slice.updating}", mono_st)
+                    v.row("profiles_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "act_edit", "Edit Profile", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .OpenCoreModal { kind: .ProfileEdit })
+                        ui.kit.button(mut v, "act_script", "Script/YAML", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .ScriptYamlEditor })
+                        ui.kit.button(mut v, "act_qr", "Share QR", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .QrCode })
+                        ui.kit.button(mut v, "act_del", "Delete Confirm", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .OpenAuxModal { kind: .ConfirmDanger })
+                    }
+                }
+            }
+            .Connections => {
+                v.col("conn_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("conn_hdr", "Connections (${st.connections.items.len()} items)", h2_st)
+                    v.text("conn_meta", "Paused: ${st.connections.paused} | Show Closed: ${st.connections.show_closed}", mono_st)
+                    v.row("conn_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_conn_pause", "Pause/Resume", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Connections { msg: .SetPaused { paused: !st.connections.paused } })
+                        ui.kit.button(mut v, "btn_conn_detail", "Detail Modal", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .ConnectionDetail })
+                    }
+                }
+            }
+            .Rules => {
+                v.col("rules_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("rules_hdr", "Rules (${st.rules.items.len()} items)", h2_st)
+                    v.text("rules_meta", "Filter: ${rule_filter_label(st.rules.type_filter)} | Providers: ${st.rules.provider_count}", mono_st)
+                    v.row("rules_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_rf_all", "All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Rules { msg: .SetTypeFilter { rule_type: "" } })
+                        ui.kit.button(mut v, "btn_rf_domain", "DOMAIN", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Rules { msg: .SetTypeFilter { rule_type: "DOMAIN-SUFFIX" } })
+                        ui.kit.button(mut v, "btn_rf_ip", "IP-CIDR", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Rules { msg: .SetTypeFilter { rule_type: "IP-CIDR" } })
+                    }
+                }
+            }
+            .Logs => {
+                v.col("logs_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("logs_hdr", "Logs (${st.logs.lines.len()} / ${st.logs.max_lines})", h2_st)
+                    v.text("logs_meta", "Filter: ${logs_filter_level_label(st.logs.level_filter)} | Paused: ${st.logs.paused}", mono_st)
+                    v.row("logs_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_log_pause", "Pause/Resume", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Logs { msg: .TogglePause })
+                        ui.kit.button(mut v, "btn_log_clear", "Clear", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .Logs { msg: .ClearLogs })
+                    }
+                }
+            }
+            .Tests => {
+                v.col("tests_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("tests_hdr", "Unlock Tests (${st.tests.items.len()} targets)", h2_st)
+                    v.text("tests_meta", "Custom URL: ${st.tests.custom_url}", mono_st)
+                    v.row("tests_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_test_all", "Run All", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Tests { msg: .RunAll })
+                        ui.kit.button(mut v, "btn_test_reset", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Tests { msg: .ResetAll })
+                    }
+                }
+            }
+            .Settings => {
+                v.col("settings_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("settings_hdr", "Settings", h2_st)
+                    v.text("settings_meta", "Mixed Port: ${st.settings.mixed_port} | IPC Port: ${st.settings.ipc_port} | Log: ${st.settings.log_level}", mono_st)
+                    v.row("settings_actions_1", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn_dns", "DNS Config", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .DnsConfig })
+                        ui.kit.button(mut v, "btn_ports", "Ports", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .NetworkPorts })
+                        ui.kit.button(mut v, "btn_webdav", "WebDAV", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .WebdavBackup })
+                        ui.kit.button(mut v, "btn_backup", "Local Backup", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .LocalBackup })
+                    }
+                    v.row("settings_actions_2", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "act_hotkey", "Hotkey Recorder", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .OpenAuxModal { kind: .HotkeyRecorder })
+                        ui.kit.button(mut v, "btn_theme_misc", "Theme & Layout", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenAuxModal { kind: .ThemeLayoutMisc })
+                        ui.kit.button(mut v, "btn_about", "About", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .AboutDiagnostics })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_root_modal_overlay(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AppRootMsg>) {
+    let core_opt = st.core_modals.active_modal
+    let aux_kind = st.aux_modals.active
+    let has_core = match core_opt { .Some(_) => true, .None => false }
+    if !has_core && aux_kind == .None {
+        return
+    }
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets.all(24.0)
+    })
+    let dialog_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    v.col("modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("modal_card", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: dialog_st }) { mut v =>
+            match core_opt {
+                .Some(ck) => {
+                    v.text("modal_title", core_modal_title(ck), title_st)
+                    v.text("modal_desc", "Core modal active — ESC or Close to dismiss.", body_st)
+                    v.row("modal_footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "modal_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseCoreModal)
+                    }
+                }
+                .None => {
+                    v.text("modal_title", aux_modal_title(aux_kind), title_st)
+                    let hint = if aux_kind == .HotkeyRecorder && st.aux_modals.hotkey.listening {
+                        "Listening for shortcut... Press ESC to stop listening."
+                    } else {
+                        "Auxiliary modal active — ESC or Close to dismiss."
+                    }
+                    v.text("modal_desc", hint, body_st)
+                    v.row("modal_footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "modal_esc", "ESC", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .PressEscape)
+                        ui.kit.button(mut v, "modal_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseAuxModal)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn app_root_draw(st: AppRootState, mut v: ui.View<AppRootMsg>) {
+    let t = active_ui_theme(st.shell.theme)
+    let tok = active_token_theme(st.shell.theme)
+
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .PressEscape)
+
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_root_sidebar(st.clone(), t, tok, mut v)
+            draw_root_page(st.clone(), t, tok, mut v)
+        }
+        draw_root_modal_overlay(st.clone(), t, tok, mut v)
+    }
+}
+
+pub fn run_native_ui_window() -> u8 needs { ui.WindowHost } {
+    ui.run("Daili", 1120.0, 720.0, initial_app_root_state(), app_root_draw, app_root_update)
+}

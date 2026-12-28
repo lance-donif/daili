@@ -1,0 +1,102 @@
+namespace daili_desktop
+
+// Tests for `ui_modals_core.blood` covering all 7 modal state models,
+// validation/helper logic, and headless `ui.Scene` rendering and interaction.
+
+test "ProfileEditModal, ScriptYamlEditorModal, and QrCodeModal state and helpers" {
+    let pe = default_profile_edit_modal()
+    assert profile_edit_validate(pe.clone()) == .None
+    pe.name = ""
+    assert match profile_edit_validate(pe.clone()) {
+        .Some(msg) => msg.contains("empty"),
+        .None => false,
+    }
+
+    let sy = default_script_yaml_editor_modal()
+    assert sy.language == "yaml"
+    assert sy.syntax_spans > 0u64
+    sy.content = "dns:\n  enable: true"
+    refresh_script_yaml_spans(mut sy)
+    assert sy.syntax_spans > 0u64
+
+    let qm = default_qr_code_modal()
+    assert match qm.matrix_size {
+        .Some(n) => n >= 21u64,
+        .None => false,
+    }
+    assert qm.error_msg.len() == 0u64
+
+    let qm_empty = build_qr_code_modal("empty", "")
+    assert qm_empty.matrix_size == .None
+    assert qm_empty.error_msg.contains("empty")
+}
+
+test "CoreSelectorModal reports -32003 and SysProxyTunModal defaults to mtu=1500" {
+    let cs = default_core_selector_modal()
+    assert cs.active_core == "mihomo"
+    assert cs.start_core_code == -32003i64
+    assert cs.stop_core_code == -32003i64
+    assert cs.restart_core_code == -32003i64
+    assert cs.lifecycle_note.contains("-32003")
+    assert cs.lifecycle_note.contains("start_core")
+    assert cs.lifecycle_note.contains("stop_core")
+    assert cs.lifecycle_note.contains("restart_core")
+
+    let spt = default_sys_proxy_tun_modal()
+    assert spt.mtu == 1500u64
+    assert !spt.sys_proxy_enabled
+    assert !spt.tun_enabled
+}
+
+test "DnsConfigModal and NetworkPortsModal defaults and validation" {
+    let dns = default_dns_config_modal()
+    assert dns.dns_enabled
+    assert dns.enhanced_mode == "fake-ip"
+    assert dns.nameservers.len() >= 1u64
+    assert dns.default_nameservers.len() >= 1u64
+
+    let np = default_network_ports_modal()
+    assert np.mixed_port == 7897u64
+    assert validate_network_ports(np.clone()) == .None
+    np.mixed_port = 70000u64
+    assert match validate_network_ports(np.clone()) {
+        .Some(msg) => msg.contains("65535"),
+        .None => false,
+    }
+}
+
+test "headless ui.Scene renders all 7 core modals and handles interactions" {
+    let st = default_core_modals_state()
+    let scene = ui.Scene.open<CoreModalMsg>(512, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+
+    let kinds: Vec<CoreModalKind> = [
+        .ProfileEdit,
+        .ScriptYamlEditor,
+        .QrCode,
+        .CoreSelector,
+        .SysProxyTun,
+        .DnsConfig,
+        .NetworkPorts,
+    ]
+
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        let _ = core_modals_update(mut st, .Open { kind: kinds[i] }, ui.Cmds.new<CoreModalMsg>())
+        let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, core_modals_draw)
+        assert st.active_modal == .Some(kinds[i])
+        i += 1u64
+    }
+
+    // Verify ToggleTun, SelectCore, and Close update transitions cleanly.
+    let _ = core_modals_update(mut st, .Open { kind: .SysProxyTun }, ui.Cmds.new<CoreModalMsg>())
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, core_modals_draw)
+    let _ = core_modals_update(mut st, .ToggleTun, ui.Cmds.new<CoreModalMsg>())
+    assert st.sys_proxy_tun.tun_enabled
+    assert st.sys_proxy_tun.dirty
+    let _ = core_modals_update(mut st, .SelectCore { name: "mihomo-alpha" }, ui.Cmds.new<CoreModalMsg>())
+    assert st.core_selector.active_core == "mihomo-alpha"
+    let _ = core_modals_update(mut st, .Close, ui.Cmds.new<CoreModalMsg>())
+    assert st.active_modal == .None
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, core_modals_draw)
+}

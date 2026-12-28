@@ -1,0 +1,280 @@
+namespace daili_media_unlock
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable media unlock probe status transitions via
+// `verify.spec.explore` and checks property-based invariants over pure
+// classification, parsing, and URL-precheck functions in `src/*.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum MediaUnlockModelAct {
+    ProbeNetError
+    ProbeStatus200NoRegion
+    ProbeStatus200WithRegion
+    ProbeStatus302NoRegion
+    ProbeStatus403
+    ProbeStatus451
+    ProbeStatus500
+    ProbeStatus404
+    ResetPending
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct MediaUnlockModelState {
+    pub status_tag: u64
+    pub is_claude: bool
+    pub has_region: bool
+    pub http_status: u64
+    pub had_error: bool
+}
+
+fn unlock_status_to_tag(st: UnlockStatus) -> u64 {
+    match st {
+        .Yes => 0u64
+        .No => 1u64
+        .Failed => 2u64
+        .Pending => 3u64
+        .Unknown => 4u64
+    }
+}
+
+fn tag_to_unlock_status(t: u64) -> UnlockStatus {
+    if t == 0u64 {
+        UnlockStatus.Yes
+    } else if t == 1u64 {
+        UnlockStatus.No
+    } else if t == 2u64 {
+        UnlockStatus.Failed
+    } else if t == 3u64 {
+        UnlockStatus.Pending
+    } else {
+        UnlockStatus.Unknown
+    }
+}
+
+fn model_platform(is_claude: bool) -> MediaPlatform {
+    if is_claude {
+        MediaPlatform.Claude
+    } else {
+        MediaPlatform.ChatGpt
+    }
+}
+
+fn platform_from_mod(idx: u64) -> MediaPlatform {
+    match idx % 13u64 {
+        0u64 => MediaPlatform.Netflix
+        1u64 => MediaPlatform.YouTube
+        2u64 => MediaPlatform.DisneyPlus
+        3u64 => MediaPlatform.ChatGpt
+        4u64 => MediaPlatform.Claude
+        5u64 => MediaPlatform.Spotify
+        6u64 => MediaPlatform.Bilibili
+        7u64 => MediaPlatform.TikTok
+        8u64 => MediaPlatform.PrimeVideo
+        9u64 => MediaPlatform.HBO
+        10u64 => MediaPlatform.AppleTV
+        11u64 => MediaPlatform.Reddit
+        _ => MediaPlatform.Steam
+    }
+}
+
+fn apply_probe(is_claude: bool, r: ProbeHttpResult, had_error: bool) -> MediaUnlockModelState {
+    let p = model_platform(is_claude)
+    let res = classify_probe_result(p, true, r)
+    MediaUnlockModelState {
+        status_tag: unlock_status_to_tag(res.status),
+        is_claude: is_claude,
+        has_region: res.region_code.len() > 0u64,
+        http_status: res.http_status,
+        had_error: had_error,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MediaUnlockProbeModel {}
+
+impl verify.Model<MediaUnlockModelState, MediaUnlockModelAct> for MediaUnlockProbeModel {
+    fn init(_m: Self, mut out: Vec<MediaUnlockModelState>) {
+        out.push(MediaUnlockModelState {
+            status_tag: 3u64,
+            is_claude: false,
+            has_region: false,
+            http_status: 0u64,
+            had_error: false,
+        })
+        out.push(MediaUnlockModelState {
+            status_tag: 3u64,
+            is_claude: true,
+            has_region: false,
+            http_status: 0u64,
+            had_error: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: MediaUnlockModelState, mut out: Vec<MediaUnlockModelAct>) {
+        out.push(.ProbeNetError)
+        out.push(.ProbeStatus200NoRegion)
+        out.push(.ProbeStatus200WithRegion)
+        out.push(.ProbeStatus302NoRegion)
+        out.push(.ProbeStatus403)
+        out.push(.ProbeStatus451)
+        out.push(.ProbeStatus500)
+        out.push(.ProbeStatus404)
+        out.push(.ResetPending)
+    }
+
+    fn step(_m: Self, s: MediaUnlockModelState, a: MediaUnlockModelAct) -> Option<MediaUnlockModelState> {
+        match a {
+            .ProbeNetError => .Some(apply_probe(s.is_claude, probe_http_err("timeout".clone()), true)),
+            .ProbeStatus200NoRegion => .Some(apply_probe(s.is_claude, probe_http_ok(200u64, "fl=1\nh=probe\n".clone()), false)),
+            .ProbeStatus200WithRegion => .Some(apply_probe(s.is_claude, probe_http_ok(200u64, "fl=1\nh=probe\nloc=sg\n".clone()), false)),
+            .ProbeStatus302NoRegion => .Some(apply_probe(s.is_claude, probe_http_ok(302u64, "".clone()), false)),
+            .ProbeStatus403 => .Some(apply_probe(s.is_claude, probe_http_ok(403u64, "".clone()), false)),
+            .ProbeStatus451 => .Some(apply_probe(s.is_claude, probe_http_ok(451u64, "".clone()), false)),
+            .ProbeStatus500 => .Some(apply_probe(s.is_claude, probe_http_ok(500u64, "".clone()), false)),
+            .ProbeStatus404 => .Some(apply_probe(s.is_claude, probe_http_ok(404u64, "".clone()), false)),
+            .ResetPending => .Some(MediaUnlockModelState {
+                status_tag: 3u64,
+                is_claude: s.is_claude,
+                has_region: false,
+                http_status: 0u64,
+                had_error: false,
+            }),
+        }
+    }
+
+    fn check(_m: Self, s: MediaUnlockModelState, mut broken: Vec<verify.FailureId>) {
+        if s.status_tag > 4u64 {
+            broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("invalid_status_tag")))
+        }
+        let st = tag_to_unlock_status(s.status_tag)
+        if s.had_error && (st != UnlockStatus.Failed || s.http_status != 0u64 || s.has_region) {
+            broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("net_error_not_failed_zero")))
+        }
+        if !s.had_error && st != UnlockStatus.Pending {
+            let expected = classify_probe(model_platform(s.is_claude), s.http_status, s.has_region)
+            if st != expected {
+                broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("status_mismatch_classify_probe")))
+            }
+            if (s.http_status == 0u64 || s.http_status >= 500u64) && st != UnlockStatus.Failed {
+                broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("server_or_zero_not_failed")))
+            }
+            if (s.http_status == 403u64 || s.http_status == 451u64) && st != UnlockStatus.No {
+                broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("blocked_status_not_no")))
+            }
+            if s.http_status >= 200u64 && s.http_status < 400u64 && s.has_region && st != UnlockStatus.Yes {
+                broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("region_2xx_3xx_not_yes")))
+            }
+            if s.http_status >= 200u64 && s.http_status < 400u64 && !s.has_region && s.is_claude && st != UnlockStatus.Failed {
+                broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("claude_missing_region_not_failed")))
+            }
+            if s.http_status >= 200u64 && s.http_status < 400u64 && !s.has_region && !s.is_claude && st != UnlockStatus.Unknown {
+                broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("non_claude_missing_region_not_unknown")))
+            }
+        }
+        if st == UnlockStatus.Yes && (s.had_error || s.http_status < 200u64 || s.http_status >= 400u64 || !s.has_region) {
+            broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("yes_without_valid_region")))
+        }
+        if st == UnlockStatus.Pending && (s.had_error || s.http_status != 0u64 || s.has_region) {
+            broken.push(verify.FailureId.invariant("media_unlock", verify.FailureKind.Custom("pending_with_probe_data")))
+        }
+    }
+}
+
+impl verify.Named<MediaUnlockModelAct> for MediaUnlockProbeModel {
+    fn action_name(_m: Self, a: MediaUnlockModelAct) -> str {
+        match a {
+            .ProbeNetError => "ProbeNetError"
+            .ProbeStatus200NoRegion => "ProbeStatus200NoRegion"
+            .ProbeStatus200WithRegion => "ProbeStatus200WithRegion"
+            .ProbeStatus302NoRegion => "ProbeStatus302NoRegion"
+            .ProbeStatus403 => "ProbeStatus403"
+            .ProbeStatus451 => "ProbeStatus451"
+            .ProbeStatus500 => "ProbeStatus500"
+            .ProbeStatus404 => "ProbeStatus404"
+            .ResetPending => "ResetPending"
+        }
+    }
+}
+
+test "verify: MediaUnlockProbeModel exhaustively proves probe transition invariants" {
+    let sp = verify.spec<MediaUnlockProbeModel, MediaUnlockModelState, MediaUnlockModelAct>(MediaUnlockProbeModel {})
+    let explored = sp.explore(.{ name: "media_unlock_probe_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: classify_probe and classify_status_only totality and agreement" {
+    verify.property(seed: 20261228, trials: 250) { mut t =>
+        let p = platform_from_mod(t.draw<u64>())
+        let status = t.draw<u64>() % 650u64
+        let has_region = t.draw<bool>()
+        let full = classify_probe(p, status, has_region)
+        let simple = classify_status_only(status)
+        let no_pending = full != UnlockStatus.Pending && simple != UnlockStatus.Pending
+        let failed_ok = if status == 0u64 || status >= 500u64 {
+            full == UnlockStatus.Failed && simple == UnlockStatus.Failed
+        } else {
+            true
+        }
+        let blocked_ok = if status == 403u64 || status == 451u64 {
+            full == UnlockStatus.No && simple == UnlockStatus.No
+        } else {
+            true
+        }
+        let ok_2xx = if status >= 200u64 && status < 300u64 && has_region {
+            full == UnlockStatus.Yes && simple == UnlockStatus.Yes
+        } else {
+            true
+        }
+        let missing_region_ok = if status >= 200u64 && status < 400u64 && !has_region {
+            if p == MediaPlatform.Claude {
+                full == UnlockStatus.Failed
+            } else {
+                full == UnlockStatus.Unknown
+            }
+        } else {
+            true
+        }
+        no_pending && failed_ok && blocked_ok && ok_2xx && missing_region_ok
+    }
+}
+
+test "verify: classify_probe_result enforces error override and region extraction" {
+    verify.property(seed: 9001, trials: 250) { mut t =>
+        let p = platform_from_mod(t.draw<u64>())
+        let region_from_body = t.draw<bool>()
+        let is_err = t.draw<bool>()
+        let raw_status = t.draw<u64>() % 600u64
+        let has_loc = t.draw<bool>()
+        let body = if has_loc { "fl=1\nloc=jp\n".clone() } else { "fl=1\nh=example\n".clone() }
+        let r = if is_err { probe_http_err("timeout".clone()) } else { probe_http_ok(raw_status, body) }
+        let res = classify_probe_result(p, region_from_body, r)
+        if is_err {
+            res.platform == p && res.status == UnlockStatus.Failed && res.http_status == 0u64 && res.region_code.is_empty()
+        } else if region_from_body {
+            let expected_region = if has_loc { "JP" } else { "" }
+            let expected_status = classify_probe(p, raw_status, has_loc)
+            res.platform == p && res.status == expected_status && res.http_status == raw_status && res.region_code == expected_region
+        } else {
+            let expected_status = classify_status_only(raw_status)
+            res.platform == p && res.status == expected_status && res.http_status == raw_status && res.region_code.is_empty()
+        }
+    }
+}
+
+test "verify: probe_url_precheck enforces loopback-only plain HTTP" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let port = (t.draw<u64>() % 65535u64) + 1u64
+        let mode = t.draw<u64>() % 5u64
+        if mode == 0u64 {
+            probe_url_precheck("https://www.netflix.com/".clone()) is .Some(ProbeHttpResult { status: 0u64, body: "", error: "tls_unavailable" })
+        } else if mode == 1u64 {
+            probe_url_precheck("ftp://127.0.0.1/x".clone()) is .Some(ProbeHttpResult { status: 0u64, body: "", error: "unsupported_scheme" })
+        } else if mode == 2u64 {
+            probe_url_precheck("http://example.com/x".clone()) is .Some(ProbeHttpResult { status: 0u64, body: "", error: "unsupported_host" })
+        } else if mode == 3u64 {
+            probe_url_precheck("http://127.0.0.1:${port}/".clone()) is .None
+        } else {
+            probe_url_precheck("http://localhost:${port}/".clone()) is .None
+        }
+    }
+}

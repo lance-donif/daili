@@ -1,0 +1,65 @@
+namespace daili_subscription
+
+test "fetch_subscription_tls13_with_client returns Clash YAML on 200 OK" {
+    let sample_yaml = "mixed-port: 7890\nmode: rule\nproxies:\n  - name: hk-tls13\n    type: ss\n    server: 10.0.0.1\n    port: 443\n    cipher: aes-256-gcm\n    password: pw1\n"
+    let body = provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/sub", 200u16, sample_yaml)
+        fetch_subscription_tls13_with_client("https://mock-sub.daili.test/sub?token=tls13", 5000u64, 1_048_576u64)?
+    }
+    assert body.contains("proxies:")
+    assert body.contains("hk-tls13")
+}
+
+test "fetch_subscription_tls13_with_client rejects non-https URL" {
+    let kind = provide { http.Client.Stub(.empty()) } {
+        try {
+            let _ = fetch_subscription_tls13_with_client("http://example.com/sub", 5000u64, 1_048_576u64)?
+            "ok"
+        } catch {
+            FetchError.UnsupportedScheme => "unsupported_scheme",
+            _ => "other",
+        }
+    }
+    assert kind == "unsupported_scheme"
+}
+
+test "fetch_subscription_tls13_with_client rejects empty URL" {
+    let kind = provide { http.Client.Stub(.empty()) } {
+        try {
+            let _ = fetch_subscription_tls13_with_client("", 5000u64, 1_048_576u64)?
+            "ok"
+        } catch {
+            FetchError.EmptyUrl => "empty_url",
+            _ => "other",
+        }
+    }
+    assert kind == "empty_url"
+}
+
+test "fetch_subscription_tls13_with_client maps 404 status to FetchError.HttpStatus" {
+    let status = provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/sub", 404u16, "not found")
+        try {
+            let _ = fetch_subscription_tls13_with_client("https://mock-sub.daili.test/sub?token=tls13", 5000u64, 1_048_576u64)?
+            0u64
+        } catch {
+            FetchError.HttpStatus { status } => status,
+            _ => 999u64,
+        }
+    }
+    assert status == 404u64
+}
+
+test "fetch_subscription_tls13_with_client rejects empty response body" {
+    let kind = provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/sub", 200u16, "")
+        try {
+            let _ = fetch_subscription_tls13_with_client("https://mock-sub.daili.test/sub?token=tls13", 5000u64, 1_048_576u64)?
+            "ok"
+        } catch {
+            FetchError.EmptyBody => "empty_body",
+            _ => "other",
+        }
+    }
+    assert kind == "empty_body"
+}

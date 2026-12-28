@@ -1,0 +1,516 @@
+namespace daili_enhance
+
+// Formal bounded model-checking and property-based proofs using official Blood `pkg/verify`.
+// Exhaustively explores enhance patch chain transitions via `verify.spec.explore`
+// and verifies pure deduplication, filtering, and auto-group invariants via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum EnhanceModelAct {
+    PrependRule
+    AppendRule
+    OverrideModeGlobal
+    OverrideModeDirect
+    OverrideDnsRealIp
+    OverridePortValid
+    OverridePortInvalid
+    OverridePortTooHigh
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct EnhanceModelState {
+    pub mode_tag: u64
+    pub dns_tag: u64
+    pub port_tag: u64
+    pub head_rule_tag: u64
+    pub steps: u64
+    pub accepted_invalid_port: bool
+    pub bad_transition: bool
+    pub order_broken: bool
+    pub version_broken: bool
+}
+
+fn mode_to_tag(m: daili_types.ProxyMode) -> u64 {
+    match m {
+        daili_types.ProxyMode.Rule => 0u64
+        daili_types.ProxyMode.Global => 1u64
+        daili_types.ProxyMode.Direct => 2u64
+    }
+}
+
+fn tag_to_mode(t: u64) -> daili_types.ProxyMode {
+    if t == 0u64 {
+        daili_types.ProxyMode.Rule
+    } else if t == 1u64 {
+        daili_types.ProxyMode.Global
+    } else {
+        daili_types.ProxyMode.Direct
+    }
+}
+
+fn dns_to_tag(d: daili_types.DnsMode) -> u64 {
+    match d {
+        daili_types.DnsMode.FakeIp => 0u64
+        daili_types.DnsMode.RealIp => 1u64
+    }
+}
+
+fn tag_to_dns(t: u64) -> daili_types.DnsMode {
+    if t == 0u64 {
+        daili_types.DnsMode.FakeIp
+    } else {
+        daili_types.DnsMode.RealIp
+    }
+}
+
+fn tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        17890u64
+    } else {
+        17899u64
+    }
+}
+
+fn port_to_tag(p: u64) -> u64 {
+    if p == 17890u64 {
+        0u64
+    } else {
+        1u64
+    }
+}
+
+fn pattern_to_rule_tag(pat: str) -> u64 {
+    if pat == "first.test" {
+        1u64
+    } else if pat == "mid.test" {
+        2u64
+    } else if pat == "last.test" {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+fn tag_to_rule(t: u64) -> daili_types.RuleEntry {
+    if t == 1u64 {
+        daili_types.RuleEntry {
+            kind: daili_types.MatchKind.DomainSuffix,
+            pattern: "first.test",
+            action: daili_types.RuleAction.Direct,
+        }
+    } else if t == 3u64 {
+        daili_types.RuleEntry {
+            kind: daili_types.MatchKind.DomainSuffix,
+            pattern: "last.test",
+            action: daili_types.RuleAction.Reject,
+        }
+    } else {
+        daili_types.RuleEntry {
+            kind: daili_types.MatchKind.DomainSuffix,
+            pattern: "mid.test",
+            action: daili_types.RuleAction.Proxy,
+        }
+    }
+}
+
+fn empty_patch() -> EnhancePatch {
+    EnhancePatch {
+        prepend_rules: [],
+        append_rules: [],
+        override_mode: Option<daili_types.ProxyMode>.None,
+        override_dns_mode: Option<daili_types.DnsMode>.None,
+        override_mixed_port: Option<u64>.None,
+    }
+}
+
+fn model_to_config(s: EnhanceModelState) -> daili_types.ClientConfig {
+    let base_rules: Vec<daili_types.RuleEntry> = []
+    if s.head_rule_tag != 0u64 {
+        base_rules.push(tag_to_rule(s.head_rule_tag))
+    }
+    daili_types.ClientConfig {
+        version: 1u64 + s.steps,
+        mixed_port: tag_to_port(s.port_tag),
+        mode: tag_to_mode(s.mode_tag),
+        dns_mode: tag_to_dns(s.dns_tag),
+        nodes: [],
+        rules: base_rules,
+    }
+}
+
+fn patch_for_action(a: EnhanceModelAct) -> EnhancePatch {
+    match a {
+        EnhanceModelAct.PrependRule => EnhancePatch {
+            prepend_rules: [tag_to_rule(1u64)],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.None,
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.None,
+        },
+        EnhanceModelAct.AppendRule => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [tag_to_rule(3u64)],
+            override_mode: Option<daili_types.ProxyMode>.None,
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.None,
+        },
+        EnhanceModelAct.OverrideModeGlobal => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.Some(daili_types.ProxyMode.Global),
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.None,
+        },
+        EnhanceModelAct.OverrideModeDirect => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.Some(daili_types.ProxyMode.Direct),
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.None,
+        },
+        EnhanceModelAct.OverrideDnsRealIp => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.None,
+            override_dns_mode: Option<daili_types.DnsMode>.Some(daili_types.DnsMode.RealIp),
+            override_mixed_port: Option<u64>.None,
+        },
+        EnhanceModelAct.OverridePortValid => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.None,
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.Some(17899u64),
+        },
+        EnhanceModelAct.OverridePortInvalid => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.None,
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.Some(0u64),
+        },
+        EnhanceModelAct.OverridePortTooHigh => EnhancePatch {
+            prepend_rules: [],
+            append_rules: [],
+            override_mode: Option<daili_types.ProxyMode>.None,
+            override_dns_mode: Option<daili_types.DnsMode>.None,
+            override_mixed_port: Option<u64>.Some(65536u64),
+        },
+    }
+}
+
+fn is_invalid_port_action(a: EnhanceModelAct) -> bool {
+    match a {
+        EnhanceModelAct.OverridePortInvalid => true
+        EnhanceModelAct.OverridePortTooHigh => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EnhanceChainModel {}
+
+impl verify.Model<EnhanceModelState, EnhanceModelAct> for EnhanceChainModel {
+    fn init(_m: Self, mut out: Vec<EnhanceModelState>) {
+        out.push(EnhanceModelState {
+            mode_tag: 0u64,
+            dns_tag: 0u64,
+            port_tag: 0u64,
+            head_rule_tag: 2u64,
+            steps: 0u64,
+            accepted_invalid_port: false,
+            bad_transition: false,
+            order_broken: false,
+            version_broken: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: EnhanceModelState, mut out: Vec<EnhanceModelAct>) {
+        out.push(EnhanceModelAct.PrependRule)
+        out.push(EnhanceModelAct.AppendRule)
+        out.push(EnhanceModelAct.OverrideModeGlobal)
+        out.push(EnhanceModelAct.OverrideModeDirect)
+        out.push(EnhanceModelAct.OverrideDnsRealIp)
+        out.push(EnhanceModelAct.OverridePortValid)
+        out.push(EnhanceModelAct.OverridePortInvalid)
+        out.push(EnhanceModelAct.OverridePortTooHigh)
+    }
+
+    fn step(_m: Self, s: EnhanceModelState, a: EnhanceModelAct) -> Option<EnhanceModelState> {
+        if s.steps >= 2u64 {
+            return Option<EnhanceModelState>.None
+        }
+        let real = model_to_config(s)
+        let patch = patch_for_action(a)
+        let expected_version = real.version + 1u64
+        let prev_head_pattern = real.rules[0].pattern.clone()
+        let prev_len = real.rules.len()
+        if is_invalid_port_action(a) {
+            let rejected = false
+            let _ = apply_patch(real.clone(), patch) catch {
+                daili_types.ConfigError.InvalidPort => {
+                    rejected = true
+                    real.clone()
+                }
+                _ => real.clone()
+            }
+            Option<EnhanceModelState>.Some(EnhanceModelState {
+                mode_tag: s.mode_tag,
+                dns_tag: s.dns_tag,
+                port_tag: s.port_tag,
+                head_rule_tag: s.head_rule_tag,
+                steps: s.steps + 1u64,
+                accepted_invalid_port: s.accepted_invalid_port || !rejected,
+                bad_transition: s.bad_transition,
+                order_broken: s.order_broken,
+                version_broken: s.version_broken,
+            })
+        } else {
+            let failed = false
+            let next_cfg = apply_patch(real.clone(), patch) catch {
+                _ => {
+                    failed = true
+                    real.clone()
+                }
+            }
+            let version_bad = !failed && next_cfg.version != expected_version
+            let order_bad = if failed {
+                false
+            } else {
+                match a {
+                    EnhanceModelAct.PrependRule => {
+                        next_cfg.rules.len() != prev_len + 1u64
+                            || next_cfg.rules[0].pattern != "first.test"
+                            || next_cfg.rules[1].pattern != prev_head_pattern
+                    }
+                    EnhanceModelAct.AppendRule => {
+                        next_cfg.rules.len() != prev_len + 1u64
+                            || next_cfg.rules[0].pattern != prev_head_pattern
+                            || next_cfg.rules[next_cfg.rules.len() - 1u64].pattern != "last.test"
+                    }
+                    _ => {
+                        next_cfg.rules.len() != prev_len
+                            || next_cfg.rules[0].pattern != prev_head_pattern
+                    }
+                }
+            }
+            let next_head_tag = if next_cfg.rules.len() > 0u64 {
+                pattern_to_rule_tag(next_cfg.rules[0].pattern)
+            } else {
+                0u64
+            }
+            Option<EnhanceModelState>.Some(EnhanceModelState {
+                mode_tag: mode_to_tag(next_cfg.mode),
+                dns_tag: dns_to_tag(next_cfg.dns_mode),
+                port_tag: port_to_tag(next_cfg.mixed_port),
+                head_rule_tag: next_head_tag,
+                steps: s.steps + 1u64,
+                accepted_invalid_port: s.accepted_invalid_port,
+                bad_transition: s.bad_transition || failed,
+                order_broken: s.order_broken || order_bad,
+                version_broken: s.version_broken || version_bad,
+            })
+        }
+    }
+
+    fn check(_m: Self, s: EnhanceModelState, mut broken: Vec<verify.FailureId>) {
+        if s.accepted_invalid_port {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("invalid_port_accepted")))
+        }
+        if s.bad_transition {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("valid_patch_failed")))
+        }
+        if s.order_broken {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("rule_order_violated")))
+        }
+        if s.version_broken {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("version_bump_violated")))
+        }
+        if s.head_rule_tag == 0u64 {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("base_rule_lost")))
+        }
+        let cfg = model_to_config(s)
+        let cfg_invalid = false
+        let _ = daili_types.validate_config(cfg) catch {
+            _ => {
+                cfg_invalid = true
+                ()
+            }
+        }
+        if cfg_invalid {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("reachable_state_invalid_config")))
+        }
+    }
+}
+
+impl verify.Named<EnhanceModelAct> for EnhanceChainModel {
+    fn action_name(_m: Self, a: EnhanceModelAct) -> str {
+        match a {
+            EnhanceModelAct.PrependRule => "PrependRule"
+            EnhanceModelAct.AppendRule => "AppendRule"
+            EnhanceModelAct.OverrideModeGlobal => "OverrideModeGlobal"
+            EnhanceModelAct.OverrideModeDirect => "OverrideModeDirect"
+            EnhanceModelAct.OverrideDnsRealIp => "OverrideDnsRealIp"
+            EnhanceModelAct.OverridePortValid => "OverridePortValid"
+            EnhanceModelAct.OverridePortInvalid => "OverridePortInvalid"
+            EnhanceModelAct.OverridePortTooHigh => "OverridePortTooHigh"
+        }
+    }
+}
+
+fn valid_sha256_pin() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+fn sample_rule_from_seed(seed: u64) -> daili_types.RuleEntry {
+    let slot = seed % 6u64
+    if slot == 0u64 {
+        daili_types.RuleEntry { kind: daili_types.MatchKind.DomainSuffix, pattern: "alpha.test", action: daili_types.RuleAction.Direct }
+    } else if slot == 1u64 {
+        daili_types.RuleEntry { kind: daili_types.MatchKind.DomainSuffix, pattern: "beta.test", action: daili_types.RuleAction.Proxy }
+    } else if slot == 2u64 {
+        daili_types.RuleEntry { kind: daili_types.MatchKind.DomainExact, pattern: "gamma.test", action: daili_types.RuleAction.Reject }
+    } else if slot == 3u64 {
+        daili_types.RuleEntry { kind: daili_types.MatchKind.DomainSuffix, pattern: "alpha.test", action: daili_types.RuleAction.Proxy }
+    } else if slot == 4u64 {
+        daili_types.RuleEntry { kind: daili_types.MatchKind.DomainKeyword, pattern: "delta", action: daili_types.RuleAction.Direct }
+    } else {
+        daili_types.RuleEntry { kind: daili_types.MatchKind.PortExact, pattern: "443", action: daili_types.RuleAction.Proxy }
+    }
+}
+
+fn sample_node_from_seed(seed: u64) -> daili_types.ProxyNode {
+    let name_slot = seed % 4u64
+    let node_name = if name_slot == 0u64 {
+        "sg-01"
+    } else if name_slot == 1u64 {
+        "SG-02"
+    } else if name_slot == 2u64 {
+        "jp-01"
+    } else {
+        "us-01"
+    }
+    let tls_enabled = ((seed / 4u64) % 2u64) == 0u64
+    let pin_mode = (seed / 8u64) % 3u64
+    let pin = if pin_mode == 0u64 {
+        valid_sha256_pin()
+    } else if pin_mode == 1u64 {
+        "not-a-valid-sha256"
+    } else {
+        ""
+    }
+    daili_types.ProxyNode {
+        name: node_name,
+        protocol: daili_types.ProtocolKind.Vless,
+        server: "edge.example.test",
+        port: 443u64,
+        tls: tls_enabled,
+        pinned_peer_cert_sha256: pin,
+        verify_peer_cert_by_name: "edge.example.test",
+        allow_insecure: false,
+    }
+}
+
+test "verify: EnhanceChainModel exhaustively proves ordering and safety invariants" {
+    let sp = verify.spec<EnhanceChainModel, EnhanceModelState, EnhanceModelAct>(EnhanceChainModel {})
+    let explored = sp.explore(.{ name: "enhance_chain_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: dedupe_rules is idempotent and non-expanding" {
+    verify.property(seed: 2025, trials: 200) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let c = t.draw<u64>()
+        let d = t.draw<u64>()
+        let input: Vec<daili_types.RuleEntry> = [
+            sample_rule_from_seed(a),
+            sample_rule_from_seed(b),
+            sample_rule_from_seed(c),
+            sample_rule_from_seed(d),
+            sample_rule_from_seed(a),
+        ]
+        let once = dedupe_rules(input.clone())
+        let twice = dedupe_rules(once.clone())
+        let non_expanding = once.len() <= input.len()
+        let idempotent = once.len() == twice.len()
+        let first_preserved = if once.len() > 0u64 { once[0] == input[0] } else { true }
+        non_expanding && idempotent && first_preserved
+    }
+}
+
+test "verify: filter_tls_pinned_nodes keeps only valid pinned TLS nodes and is idempotent" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let c = t.draw<u64>()
+        let d = t.draw<u64>()
+        let nodes: Vec<daili_types.ProxyNode> = [
+            sample_node_from_seed(a),
+            sample_node_from_seed(b),
+            sample_node_from_seed(c),
+            sample_node_from_seed(d),
+        ]
+        let filtered = filter_tls_pinned_nodes(nodes.clone())
+        let twice = filter_tls_pinned_nodes(filtered.clone())
+        let all_valid = true
+        loop (i: u64 = 0u64) {
+            if i >= filtered.len() { break }
+            let n = filtered[i]
+            if !n.tls || !daili_types.is_valid_sha256_hex(n.pinned_peer_cert_sha256) {
+                all_valid = false
+            }
+            continue(i + 1u64)
+        }
+        filtered.len() <= nodes.len() && twice.len() == filtered.len() && all_valid
+    }
+}
+
+test "verify: build_auto_group deduplicates members and matches ProxyGroupKind defaults" {
+    verify.property(seed: 7777, trials: 200) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let c = t.draw<u64>()
+        let k = t.draw<u64>() % 3u64
+        let kind = if k == 0u64 {
+            ProxyGroupKind.Select
+        } else if k == 1u64 {
+            ProxyGroupKind.UrlTest
+        } else {
+            ProxyGroupKind.Fallback
+        }
+        let nodes: Vec<daili_types.ProxyNode> = [
+            sample_node_from_seed(a),
+            sample_node_from_seed(b),
+            sample_node_from_seed(c),
+            sample_node_from_seed(a),
+        ]
+        let group = build_auto_group("Auto", kind, nodes.clone())
+        let unique = dedupe_nodes(nodes)
+        let members_match = group.members.len() == unique.len()
+        let kind_defaults_ok = match kind {
+            ProxyGroupKind.Select => group.test_url == "" && group.interval_sec == 0u64
+            ProxyGroupKind.UrlTest => group.test_url == "https://www.gstatic.com/generate_204" && group.interval_sec == 300u64
+            ProxyGroupKind.Fallback => group.test_url == "https://www.gstatic.com/generate_204" && group.interval_sec == 300u64
+        }
+        group.name == "Auto" && members_match && kind_defaults_ok
+    }
+}
+
+test "verify: filter_nodes_by_keyword is subset-preserving and blank-keyword identity" {
+    verify.property(seed: 9001, trials: 200) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let c = t.draw<u64>()
+        let nodes: Vec<daili_types.ProxyNode> = [
+            sample_node_from_seed(a),
+            sample_node_from_seed(b),
+            sample_node_from_seed(c),
+        ]
+        let all = filter_nodes_by_keyword(nodes.clone(), "   ")
+        let sg_lower = filter_nodes_by_keyword(nodes.clone(), "sg")
+        let sg_upper = filter_nodes_by_keyword(nodes.clone(), "SG")
+        all.len() == nodes.len()
+            && sg_lower.len() <= nodes.len()
+            && sg_lower.len() == sg_upper.len()
+    }
+}

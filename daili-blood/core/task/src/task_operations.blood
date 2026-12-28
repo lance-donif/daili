@@ -136,3 +136,144 @@ pub fn dedupe_pending_keys(records: Vec<TaskRecord>) -> Vec<str> {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Deadline / Timer primitives (clash-verge-task)
+
+priv const U64_MAX: u64 = 18446744073709551615
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Deadline {
+    pub target_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimerState {
+    Idle
+    Armed
+    Elapsed
+    Cancelled
+}
+
+// Arms a deadline at now_ms + duration_ms using overflow-safe saturating addition.
+pub fn arm_deadline(now_ms: u64, duration_ms: u64) -> Deadline {
+    Deadline { target_ms: saturating_add_u64(now_ms, duration_ms) }
+}
+
+// Returns remaining milliseconds until deadline, or 0 once elapsed.
+pub fn deadline_remaining_ms(d: Deadline, now_ms: u64) -> u64 {
+    if now_ms >= d.target_ms {
+        0
+    } else {
+        d.target_ms - now_ms
+    }
+}
+
+// Returns true when now_ms has reached or passed d.target_ms.
+pub fn is_deadline_elapsed(d: Deadline, now_ms: u64) -> bool {
+    now_ms >= d.target_ms
+}
+
+// Advances timer state given the current timestamp without mutating terminal states.
+pub fn poll_timer(state: TimerState, d: Deadline, now_ms: u64) -> TimerState {
+    match state {
+        .Idle => .Idle
+        .Armed => {
+            if is_deadline_elapsed(d, now_ms) {
+                .Elapsed
+            } else {
+                .Armed
+            }
+        }
+        .Elapsed => .Elapsed
+        .Cancelled => .Cancelled
+    }
+}
+
+// Queries std.sys.Clock (nanoseconds) and arms a saturating millisecond deadline.
+pub fn deadline_from_now(duration_ms: u64) -> Deadline needs { std.sys.Clock } {
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    arm_deadline(now_ms, duration_ms)
+}
+
+// ---------------------------------------------------------------------------
+// OS Signal / Ctrl-C host hook abstraction (clash-verge-signal)
+//
+// Host adaptation boundary:
+// - This module models the pure signal hook state machine without linking libc
+//   or Win32 FFI directly.
+// - Linux host adapter: bridges SIGINT / SIGTERM callbacks into record_os_signal.
+// - Windows host adapter: must explicitly register SetConsoleCtrlHandler in the
+//   native host layer and only call install_signal_handler when the OS call
+//   actually succeeds. Do NOT treat install_signal_handler alone as proof that
+//   Windows SetConsoleCtrlHandler was registered.
+
+@derive(Copy, Eq, Show)
+pub enum SignalSource {
+    CtrlC
+    SigTerm
+    ShutdownRequest
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub struct SignalHookState {
+    pub installed: bool
+    pub pending: SignalSource
+    pub handled_count: u64
+}
+
+pub fn new_signal_hook_state() -> SignalHookState {
+    SignalHookState { installed: false, pending: .None, handled_count: 0 }
+}
+
+// Marks the logical hook state as installed; caller must perform OS-level
+// registration (Linux sigaction / Windows SetConsoleCtrlHandler) in the host layer.
+pub fn install_signal_handler(hook: SignalHookState) -> SignalHookState {
+    SignalHookState {
+        installed: true
+        pending: hook.pending
+        handled_count: hook.handled_count
+    }
+}
+
+// Records an incoming OS signal only when the hook is installed and sig != .None.
+pub fn record_os_signal(hook: SignalHookState, sig: SignalSource) -> SignalHookState {
+    if !hook.installed {
+        return hook
+    }
+    match sig {
+        .None => hook
+        .CtrlC => SignalHookState { installed: hook.installed, pending: .CtrlC, handled_count: hook.handled_count }
+        .SigTerm => SignalHookState { installed: hook.installed, pending: .SigTerm, handled_count: hook.handled_count }
+        .ShutdownRequest => SignalHookState { installed: hook.installed, pending: .ShutdownRequest, handled_count: hook.handled_count }
+    }
+}
+
+// Consumes any pending signal, clearing it back to .None and incrementing handled_count.
+pub fn poll_signal_handler(hook: SignalHookState) -> (SignalSource, SignalHookState) {
+    match hook.pending {
+        .None => (.None, hook)
+        .CtrlC => {
+            let next_count: u64 = saturating_add_u64(hook.handled_count, 1)
+            (.CtrlC, SignalHookState { installed: hook.installed, pending: .None, handled_count: next_count })
+        }
+        .SigTerm => {
+            let next_count: u64 = saturating_add_u64(hook.handled_count, 1)
+            (.SigTerm, SignalHookState { installed: hook.installed, pending: .None, handled_count: next_count })
+        }
+        .ShutdownRequest => {
+            let next_count: u64 = saturating_add_u64(hook.handled_count, 1)
+            (.ShutdownRequest, SignalHookState { installed: hook.installed, pending: .None, handled_count: next_count })
+        }
+    }
+}
+

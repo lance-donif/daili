@@ -78,3 +78,175 @@ test "pbt cas rejects stale rev" (seed: u64, mut random: std.Tape) {
     }
     assert rejected
 }
+
+test "draft mutex lifecycle waiter fifo and notify unit tests" {
+    let m0: DraftMutex = new_draft_mutex("init")
+    assert !m0.locked
+    assert m0.notify_epoch == 0
+    assert !has_pending_notify(m0.clone(), 0)
+
+    let unlocked_err: bool = try {
+        let res: DraftMutex = unlock_draft(m0.clone(), 1)?
+        res.locked
+    } catch {
+        DraftLockError.NotLocked => true
+        DraftLockError.AlreadyLocked => false
+        DraftLockError.OwnerMismatch => false
+        DraftLockError.RevisionConflict => false
+    }
+    assert unlocked_err
+
+    let m1: DraftMutex = try {
+        try_lock_draft(m0, 10)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+    assert m1.locked
+    assert m1.owner_id == 10
+
+    let m2: DraftMutex = enqueue_waiter(enqueue_waiter(enqueue_waiter(m1, 20), 30), 20)
+    assert m2.waiters.len() == 2
+
+    let (w1, m3) = take_next_waiter(m2)
+    assert w1 == .Some(20)
+    assert m3.waiters.len() == 1
+
+    let m4: DraftMutex = try {
+        commit_with_notify(m3, 10, "v1", 0)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+    assert m4.inner.committed == "v1"
+    assert m4.inner.committed_rev == 1
+    assert m4.notify_epoch == 1
+    assert has_pending_notify(m4.clone(), 0)
+    assert !has_pending_notify(m4.clone(), 1)
+
+    let (w2, m5) = take_next_waiter(m4)
+    assert w2 == .Some(30)
+    let (w3, m6) = take_next_waiter(m5)
+    assert w3 == .None
+
+    let m7: DraftMutex = try {
+        unlock_draft(m6, 10)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+    assert !m7.locked
+    assert m7.owner_id == 0
+}
+
+test "pbt mutex mutual exclusion and owner guard" (seed: u64, mut random: std.Tape) {
+    let owner_a: u64 = (random.pick(50) % 50) + 1
+    let owner_b: u64 = owner_a + (random.pick(50) % 50) + 1
+    let initial: str = pick_payload(random.pick(6) + (seed % 1))
+    let m0: DraftMutex = new_draft_mutex(initial)
+
+    let locked: DraftMutex = try {
+        try_lock_draft(m0, owner_a)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+    assert locked.locked
+    assert locked.owner_id == owner_a
+
+    let double_lock_rejected: bool = try {
+        let bad: DraftMutex = try_lock_draft(locked.clone(), owner_b)?
+        !bad.locked
+    } catch {
+        DraftLockError.AlreadyLocked => true
+        DraftLockError.NotLocked => false
+        DraftLockError.OwnerMismatch => false
+        DraftLockError.RevisionConflict => false
+    }
+    assert double_lock_rejected
+
+    let wrong_owner_rejected: bool = try {
+        let bad: DraftMutex = unlock_draft(locked.clone(), owner_b)?
+        bad.locked
+    } catch {
+        DraftLockError.OwnerMismatch => true
+        DraftLockError.AlreadyLocked => false
+        DraftLockError.NotLocked => false
+        DraftLockError.RevisionConflict => false
+    }
+    assert wrong_owner_rejected
+
+    let unlocked: DraftMutex = try {
+        unlock_draft(locked, owner_a)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+    assert !unlocked.locked
+    assert unlocked.owner_id == 0
+}
+
+test "pbt commit_with_notify bumps epoch and rejects stale rev" (seed: u64, mut random: std.Tape) {
+    let owner: u64 = (random.pick(40) % 40) + 1
+    let other_owner: u64 = owner + 1
+    let initial: str = pick_payload(random.pick(6) + (seed % 1))
+    let first_val: str = pick_payload(random.pick(6))
+    let stale_val: str = pick_payload(random.pick(6))
+
+    let m0: DraftMutex = new_draft_mutex(initial)
+    let m1: DraftMutex = try {
+        try_lock_draft(m0, owner)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+
+    let wrong_owner_commit: bool = try {
+        let bad: DraftMutex = commit_with_notify(m1.clone(), other_owner, first_val.clone(), 0)?
+        bad.notify_epoch > 9999
+    } catch {
+        DraftLockError.OwnerMismatch => true
+        DraftLockError.AlreadyLocked => false
+        DraftLockError.NotLocked => false
+        DraftLockError.RevisionConflict => false
+    }
+    assert wrong_owner_commit
+
+    let m2: DraftMutex = try {
+        commit_with_notify(m1, owner, first_val.clone(), 0)?
+    } catch {
+        DraftLockError.AlreadyLocked => new_draft_mutex("err")
+        DraftLockError.NotLocked => new_draft_mutex("err")
+        DraftLockError.OwnerMismatch => new_draft_mutex("err")
+        DraftLockError.RevisionConflict => new_draft_mutex("err")
+    }
+    assert m2.inner.committed == first_val
+    assert m2.inner.committed_rev == 1
+    assert m2.notify_epoch == 1
+    assert has_pending_notify(m2.clone(), 0)
+    assert !has_pending_notify(m2.clone(), 1)
+
+    let stale_rejected: bool = try {
+        let bad: DraftMutex = commit_with_notify(m2.clone(), owner, stale_val, 0)?
+        bad.notify_epoch > 9999
+    } catch {
+        DraftLockError.RevisionConflict => true
+        DraftLockError.AlreadyLocked => false
+        DraftLockError.NotLocked => false
+        DraftLockError.OwnerMismatch => false
+    }
+    assert stale_rejected
+}
+

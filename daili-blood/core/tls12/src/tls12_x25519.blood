@@ -1,0 +1,300 @@
+namespace daili_tls12
+
+// RFC 7748 X25519 Elliptic Curve Diffie-Hellman (Phase 4A):
+// 255-bit finite field GF(2^255 - 19) using 16 x 16-bit unsigned limbs in u64,
+// constant-time Montgomery ladder, RFC 7748 section 5 clamping and u-coordinate masking,
+// and fail-closed rejection of all-zero shared secrets (low-order points).
+// Pure Blood (caps: []), no `as` casts, no imports.
+
+pub enum X25519Error {
+    InvalidScalarLength,
+    InvalidPointLength,
+    LowOrderPoint,
+}
+
+priv fn x25519_fe_zero() -> Vec<u64> {
+    [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+}
+
+priv fn x25519_fe_one() -> Vec<u64> {
+    [
+        1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+}
+
+priv fn x25519_fe_a24() -> Vec<u64> {
+    // 121665 = 0x1DB41 = 1 * 65536 + 56129
+    [
+        0xDB41u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+}
+
+priv fn x25519_fe_carry(a: Vec<u64>) -> Vec<u64> {
+    let o: Vec<u64> = a.clone()
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let c: u64 = o[i] >> 16u64
+            o[i] = o[i] & 0xFFFFu64
+            if i < 15u64 {
+                o[i + 1u64] = o[i + 1u64] + c
+            } else {
+                o[0u64] = o[0u64] + (38u64 * c)
+            }
+            i += 1u64
+        }
+        pass += 1u64
+    }
+    o
+}
+
+priv fn x25519_fe_add(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let o: Vec<u64> = x25519_fe_zero()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        o[i] = a[i] + b[i]
+        i += 1u64
+    }
+    x25519_fe_carry(o)
+}
+
+priv fn x25519_fe_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    // Add 4*p = 4*(2^255 - 19) = 0x1FFB4 + sum_{i=1..15} 0x1FFFE * 2^(16*i)
+    // Every limb of 4*p is >= 130996 > 65535 so subtraction never underflows.
+    let o: Vec<u64> = x25519_fe_zero()
+    o[0u64] = (a[0u64] + 0x1FFB4u64) - b[0u64]
+    let i: u64 = 1u64
+    while i < 16u64 {
+        o[i] = (a[i] + 0x1FFFEu64) - b[i]
+        i += 1u64
+    }
+    x25519_fe_carry(o)
+}
+
+priv fn x25519_fe_mul(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let t: Vec<u64> = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            t[i + j] = t[i + j] + (a[i] * b[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 15u64 {
+        t[k] = t[k] + (38u64 * t[k + 16u64])
+        k += 1u64
+    }
+    let o: Vec<u64> = x25519_fe_zero()
+    let m: u64 = 0u64
+    while m < 16u64 {
+        o[m] = t[m]
+        m += 1u64
+    }
+    x25519_fe_carry(o)
+}
+
+priv fn x25519_fe_sq(a: Vec<u64>) -> Vec<u64> {
+    x25519_fe_mul(a.clone(), a)
+}
+
+priv fn x25519_fe_cswap(a: Vec<u64>, b: Vec<u64>, swap: u64) -> (Vec<u64>, Vec<u64>) {
+    // swap is strictly 0 or 1; mask is 0x0000... or 0xFFFF... with no overflow.
+    let mask: u64 = (swap & 1u64) * 0xFFFFFFFFFFFFFFFFu64
+    let ra: Vec<u64> = a.clone()
+    let rb: Vec<u64> = b.clone()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let diff: u64 = (ra[i] ^ rb[i]) & mask
+        ra[i] = ra[i] ^ diff
+        rb[i] = rb[i] ^ diff
+        i += 1u64
+    }
+    (ra, rb)
+}
+
+priv fn x25519_fe_sub_p_once(a: Vec<u64>) -> Vec<u64> {
+    // Compute t = a + 19 with carry propagation through 16 limbs.
+    // If a >= p = 2^255 - 19, then t >= 2^255, so (t[15] >> 15) >= 1.
+    // Constant-time select: if q == 1 return t - 2^255, else return a.
+    let t: Vec<u64> = x25519_fe_zero()
+    let c: u64 = 19u64
+    let i: u64 = 0u64
+    while i < 15u64 {
+        let s: u64 = a[i] + c
+        t[i] = s & 0xFFFFu64
+        c = s >> 16u64
+        i += 1u64
+    }
+    let s15: u64 = a[15u64] + c
+    t[15u64] = s15 & 0x7FFFu64
+    let c15: u64 = s15 >> 15u64
+    // Map c15 == 0 -> q = 0, c15 >= 1 -> q = 1 branchlessly.
+    let q: u64 = (c15 | (c15 >> 1u64)) & 1u64
+    let mask: u64 = q * 0xFFFFFFFFFFFFFFFFu64
+    let out: Vec<u64> = x25519_fe_zero()
+    let j: u64 = 0u64
+    while j < 16u64 {
+        out[j] = a[j] ^ ((a[j] ^ t[j]) & mask)
+        j += 1u64
+    }
+    out
+}
+
+priv fn x25519_fe_unpack(bytes32: Vec<u8>) -> Vec<u64> {
+    let o: Vec<u64> = x25519_fe_zero()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let lo: u64 = bytes32[2u64 * i].to_u64()
+        let hi: u64 = bytes32[(2u64 * i) + 1u64].to_u64()
+        if i == 15u64 {
+            // RFC 7748 section 5: mask the most significant bit of u[31].
+            hi = hi & 0x7Fu64
+        }
+        o[i] = lo | (hi << 8u64)
+        i += 1u64
+    }
+    o
+}
+
+priv fn x25519_fe_pack(a: Vec<u64>) -> Vec<u8> {
+    let r: Vec<u64> = x25519_fe_carry(a)
+    // Two constant-time conditional subtractions of p reduce any 256-bit value into [0, p-1].
+    r = x25519_fe_sub_p_once(r)
+    r = x25519_fe_sub_p_once(r)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push((r[i] & 0xFFu64).to_u8())
+        out.push(((r[i] >> 8u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn x25519_fe_inv(z: Vec<u64>) -> Vec<u64> {
+    // Compute z^(p - 2) = z^(2^255 - 21) mod p.
+    let c: Vec<u64> = z.clone()
+    let i: u64 = 253u64
+    let done: bool = false
+    while !done {
+        c = x25519_fe_sq(c)
+        if i != 2u64 && i != 4u64 {
+            c = x25519_fe_mul(c, z.clone())
+        }
+        if i == 0u64 {
+            done = true
+        } else {
+            i = i - 1u64
+        }
+    }
+    c
+}
+
+priv fn x25519_is_all_zero32(b: Vec<u8>) -> bool {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        acc = acc | b[i].to_u64()
+        i += 1u64
+    }
+    acc == 0u64
+}
+
+pub fn x25519_scalar_mult(scalar32: Vec<u8>, u_coord32: Vec<u8>) -> Vec<u8> fails { X25519Error } {
+    if scalar32.len() != 32u64 {
+        fail X25519Error.InvalidScalarLength
+    }
+    if u_coord32.len() != 32u64 {
+        fail X25519Error.InvalidPointLength
+    }
+
+    // RFC 7748 section 5 scalar clamping.
+    let e: Vec<u8> = scalar32.clone()
+    e[0u64] = e[0u64] & 248u8
+    e[31u64] = (e[31u64] & 127u8) | 64u8
+
+    let x1: Vec<u64> = x25519_fe_unpack(u_coord32)
+    let x2: Vec<u64> = x25519_fe_one()
+    let z2: Vec<u64> = x25519_fe_zero()
+    let x3: Vec<u64> = x1.clone()
+    let z3: Vec<u64> = x25519_fe_one()
+    let a24: Vec<u64> = x25519_fe_a24()
+
+    let swap: u64 = 0u64
+    let t: u64 = 254u64
+    let done: bool = false
+    while !done {
+        let byte_idx: u64 = t >> 3u64
+        let bit_idx: u64 = t & 7u64
+        let kt: u64 = (e[byte_idx].to_u64() >> bit_idx) & 1u64
+        swap = swap ^ kt
+        let sw_x: (Vec<u64>, Vec<u64>) = x25519_fe_cswap(x2, x3, swap)
+        x2 = sw_x.0
+        x3 = sw_x.1
+        let sw_z: (Vec<u64>, Vec<u64>) = x25519_fe_cswap(z2, z3, swap)
+        z2 = sw_z.0
+        z3 = sw_z.1
+        swap = kt
+
+        let a: Vec<u64> = x25519_fe_add(x2.clone(), z2.clone())
+        let aa: Vec<u64> = x25519_fe_sq(a.clone())
+        let b: Vec<u64> = x25519_fe_sub(x2, z2)
+        let bb: Vec<u64> = x25519_fe_sq(b.clone())
+        let e_fe: Vec<u64> = x25519_fe_sub(aa.clone(), bb.clone())
+        let c: Vec<u64> = x25519_fe_add(x3.clone(), z3.clone())
+        let d: Vec<u64> = x25519_fe_sub(x3, z3)
+        let da: Vec<u64> = x25519_fe_mul(d, a)
+        let cb: Vec<u64> = x25519_fe_mul(c, b)
+
+        x3 = x25519_fe_sq(x25519_fe_add(da.clone(), cb.clone()))
+        z3 = x25519_fe_mul(x1.clone(), x25519_fe_sq(x25519_fe_sub(da, cb)))
+        x2 = x25519_fe_mul(aa.clone(), bb)
+        z2 = x25519_fe_mul(e_fe.clone(), x25519_fe_add(aa, x25519_fe_mul(a24.clone(), e_fe)))
+
+        if t == 0u64 {
+            done = true
+        } else {
+            t = t - 1u64
+        }
+    }
+
+    let final_x: (Vec<u64>, Vec<u64>) = x25519_fe_cswap(x2, x3, swap)
+    x2 = final_x.0
+    let final_z: (Vec<u64>, Vec<u64>) = x25519_fe_cswap(z2, z3, swap)
+    z2 = final_z.0
+
+    let res: Vec<u64> = x25519_fe_mul(x2, x25519_fe_inv(z2))
+    x25519_fe_pack(res)
+}
+
+pub fn x25519_public_key(private32: Vec<u8>) -> Vec<u8> fails { X25519Error } {
+    let base: Vec<u8> = [
+        9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    x25519_scalar_mult(private32, base)?
+}
+
+pub fn x25519_shared_secret(private32: Vec<u8>, peer_public32: Vec<u8>) -> Vec<u8> fails { X25519Error } {
+    let shared: Vec<u8> = x25519_scalar_mult(private32, peer_public32)?
+    if x25519_is_all_zero32(shared.clone()) {
+        fail X25519Error.LowOrderPoint
+    }
+    shared
+}

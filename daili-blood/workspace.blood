@@ -29,6 +29,7 @@ Workspace {
         "core/webdav-backup",
         "core/tray-hotkey",
         "core/runtime-utils",
+        "core/tls12",
         "platform/win32",
         "ui/desktop",
         "cli/daili-cli",

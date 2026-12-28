@@ -1,0 +1,346 @@
+namespace daili_draft
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable DraftBox transitions via `verify.spec.explore`
+// and proves committed_rev strict monotonicity, discard_draft restoration,
+// and stale apply_draft_cas RevisionConflict rejection.
+
+@derive(Copy, Eq, Show)
+pub enum DraftModelAct {
+    EditAlpha
+    EditBeta
+    Discard
+    Apply
+    ApplyCasCurrent
+    ApplyCasStale
+    ReplaceAlpha
+    ReplaceBeta
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct DraftModelState {
+    pub committed_tag: u64
+    pub committed_rev: u64
+    pub has_draft: bool
+    pub draft_tag: u64
+    pub draft_base_rev: u64
+}
+
+fn tag_to_payload(t: u64) -> str {
+    if t == 0u64 {
+        "alpha"
+    } else if t == 1u64 {
+        "beta"
+    } else {
+        "gamma"
+    }
+}
+
+fn payload_to_tag(s: str) -> u64 {
+    if s == "alpha" {
+        0u64
+    } else if s == "beta" {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+fn model_to_real(s: DraftModelState) -> DraftBox {
+    let draft_val: Option<str> = if s.has_draft {
+        .Some(tag_to_payload(s.draft_tag))
+    } else {
+        .None
+    }
+    DraftBox {
+        committed: tag_to_payload(s.committed_tag),
+        committed_rev: s.committed_rev,
+        draft: draft_val,
+        draft_base_rev: s.draft_base_rev,
+    }
+}
+
+fn real_to_model(b: DraftBox) -> DraftModelState {
+    let has_d = has_draft(b.clone())
+    let d_tag = match b.draft {
+        .Some(val) => payload_to_tag(val),
+        .None => 0u64,
+    }
+    let rev = if b.committed_rev > 3u64 { 3u64 } else { b.committed_rev }
+    let base_rev = if b.draft_base_rev > 3u64 { 3u64 } else { b.draft_base_rev }
+    DraftModelState {
+        committed_tag: payload_to_tag(b.committed),
+        committed_rev: rev,
+        has_draft: has_d,
+        draft_tag: d_tag,
+        draft_base_rev: base_rev,
+    }
+}
+
+fn is_revision_conflict_cas(b: DraftBox, expected_rev: u64) -> bool {
+    try {
+        let _ = apply_draft_cas(b, expected_rev)?
+        false
+    } catch {
+        DraftError.RevisionConflict => true
+        DraftError.NoPendingDraft => false
+    }
+}
+
+fn is_revision_conflict_apply(b: DraftBox) -> bool {
+    try {
+        let _ = apply_draft(b)?
+        false
+    } catch {
+        DraftError.RevisionConflict => true
+        DraftError.NoPendingDraft => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DraftBoxModel {}
+
+impl verify.Model<DraftModelState, DraftModelAct> for DraftBoxModel {
+    fn init(_m: Self, mut out: Vec<DraftModelState>) {
+        // Fresh DraftBox states
+        out.push(DraftModelState {
+            committed_tag: 0u64,
+            committed_rev: 0u64,
+            has_draft: false,
+            draft_tag: 0u64,
+            draft_base_rev: 0u64,
+        })
+        // Stale draft_base_rev state to exercise apply_draft RevisionConflict
+        out.push(DraftModelState {
+            committed_tag: 0u64,
+            committed_rev: 1u64,
+            has_draft: true,
+            draft_tag: 1u64,
+            draft_base_rev: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: DraftModelState, mut out: Vec<DraftModelAct>) {
+        out.push(.EditAlpha)
+        out.push(.EditBeta)
+        out.push(.Discard)
+        out.push(.Apply)
+        out.push(.ApplyCasCurrent)
+        out.push(.ApplyCasStale)
+        out.push(.ReplaceAlpha)
+        out.push(.ReplaceBeta)
+    }
+
+    fn step(_m: Self, s: DraftModelState, a: DraftModelAct) -> Option<DraftModelState> {
+        let real = model_to_real(s)
+        match a {
+            .EditAlpha => .Some(real_to_model(edit_draft(real, "alpha"))),
+            .EditBeta => .Some(real_to_model(edit_draft(real, "beta"))),
+            .Discard => .Some(real_to_model(discard_draft(real))),
+            .Apply => {
+                if s.committed_rev >= 3u64 {
+                    .None
+                } else {
+                    try {
+                        .Some(real_to_model(apply_draft(real)?))
+                    } catch {
+                        DraftError.RevisionConflict => .None
+                        DraftError.NoPendingDraft => .None
+                    }
+                }
+            }
+            .ApplyCasCurrent => {
+                if s.committed_rev >= 3u64 {
+                    .None
+                } else {
+                    try {
+                        .Some(real_to_model(apply_draft_cas(real, s.committed_rev)?))
+                    } catch {
+                        DraftError.RevisionConflict => .None
+                        DraftError.NoPendingDraft => .None
+                    }
+                }
+            }
+            .ApplyCasStale => {
+                let stale_rev = if s.committed_rev == 0u64 { 1u64 } else { s.committed_rev - 1u64 }
+                try {
+                    .Some(real_to_model(apply_draft_cas(real, stale_rev)?))
+                } catch {
+                    DraftError.RevisionConflict => .None
+                    DraftError.NoPendingDraft => .None
+                }
+            }
+            .ReplaceAlpha => {
+                if s.committed_rev >= 3u64 {
+                    .None
+                } else {
+                    .Some(real_to_model(replace_committed(real, "alpha")))
+                }
+            }
+            .ReplaceBeta => {
+                if s.committed_rev >= 3u64 {
+                    .None
+                } else {
+                    .Some(real_to_model(replace_committed(real, "beta")))
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: DraftModelState, mut broken: Vec<verify.FailureId>) {
+        let real = model_to_real(s)
+
+        // 1. discard_draft always restores committed, clears draft, and aligns draft_base_rev
+        let discarded = discard_draft(real.clone())
+        if discarded.committed != real.committed
+            || has_draft(discarded.clone())
+            || latest(discarded.clone()) != real.committed
+            || discarded.committed_rev != real.committed_rev
+            || discarded.draft_base_rev != real.committed_rev {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("discard_did_not_restore_committed")))
+        }
+
+        // 2. edit_draft preserves committed and committed_rev and sets draft_base_rev
+        let edited = edit_draft(real.clone(), "alpha")
+        if edited.committed != real.committed
+            || edited.committed_rev != real.committed_rev
+            || !has_draft(edited.clone())
+            || latest(edited.clone()) != "alpha"
+            || edited.draft_base_rev != real.committed_rev {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("edit_corrupted_committed")))
+        }
+
+        // 3. replace_committed is strictly monotonic in committed_rev and clears draft
+        let replaced = replace_committed(real.clone(), "beta")
+        if replaced.committed_rev != real.committed_rev + 1u64
+            || replaced.committed_rev <= real.committed_rev
+            || replaced.committed != "beta"
+            || has_draft(replaced.clone())
+            || replaced.draft_base_rev != replaced.committed_rev {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("replace_not_strictly_monotonic")))
+        }
+
+        // 4. apply_draft and apply_draft_cas are strictly monotonic when draft is fresh
+        if s.has_draft && s.draft_base_rev == s.committed_rev {
+            let apply_ok = try {
+                let next = apply_draft(real.clone())?
+                next.committed_rev == real.committed_rev + 1u64
+                    && next.committed_rev > real.committed_rev
+                    && !has_draft(next.clone())
+                    && next.draft_base_rev == next.committed_rev
+                    && next.committed == tag_to_payload(s.draft_tag)
+            } catch {
+                DraftError.RevisionConflict => false
+                DraftError.NoPendingDraft => false
+            }
+            if !apply_ok {
+                broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("apply_not_strictly_monotonic")))
+            }
+
+            let cas_ok = try {
+                let next = apply_draft_cas(real.clone(), s.committed_rev)?
+                next.committed_rev == real.committed_rev + 1u64
+                    && next.committed_rev > real.committed_rev
+                    && !has_draft(next.clone())
+                    && next.draft_base_rev == next.committed_rev
+            } catch {
+                DraftError.RevisionConflict => false
+                DraftError.NoPendingDraft => false
+            }
+            if !cas_ok {
+                broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("apply_cas_not_strictly_monotonic")))
+            }
+        }
+
+        // 5. stale apply_draft_cas always fails with RevisionConflict
+        let stale_rev = if s.committed_rev == 0u64 { 1u64 } else { s.committed_rev - 1u64 }
+        if !is_revision_conflict_cas(real.clone(), stale_rev) {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("stale_cas_not_revision_conflict")))
+        }
+
+        // 6. stale draft_base_rev causes apply_draft to fail with RevisionConflict
+        if s.has_draft && s.draft_base_rev != s.committed_rev {
+            if !is_revision_conflict_apply(real.clone()) {
+                broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("stale_base_not_revision_conflict")))
+            }
+        }
+    }
+}
+
+impl verify.Named<DraftModelAct> for DraftBoxModel {
+    fn action_name(_m: Self, a: DraftModelAct) -> str {
+        match a {
+            .EditAlpha => "EditAlpha"
+            .EditBeta => "EditBeta"
+            .Discard => "Discard"
+            .Apply => "Apply"
+            .ApplyCasCurrent => "ApplyCasCurrent"
+            .ApplyCasStale => "ApplyCasStale"
+            .ReplaceAlpha => "ReplaceAlpha"
+            .ReplaceBeta => "ReplaceBeta"
+        }
+    }
+}
+
+test "verify: DraftBoxModel exhaustively proves safety invariants" {
+    let sp = verify.spec<DraftBoxModel, DraftModelState, DraftModelAct>(DraftBoxModel {})
+    let explored = sp.explore(.{ name: "draft_box_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: committed_rev is strictly monotonic across commits" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let init_tag = t.draw<u64>() % 3u64
+        let draft_tag = t.draw<u64>() % 3u64
+        let replace_tag = t.draw<u64>() % 3u64
+        let b0 = new_box(tag_to_payload(init_tag))
+        let b1 = edit_draft(b0.clone(), tag_to_payload(draft_tag))
+        let b2_ok = try {
+            let b2 = apply_draft(b1)?
+            let b3 = replace_committed(b2.clone(), tag_to_payload(replace_tag))
+            let b4 = edit_draft(b3.clone(), tag_to_payload(draft_tag))
+            let b5 = apply_draft_cas(b4, b3.committed_rev)?
+            b2.committed_rev > b0.committed_rev
+                && b3.committed_rev > b2.committed_rev
+                && b5.committed_rev > b3.committed_rev
+                && !has_draft(b2.clone())
+                && !has_draft(b3.clone())
+                && !has_draft(b5.clone())
+        } catch {
+            DraftError.RevisionConflict => false
+            DraftError.NoPendingDraft => false
+        }
+        b2_ok
+    }
+}
+
+test "verify: discard_draft always restores committed and clears draft" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let init_tag = t.draw<u64>() % 3u64
+        let draft_tag = t.draw<u64>() % 3u64
+        let initial = tag_to_payload(init_tag)
+        let b0 = new_box(initial.clone())
+        let b1 = edit_draft(b0.clone(), tag_to_payload(draft_tag))
+        let b2 = discard_draft(b1)
+        b2.committed == initial
+            && latest(b2.clone()) == initial
+            && !has_draft(b2.clone())
+            && b2.committed_rev == b0.committed_rev
+            && b2.draft_base_rev == b0.committed_rev
+    }
+}
+
+test "verify: stale apply_draft_cas always fails with RevisionConflict" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let init_tag = t.draw<u64>() % 3u64
+        let next_tag = t.draw<u64>() % 3u64
+        let delta = (t.draw<u64>() % 100u64) + 1u64
+        let b0 = replace_committed(new_box(tag_to_payload(init_tag)), tag_to_payload(next_tag))
+        let b1 = edit_draft(b0.clone(), "gamma")
+        let stale_before = b0.committed_rev - 1u64
+        let stale_after = b0.committed_rev + delta
+        is_revision_conflict_cas(b1.clone(), stale_before)
+            && is_revision_conflict_cas(b1.clone(), stale_after)
+            && is_revision_conflict_cas(b0.clone(), stale_before)
+    }
+}

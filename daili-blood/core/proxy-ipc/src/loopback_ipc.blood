@@ -1,0 +1,497 @@
+namespace daili_proxy_ipc
+
+// Reusable loopback-only (127.0.0.1) line-framed JSON-RPC IPC transport.
+// Migrated out of cli/daili-cli/src/extra_commands.blood so core packages and
+// CLIs share identical security, framing, timeout, and structured error rules.
+
+pub const LOOPBACK_HOST: str = "127.0.0.1"
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 65_536u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000u64
+pub const DEFAULT_MAX_RECV_ITERS: u64 = 2048u64
+pub const TOKEN_RANDOM_BYTES: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum LoopbackIpcError {
+    ParseError,
+    InvalidRequest,
+    Unauthorized,
+    NonLoopbackHost,
+    InvalidPort,
+    FrameTooLarge,
+    InvalidUtf8,
+    Timeout,
+    BindFailed,
+    LocalPortFailed,
+    AcceptFailed,
+    ConnectFailed,
+    SendFailed,
+    RecvFailed,
+    EmptyResponse,
+    TokenGenerationFailed,
+}
+
+@derive(Eq, Show)
+pub struct LoopbackErrorInfo {
+    pub code: i64,
+    pub kind: LoopbackIpcError,
+    pub message: str,
+}
+
+pub fn error_code(err: LoopbackIpcError) -> i64 {
+    match err {
+        .ParseError => -32700i64,
+        .InvalidRequest => -32600i64,
+        .Unauthorized => -32001i64,
+        .NonLoopbackHost => -32002i64,
+        .InvalidPort => -32003i64,
+        .FrameTooLarge => -32004i64,
+        .InvalidUtf8 => -32005i64,
+        .Timeout => -32006i64,
+        .BindFailed => -32007i64,
+        .LocalPortFailed => -32008i64,
+        .AcceptFailed => -32009i64,
+        .ConnectFailed => -32010i64,
+        .SendFailed => -32011i64,
+        .RecvFailed => -32012i64,
+        .EmptyResponse => -32013i64,
+        .TokenGenerationFailed => -32014i64,
+    }
+}
+
+pub fn error_message(err: LoopbackIpcError) -> str {
+    match err {
+        .ParseError => "invalid JSON payload",
+        .InvalidRequest => "invalid JSON-RPC request frame",
+        .Unauthorized => "unauthorized IPC token",
+        .NonLoopbackHost => "only 127.0.0.1 loopback host is allowed",
+        .InvalidPort => "port out of range",
+        .FrameTooLarge => "IPC line frame exceeds max_line_bytes",
+        .InvalidUtf8 => "IPC frame is not valid UTF-8",
+        .Timeout => "IPC operation timed out",
+        .BindFailed => "cannot bind 127.0.0.1 loopback listener",
+        .LocalPortFailed => "cannot read bound loopback port",
+        .AcceptFailed => "accept failed on loopback listener",
+        .ConnectFailed => "cannot connect to 127.0.0.1 loopback endpoint",
+        .SendFailed => "failed to send IPC frame",
+        .RecvFailed => "failed to receive IPC frame",
+        .EmptyResponse => "empty IPC response",
+        .TokenGenerationFailed => "failed to generate random auth token",
+    }
+}
+
+pub fn make_error(kind: LoopbackIpcError, detail: str) -> LoopbackErrorInfo {
+    let msg = if detail.is_empty() {
+        error_message(kind).clone()
+    } else {
+        detail.clone()
+    }
+    LoopbackErrorInfo {
+        code: error_code(kind),
+        kind: kind,
+        message: msg,
+    }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn format_error_jsonrpc(id_json: str, info: LoopbackErrorInfo) -> str {
+    let id_part = if id_json.trim().is_empty() { "null" } else { id_json.trim() }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":{\"code\":${info.code},\"message\":${json_escape(info.message)}}}"
+}
+
+pub struct LoopbackConfig {
+    pub host: str,
+    pub port: u16,
+    pub token: str,
+    pub max_line_bytes: u64,
+    pub timeout_ms: u64,
+    pub max_recv_iters: u64,
+}
+
+pub fn default_loopback_config(port: u16, token: str) -> LoopbackConfig {
+    LoopbackConfig {
+        host: LOOPBACK_HOST.clone(),
+        port: port,
+        token: token.clone(),
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_recv_iters: DEFAULT_MAX_RECV_ITERS,
+    }
+}
+
+pub struct LoopbackBanner {
+    pub port: u64,
+    pub host: str,
+    pub token: str,
+}
+
+pub fn format_banner(banner: LoopbackBanner) -> str {
+    "{\"port\":${banner.port},\"host\":${json_escape(banner.host)},\"token\":${json_escape(banner.token)}}\n"
+}
+
+pub struct LoopbackListener {
+    pub fd: std.os.Fd,
+    pub port: u64,
+    pub token: str,
+}
+
+// ---------------------------------------------------------------------------
+// Security & validation (pure helpers)
+
+pub fn is_loopback_host(host: str) -> bool {
+    host == LOOPBACK_HOST
+}
+
+pub fn validate_host(host: str) -> () fails { LoopbackIpcError } {
+    if !is_loopback_host(host) {
+        fail .NonLoopbackHost
+    }
+}
+
+pub fn validate_port(port: u64, allow_ephemeral: bool) -> u16 fails { LoopbackIpcError } {
+    if port > 65535u64 {
+        fail .InvalidPort
+    }
+    if !allow_ephemeral && port == 0u64 {
+        fail .InvalidPort
+    }
+    port.to_u16()
+}
+
+pub fn generate_token() -> str needs { std.sys.Random } fails { LoopbackIpcError } {
+    let bytes = std.sys.Random.bytes(TOKEN_RANDOM_BYTES) catch {
+        std.os.Errno { .. } => fail .TokenGenerationFailed,
+    }
+    if bytes.len() != TOKEN_RANDOM_BYTES {
+        fail .TokenGenerationFailed
+    }
+    std.enc.hex_str(bytes)
+}
+
+pub fn resolve_token(requested: str) -> str needs { std.sys.Random } fails { LoopbackIpcError } {
+    if requested.trim().is_empty() {
+        generate_token()?
+    } else {
+        requested.clone()
+    }
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let max_len = if la > lb { la } else { lb }
+    let diff: u64 = if la == lb { 0u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < max_len {
+        let ba: u8 = if i < la { a.byte(i) } else { 0u8 }
+        let bb: u8 = if i < lb { b.byte(i) } else { 0u8 }
+        if ba != bb {
+            diff = diff | 1u64
+        }
+        i += 1u64
+    }
+    diff == 0u64
+}
+
+pub fn verify_token(expected: str, provided: str) -> Option<LoopbackErrorInfo> {
+    if expected.is_empty() || provided.is_empty() || !constant_time_eq(expected, provided) {
+        .Some(make_error(.Unauthorized, "unauthorized IPC token"))
+    } else {
+        .None
+    }
+}
+
+pub fn check_timeout(elapsed_ms: u64, timeout_ms: u64) -> Option<LoopbackErrorInfo> {
+    if timeout_ms > 0u64 && elapsed_ms >= timeout_ms {
+        .Some(make_error(.Timeout, "IPC operation timed out"))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line framing & length limits (byte-safe, pure)
+
+pub struct LineFrameState {
+    pub pending: Vec<u8>,
+    pub max_line_bytes: u64,
+}
+
+@derive(Eq, Show)
+pub enum FrameOutcome {
+    Line { text: str },
+    NeedMore,
+    Error { info: LoopbackErrorInfo },
+}
+
+pub fn new_frame_state(max_line_bytes: u64) -> LineFrameState {
+    let limit = if max_line_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { max_line_bytes }
+    LineFrameState { pending: [], max_line_bytes: limit }
+}
+
+fn decode_utf8_bytes(raw: Vec<u8>) -> Option<str> {
+    let b = std.bytes.Bytes.from_vec(raw.clone())
+    try {
+        .Some(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn find_lf_index(buf: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn slice_bytes(buf: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = start
+    while i < end {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn push_frame_bytes(mut state: LineFrameState, chunk: [u8]) -> FrameOutcome {
+    let i: u64 = 0u64
+    while i < chunk.len() {
+        state.pending.push(chunk[i])
+        i += 1u64
+    }
+    next_frame(mut state)
+}
+
+pub fn next_frame(mut state: LineFrameState) -> FrameOutcome {
+    match find_lf_index(state.pending) {
+        .Some(nl) => {
+            let line_end = if nl > 0u64 && state.pending[nl - 1u64] == 13u8 {
+                nl - 1u64
+            } else {
+                nl
+            }
+            if line_end > state.max_line_bytes {
+                state.pending = slice_bytes(state.pending, nl + 1u64, state.pending.len())
+                return .Error { info: make_error(.FrameTooLarge, "IPC line frame exceeds max_line_bytes") }
+            }
+            let line_bytes = slice_bytes(state.pending, 0u64, line_end)
+            state.pending = slice_bytes(state.pending, nl + 1u64, state.pending.len())
+            match decode_utf8_bytes(line_bytes) {
+                .Some(s) => .Line { text: s },
+                .None => .Error { info: make_error(.InvalidUtf8, "IPC frame is not valid UTF-8") },
+            }
+        }
+        .None => {
+            let effective_len = if state.pending.len() > 0u64 && state.pending[state.pending.len() - 1u64] == 13u8 {
+                state.pending.len() - 1u64
+            } else {
+                state.pending.len()
+            }
+            if effective_len > state.max_line_bytes {
+                state.pending = []
+                return .Error { info: make_error(.FrameTooLarge, "IPC line frame exceeds max_line_bytes") }
+            }
+            .NeedMore
+        }
+    }
+}
+
+pub fn finish_frame(mut state: LineFrameState) -> FrameOutcome {
+    if state.pending.len() == 0u64 {
+        return .NeedMore
+    }
+    let line_end = if state.pending[state.pending.len() - 1u64] == 13u8 {
+        state.pending.len() - 1u64
+    } else {
+        state.pending.len()
+    }
+    let line_bytes = slice_bytes(state.pending, 0u64, line_end)
+    state.pending = []
+    if line_end > state.max_line_bytes {
+        return .Error { info: make_error(.FrameTooLarge, "IPC line frame exceeds max_line_bytes") }
+    }
+    match decode_utf8_bytes(line_bytes) {
+        .Some(s) => .Line { text: s },
+        .None => .Error { info: make_error(.InvalidUtf8, "IPC frame is not valid UTF-8") },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC line syntax / structure guard (pure)
+
+pub fn validate_json_object_line(line: str) -> Option<LoopbackErrorInfo> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .Some(make_error(.InvalidRequest, "empty IPC request line"))
+    }
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return .Some(make_error(.ParseError, "IPC frame must be a JSON object"))
+    }
+    let in_str = false
+    let escaped = false
+    let brace_depth: i64 = 0i64
+    let bracket_depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let ch = trimmed.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if ch == 92u8 {
+                escaped = true
+            } else if ch == 34u8 {
+                in_str = false
+            } else if ch < 32u8 {
+                return .Some(make_error(.ParseError, "unescaped control character in JSON string"))
+            }
+        } else {
+            if ch == 34u8 {
+                in_str = true
+            } else if ch == 123u8 {
+                brace_depth += 1i64
+            } else if ch == 125u8 {
+                brace_depth -= 1i64
+                if brace_depth < 0i64 {
+                    return .Some(make_error(.ParseError, "unbalanced closing brace in JSON"))
+                }
+            } else if ch == 91u8 {
+                bracket_depth += 1i64
+            } else if ch == 93u8 {
+                bracket_depth -= 1i64
+                if bracket_depth < 0i64 {
+                    return .Some(make_error(.ParseError, "unbalanced closing bracket in JSON"))
+                }
+            }
+        }
+        i += 1u64
+    }
+    if in_str || escaped || brace_depth != 0i64 || bracket_depth != 0i64 {
+        return .Some(make_error(.ParseError, "unterminated JSON structure"))
+    }
+    .None
+}
+
+pub fn build_jsonrpc_request(id: u64, method: str, token: str, params_json: str) -> str {
+    let params_part = if params_json.trim().is_empty() {
+        "".clone()
+    } else {
+        ",\"params\":${params_json.trim()}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${json_escape(method)},\"token\":${json_escape(token)}${params_part}}\n"
+}
+
+// ---------------------------------------------------------------------------
+// Loopback socket transport (127.0.0.1 only)
+
+pub fn bind_loopback(cfg: LoopbackConfig) -> LoopbackListener needs { std.sys.Net, std.sys.Random } fails { LoopbackIpcError } {
+    validate_host(cfg.host)?
+    let tok = resolve_token(cfg.token)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, cfg.port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => fail .BindFailed,
+    }
+    let port_u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(listener)
+            fail .LocalPortFailed
+        },
+    }
+    LoopbackListener {
+        fd: listener,
+        port: port_u16.to_u64(),
+        token: tok,
+    }
+}
+
+pub fn accept_once(listener: LoopbackListener) -> std.os.Fd needs { std.sys.Net } fails { LoopbackIpcError } {
+    let conn = std.sys.Net.accept(listener.fd) catch {
+        std.sys.IoError { .. } => fail .AcceptFailed,
+    }
+    conn
+}
+
+pub fn close_listener(move listener: LoopbackListener) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move listener.fd)
+}
+
+pub fn send_frame(conn: std.os.Fd, payload: str) -> () needs { std.sys.Net } fails { LoopbackIpcError } {
+    let wire = if payload.ends_with("\n") { payload.clone() } else { "${payload}\n" }
+    std.sys.Net.send(conn, wire) catch {
+        std.sys.IoError { .. } => fail .SendFailed,
+    }
+}
+
+pub fn recv_next_frame(conn: std.os.Fd, mut state: LineFrameState, cfg: LoopbackConfig) -> FrameOutcome needs { std.sys.Net, std.sys.Clock } {
+    // Drain any already-buffered line first (handles multi-line packets).
+    let pending_hit = next_frame(mut state)
+    match pending_hit {
+        .Line { .. } => return pending_hit,
+        .Error { .. } => return pending_hit,
+        .NeedMore => {},
+    }
+    let start_ns = std.perf.now_ns()
+    let iters: u64 = 0u64
+    let max_iters = if cfg.max_recv_iters == 0u64 { DEFAULT_MAX_RECV_ITERS } else { cfg.max_recv_iters }
+    while iters < max_iters {
+        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
+        if check_timeout(elapsed_ms, cfg.timeout_ms) is .Some(tmo_err) {
+            return .Error { info: tmo_err }
+        }
+        let acc = std.bytes.Bytes.new()
+        let got = std.sys.Net.recv_upto(conn, mut acc, cfg.max_line_bytes) catch {
+            std.sys.IoError { .. } => return .Error { info: make_error(.RecvFailed, "failed to receive IPC frame") },
+        }
+        if got == 0u64 {
+            return finish_frame(mut state)
+        }
+        let chunk: Vec<u8> = []
+        let ci: u64 = 0
+        while ci < acc.len() { chunk.push(acc.byte(ci)); ci += 1 }
+        let out = push_frame_bytes(mut state, chunk)
+        match out {
+            .Line { .. } => return out,
+            .Error { .. } => return out,
+            .NeedMore => {},
+        }
+        iters += 1u64
+    }
+    .Error { info: make_error(.Timeout, "IPC receive iteration limit reached") }
+}
+
+pub fn call_loopback(cfg: LoopbackConfig, id: u64, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Clock } fails { LoopbackIpcError } {
+    validate_host(cfg.host)?
+    let _ = validate_port(cfg.port.to_u64(), false)?
+    let req = build_jsonrpc_request(id, method, cfg.token, params_json)
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, cfg.port)
+    let timeout = std.sys.poll_timespec(.Some(cfg.timeout_ms * 1_000_000u64))
+    let conn = std.sys.Net.connect(addr, timeout) catch {
+        std.sys.IoError { .. } => fail .ConnectFailed,
+    }
+    defer { std.sys.Net.close_quiet(conn) }
+    std.sys.Net.send(conn, req) catch {
+        std.sys.IoError { .. } => fail .SendFailed,
+    }
+    let state = new_frame_state(cfg.max_line_bytes)
+    match recv_next_frame(conn, mut state, cfg) {
+        .Line { text } => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                fail .EmptyResponse
+            }
+            trimmed.clone()
+        }
+        .NeedMore => fail .EmptyResponse,
+        .Error { info } => fail info.kind,
+    }
+}

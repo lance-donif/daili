@@ -61,7 +61,9 @@ fn guarded_profile_script(script_src: str) -> str {
     // Keep the user script in its own function scope so declarations cannot collide with the
     // outer runner entry point. The global `main` below wraps it and enforces a non-null,
     // non-array object result. `run_bloodjs_profile_script` then calls that global `main`.
-    "let __daili_profile_user_main = (() => {\n${script_src}\nreturn typeof main === \"function\" ? main : undefined;\n})();\nfunction main(__daili_profile_config__) {\n  if (typeof __daili_profile_user_main !== \"function\") { throw new Error(\"profile script missing main\"); }\n  const __daili_profile_output = __daili_profile_user_main(__daili_profile_config__);\n  if (__daili_profile_output === null || typeof __daili_profile_output !== \"object\" || Array.isArray(__daili_profile_output)) { throw new Error(\"profile script returned non-object\"); }\n  return __daili_profile_output;\n}\n"
+    // Guard against JS hoisting: if the user script omits `main`, `typeof main` inside the
+    // IIFE resolves to the hoisted outer wrapper `main`, so compare against `main` explicitly.
+    "let __daili_profile_user_main = (() => {\n${script_src}\nreturn typeof main === \"function\" ? main : undefined;\n})();\nfunction main(__daili_profile_config__) {\n  if (typeof __daili_profile_user_main !== \"function\" || __daili_profile_user_main === main) { throw new Error(\"profile script missing main\"); }\n  const __daili_profile_output = __daili_profile_user_main(__daili_profile_config__);\n  if (__daili_profile_output === null || typeof __daili_profile_output !== \"object\" || Array.isArray(__daili_profile_output)) { throw new Error(\"profile script returned non-object\"); }\n  return __daili_profile_output;\n}\n"
 }
 
 pub fn build_profile_yaml(

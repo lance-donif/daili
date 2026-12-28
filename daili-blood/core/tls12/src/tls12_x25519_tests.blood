@@ -1,0 +1,257 @@
+namespace daili_tls12
+
+priv fn x25519_hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        assert false
+        0u8
+    }
+}
+
+priv fn x25519_from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    assert (s.len() % 2u64) == 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi: u8 = x25519_hex_val(s.byte(i))
+        let lo: u8 = x25519_hex_val(s.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn x25519_repeat_byte(val: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < count {
+        out.push(val)
+        i += 1u64
+    }
+    out
+}
+
+priv fn x25519_err_eq(a: X25519Error, b: X25519Error) -> bool {
+    match a {
+        X25519Error.InvalidScalarLength => match b {
+            X25519Error.InvalidScalarLength => true
+            X25519Error.InvalidPointLength => false
+            X25519Error.LowOrderPoint => false
+        }
+        X25519Error.InvalidPointLength => match b {
+            X25519Error.InvalidScalarLength => false
+            X25519Error.InvalidPointLength => true
+            X25519Error.LowOrderPoint => false
+        }
+        X25519Error.LowOrderPoint => match b {
+            X25519Error.InvalidScalarLength => false
+            X25519Error.InvalidPointLength => false
+            X25519Error.LowOrderPoint => true
+        }
+    }
+}
+
+priv fn must_x25519_scalar_mult(scalar32: Vec<u8>, u_coord32: Vec<u8>) -> Vec<u8> {
+    x25519_scalar_mult(scalar32, u_coord32) catch {
+        X25519Error.InvalidScalarLength => {
+            assert false
+            []
+        }
+        X25519Error.InvalidPointLength => {
+            assert false
+            []
+        }
+        X25519Error.LowOrderPoint => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn must_x25519_public_key(private32: Vec<u8>) -> Vec<u8> {
+    x25519_public_key(private32) catch {
+        X25519Error.InvalidScalarLength => {
+            assert false
+            []
+        }
+        X25519Error.InvalidPointLength => {
+            assert false
+            []
+        }
+        X25519Error.LowOrderPoint => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn must_x25519_shared_secret(private32: Vec<u8>, peer_public32: Vec<u8>) -> Vec<u8> {
+    x25519_shared_secret(private32, peer_public32) catch {
+        X25519Error.InvalidScalarLength => {
+            assert false
+            []
+        }
+        X25519Error.InvalidPointLength => {
+            assert false
+            []
+        }
+        X25519Error.LowOrderPoint => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn expect_x25519_shared_err(
+    private32: Vec<u8>,
+    peer_public32: Vec<u8>,
+    expected: X25519Error
+) -> bool {
+    let failed: bool = false
+    let out: Vec<u8> = x25519_shared_secret(private32, peer_public32) catch {
+        X25519Error.InvalidScalarLength => {
+            failed = x25519_err_eq(X25519Error.InvalidScalarLength, expected)
+            []
+        }
+        X25519Error.InvalidPointLength => {
+            failed = x25519_err_eq(X25519Error.InvalidPointLength, expected)
+            []
+        }
+        X25519Error.LowOrderPoint => {
+            failed = x25519_err_eq(X25519Error.LowOrderPoint, expected)
+            []
+        }
+    }
+    if out.len() > 0u64 {
+        false
+    } else {
+        failed
+    }
+}
+
+priv fn expect_x25519_scalar_err(
+    scalar32: Vec<u8>,
+    u_coord32: Vec<u8>,
+    expected: X25519Error
+) -> bool {
+    let failed: bool = false
+    let out: Vec<u8> = x25519_scalar_mult(scalar32, u_coord32) catch {
+        X25519Error.InvalidScalarLength => {
+            failed = x25519_err_eq(X25519Error.InvalidScalarLength, expected)
+            []
+        }
+        X25519Error.InvalidPointLength => {
+            failed = x25519_err_eq(X25519Error.InvalidPointLength, expected)
+            []
+        }
+        X25519Error.LowOrderPoint => {
+            failed = x25519_err_eq(X25519Error.LowOrderPoint, expected)
+            []
+        }
+    }
+    if out.len() > 0u64 {
+        false
+    } else {
+        failed
+    }
+}
+
+priv fn x25519_tape_bytes32(mut tape: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(tape.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "rfc 7748 section 5.2 vector 1" {
+    let k: Vec<u8> = x25519_from_hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let u: Vec<u8> = x25519_from_hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    let expected: Vec<u8> = x25519_from_hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+    let got: Vec<u8> = must_x25519_scalar_mult(k, u)
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 7748 section 5.2 vector 2" {
+    let k: Vec<u8> = x25519_from_hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    let u: Vec<u8> = x25519_from_hex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    let expected: Vec<u8> = x25519_from_hex("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+    let got: Vec<u8> = must_x25519_scalar_mult(k, u)
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 7748 section 6.1 alice and bob full key exchange" {
+    let alice_priv: Vec<u8> = x25519_from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let alice_pub_exp: Vec<u8> = x25519_from_hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    let bob_priv: Vec<u8> = x25519_from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let bob_pub_exp: Vec<u8> = x25519_from_hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    let shared_exp: Vec<u8> = x25519_from_hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+    let alice_pub: Vec<u8> = must_x25519_public_key(alice_priv.clone())
+    let bob_pub: Vec<u8> = must_x25519_public_key(bob_priv.clone())
+    assert ct_eq(alice_pub.clone(), alice_pub_exp)
+    assert ct_eq(bob_pub.clone(), bob_pub_exp)
+
+    let shared_alice: Vec<u8> = must_x25519_shared_secret(alice_priv, bob_pub)
+    let shared_bob: Vec<u8> = must_x25519_shared_secret(bob_priv, alice_pub)
+    assert ct_eq(shared_alice.clone(), shared_exp)
+    assert ct_eq(shared_bob, shared_exp)
+}
+
+test "x25519 rejects all-zero and low-order points fail-closed" {
+    let priv_k: Vec<u8> = x25519_from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let zero_pt: Vec<u8> = x25519_repeat_byte(0u8, 32u64)
+    assert expect_x25519_shared_err(priv_k.clone(), zero_pt, X25519Error.LowOrderPoint)
+
+    let one_pt: Vec<u8> = x25519_from_hex("0100000000000000000000000000000000000000000000000000000000000000")
+    assert expect_x25519_shared_err(priv_k, one_pt, X25519Error.LowOrderPoint)
+}
+
+test "x25519 rejects invalid scalar and point lengths" {
+    let short_buf: Vec<u8> = x25519_repeat_byte(1u8, 31u64)
+    let long_buf: Vec<u8> = x25519_repeat_byte(1u8, 33u64)
+    let ok_buf: Vec<u8> = x25519_repeat_byte(9u8, 32u64)
+
+    assert expect_x25519_scalar_err(short_buf, ok_buf.clone(), X25519Error.InvalidScalarLength)
+    assert expect_x25519_scalar_err(long_buf, ok_buf.clone(), X25519Error.InvalidScalarLength)
+    assert expect_x25519_scalar_err(ok_buf.clone(), x25519_repeat_byte(2u8, 16u64), X25519Error.InvalidPointLength)
+    assert expect_x25519_scalar_err(ok_buf, x25519_repeat_byte(2u8, 33u64), X25519Error.InvalidPointLength)
+}
+
+test "pbt x25519 dh commutativity" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let a: Vec<u8> = x25519_tape_bytes32(mut tape)
+    let b: Vec<u8> = x25519_tape_bytes32(mut tape)
+    let pub_a: Vec<u8> = must_x25519_public_key(a.clone())
+    let pub_b: Vec<u8> = must_x25519_public_key(b.clone())
+    let s1: Vec<u8> = must_x25519_shared_secret(a, pub_b)
+    let s2: Vec<u8> = must_x25519_shared_secret(b, pub_a)
+    assert s1.len() == 32u64
+    assert s2.len() == 32u64
+    assert ct_eq(s1, s2)
+}
+
+test "pbt x25519 32-byte output length and clamping invariance" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let k1: Vec<u8> = x25519_tape_bytes32(mut tape)
+    let k2: Vec<u8> = k1.clone()
+    let low_flip: u8 = tape.pick(8u64).to_u8()
+    k2[0u64] = k2[0u64] ^ low_flip
+    k2[31u64] = k2[31u64] ^ 0x80u8
+    k2[31u64] = k2[31u64] ^ 0x40u8
+
+    let p1: Vec<u8> = must_x25519_public_key(k1)
+    let p2: Vec<u8> = must_x25519_public_key(k2)
+    assert p1.len() == 32u64
+    assert p2.len() == 32u64
+    assert ct_eq(p1, p2)
+}

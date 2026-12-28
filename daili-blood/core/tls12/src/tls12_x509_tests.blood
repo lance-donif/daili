@@ -1,0 +1,502 @@
+namespace daili_tls12
+
+priv fn x509_hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        assert false
+        0u8
+    }
+}
+
+priv fn x509_from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    assert (s.len() % 2u64) == 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi: u8 = x509_hex_val(s.byte(i))
+        let lo: u8 = x509_hex_val(s.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn x509_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn x509_dummy_summary() -> ParsedCertSummary {
+    ParsedCertSummary {
+        tbs_der: []
+        sig_alg_oid: []
+        signature_bytes: []
+        subject_cn: ""
+        san_dns_names: []
+        not_before_utc: ""
+        not_after_utc: ""
+    }
+}
+
+priv fn x509_empty_tlv() -> DerTlv {
+    DerTlv {
+        tag: 0u8
+        value: []
+        total_len: 0u64
+    }
+}
+
+priv fn expect_der_err(bytes: Vec<u8>, offset: u64, expected: X509Error) -> bool {
+    let got: X509Error = X509Error.InvalidCertificate
+    let failed: bool = false
+    let parsed: DerTlv = parse_der_tlv(bytes, offset) catch {
+        X509Error.TruncatedDer => {
+            got = X509Error.TruncatedDer
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.InvalidTag => {
+            got = X509Error.InvalidTag
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.InvalidLength => {
+            got = X509Error.InvalidLength
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.NonCanonicalLength => {
+            got = X509Error.NonCanonicalLength
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.InvalidCertificate => {
+            got = X509Error.InvalidCertificate
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.HostnameMismatch => {
+            got = X509Error.HostnameMismatch
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.ExpiredCertificate => {
+            got = X509Error.ExpiredCertificate
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.NotYetValid => {
+            got = X509Error.NotYetValid
+            failed = true
+            x509_empty_tlv()
+        }
+        X509Error.MissingSanAndCn => {
+            got = X509Error.MissingSanAndCn
+            failed = true
+            x509_empty_tlv()
+        }
+    }
+    if failed {
+        got == expected
+    } else {
+        assert parsed.total_len == parsed.total_len
+        false
+    }
+}
+
+priv fn expect_parse_cert_err(cert_der: Vec<u8>, expected: X509Error) -> bool {
+    let got: X509Error = X509Error.InvalidCertificate
+    let failed: bool = false
+    let summary: ParsedCertSummary = parse_x509_der(cert_der) catch {
+        X509Error.TruncatedDer => {
+            got = X509Error.TruncatedDer
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.InvalidTag => {
+            got = X509Error.InvalidTag
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.InvalidLength => {
+            got = X509Error.InvalidLength
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.NonCanonicalLength => {
+            got = X509Error.NonCanonicalLength
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.InvalidCertificate => {
+            got = X509Error.InvalidCertificate
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.HostnameMismatch => {
+            got = X509Error.HostnameMismatch
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.ExpiredCertificate => {
+            got = X509Error.ExpiredCertificate
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.NotYetValid => {
+            got = X509Error.NotYetValid
+            failed = true
+            x509_dummy_summary()
+        }
+        X509Error.MissingSanAndCn => {
+            got = X509Error.MissingSanAndCn
+            failed = true
+            x509_dummy_summary()
+        }
+    }
+    if failed {
+        got == expected
+    } else {
+        assert summary.subject_cn.len() == summary.subject_cn.len()
+        false
+    }
+}
+
+priv fn expect_verify_host_err(cert: ParsedCertSummary, host: str, expected: X509Error) -> bool {
+    let got: X509Error = X509Error.InvalidCertificate
+    let failed: bool = false
+    let ok: bool = verify_cert_hostname(cert, host) catch {
+        X509Error.TruncatedDer => {
+            got = X509Error.TruncatedDer
+            failed = true
+            false
+        }
+        X509Error.InvalidTag => {
+            got = X509Error.InvalidTag
+            failed = true
+            false
+        }
+        X509Error.InvalidLength => {
+            got = X509Error.InvalidLength
+            failed = true
+            false
+        }
+        X509Error.NonCanonicalLength => {
+            got = X509Error.NonCanonicalLength
+            failed = true
+            false
+        }
+        X509Error.InvalidCertificate => {
+            got = X509Error.InvalidCertificate
+            failed = true
+            false
+        }
+        X509Error.HostnameMismatch => {
+            got = X509Error.HostnameMismatch
+            failed = true
+            false
+        }
+        X509Error.ExpiredCertificate => {
+            got = X509Error.ExpiredCertificate
+            failed = true
+            false
+        }
+        X509Error.NotYetValid => {
+            got = X509Error.NotYetValid
+            failed = true
+            false
+        }
+        X509Error.MissingSanAndCn => {
+            got = X509Error.MissingSanAndCn
+            failed = true
+            false
+        }
+    }
+    if failed {
+        got == expected
+    } else {
+        assert ok
+        false
+    }
+}
+
+priv fn must_parse_cert(cert_der: Vec<u8>) -> ParsedCertSummary {
+    parse_x509_der(cert_der) catch {
+        X509Error.TruncatedDer => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.InvalidTag => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.InvalidLength => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.NonCanonicalLength => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.InvalidCertificate => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.HostnameMismatch => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.ExpiredCertificate => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.NotYetValid => {
+            assert false
+            x509_dummy_summary()
+        }
+        X509Error.MissingSanAndCn => {
+            assert false
+            x509_dummy_summary()
+        }
+    }
+}
+
+priv fn must_verify_host(cert: ParsedCertSummary, host: str) -> bool {
+    verify_cert_hostname(cert, host) catch {
+        X509Error.TruncatedDer => {
+            assert false
+            false
+        }
+        X509Error.InvalidTag => {
+            assert false
+            false
+        }
+        X509Error.InvalidLength => {
+            assert false
+            false
+        }
+        X509Error.NonCanonicalLength => {
+            assert false
+            false
+        }
+        X509Error.InvalidCertificate => {
+            assert false
+            false
+        }
+        X509Error.HostnameMismatch => {
+            assert false
+            false
+        }
+        X509Error.ExpiredCertificate => {
+            assert false
+            false
+        }
+        X509Error.NotYetValid => {
+            assert false
+            false
+        }
+        X509Error.MissingSanAndCn => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn cert_san_and_cn_der() -> Vec<u8> {
+    // Generated via Python: CN="legacy.example.com", SAN=["api.example.com", "*.sub.example.com"]
+    x509_from_hex("3081ce3081b5a003020102020101300d06092a864886f70d01010b050030123110300e06035504030c0754657374204341301e170d3236303130313030303030305a170d3330313233313233353935395a301d311b301906035504030c126c65676163792e6578616d706c652e636f6d3016300d06092a864886f70d01010b050003050001020304a331302f302d0603551d1104263024820f6170692e6578616d706c652e636f6d82112a2e7375622e6578616d706c652e636f6d300d06092a864886f70d01010b0500030500aabbccdd")
+}
+
+priv fn cert_cn_only_der() -> Vec<u8> {
+    // Generated via Python: CN="only-cn.example.com", no SAN extension
+    x509_from_hex("30819c308183a003020102020101300d06092a864886f70d01010b050030123110300e06035504030c0754657374204341301e170d3236303130313030303030305a170d3330313233313233353935395a301e311c301a06035504030c136f6e6c792d636e2e6578616d706c652e636f6d3016300d06092a864886f70d01010b050003050001020304300d06092a864886f70d01010b0500030500aabbccdd")
+}
+
+priv fn cert_no_san_no_cn_gen_der() -> Vec<u8> {
+    // Generated via Python: no SAN, no CN, GeneralizedTime validity
+    x509_from_hex("3081813069a003020102020101300d06092a864886f70d01010b050030123110300e06035504030c07546573742043413022180f32303235303130313030303030305a180f32303530313233313233353935395a30003016300d06092a864886f70d01010b050003050001020304300d06092a864886f70d01010b0500030500aabbccdd")
+}
+
+test "der tlv rejects non-canonical, indefinite, and truncated encodings" {
+    // Indefinite length 0x80
+    assert expect_der_err(x509_from_hex("30800000"), 0u64, X509Error.InvalidLength)
+    // Non-canonical long form for length 1 (must use short form 0x01)
+    assert expect_der_err(x509_from_hex("048101aa"), 0u64, X509Error.NonCanonicalLength)
+    // Non-canonical leading zero in long-form length
+    assert expect_der_err(x509_from_hex("04820080"), 0u64, X509Error.NonCanonicalLength)
+    // Truncated length/value
+    assert expect_der_err(x509_from_hex("30"), 0u64, X509Error.TruncatedDer)
+    assert expect_der_err(x509_from_hex("0405aabb"), 0u64, X509Error.TruncatedDer)
+    assert expect_der_err(x509_from_hex("048201"), 0u64, X509Error.TruncatedDer)
+    // Out-of-bounds offset
+    assert expect_der_err(x509_from_hex("0401aa"), 10u64, X509Error.TruncatedDer)
+}
+
+test "x509 parses valid cert with SAN and CN, rejects CN fallback when SAN exists" {
+    let cert: ParsedCertSummary = must_parse_cert(cert_san_and_cn_der())
+    assert x509_str_eq(cert.subject_cn.clone(), "legacy.example.com")
+    assert x509_str_eq(cert.not_before_utc.clone(), "260101000000Z")
+    assert x509_str_eq(cert.not_after_utc.clone(), "301231235959Z")
+    assert cert.san_dns_names.len() == 2u64
+    assert x509_str_eq(cert.san_dns_names[0u64].clone(), "api.example.com")
+    assert x509_str_eq(cert.san_dns_names[1u64].clone(), "*.sub.example.com")
+    assert cert.signature_bytes.len() == 4u64
+    assert cert.sig_alg_oid.len() == 9u64
+
+    // Exact and wildcard SAN matches (case-insensitive)
+    assert must_verify_host(cert.clone(), "API.EXAMPLE.COM")
+    assert must_verify_host(cert.clone(), "node1.sub.example.com")
+    // Must NOT match apex or extra subdomain depth
+    assert expect_verify_host_err(cert.clone(), "sub.example.com", X509Error.HostnameMismatch)
+    assert expect_verify_host_err(cert.clone(), "a.b.sub.example.com", X509Error.HostnameMismatch)
+    // Must NOT fall back to CN when SAN extension is present
+    assert expect_verify_host_err(cert, "legacy.example.com", X509Error.HostnameMismatch)
+}
+
+test "x509 falls back to CN when SAN absent and fails when both missing" {
+    let cn_cert: ParsedCertSummary = must_parse_cert(cert_cn_only_der())
+    assert cn_cert.san_dns_names.len() == 0u64
+    assert must_verify_host(cn_cert.clone(), "only-cn.example.com")
+    assert expect_verify_host_err(cn_cert, "other.example.com", X509Error.HostnameMismatch)
+
+    let empty_cert: ParsedCertSummary = must_parse_cert(cert_no_san_no_cn_gen_der())
+    assert x509_str_eq(empty_cert.not_before_utc.clone(), "20250101000000Z")
+    assert x509_str_eq(empty_cert.not_after_utc.clone(), "20501231235959Z")
+    assert expect_verify_host_err(empty_cert, "example.com", X509Error.MissingSanAndCn)
+}
+
+test "x509 rejects truncated certificate DER" {
+    let full: Vec<u8> = cert_san_and_cn_der()
+    let cut: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < full.len() - 1u64 {
+        cut.push(full[i])
+        i += 1u64
+    }
+    assert expect_parse_cert_err(cut, X509Error.TruncatedDer)
+    assert expect_parse_cert_err([], X509Error.TruncatedDer)
+    // Trailing garbage byte
+    let trailing: Vec<u8> = full.clone()
+    trailing.push(0x00u8)
+    assert expect_parse_cert_err(trailing, X509Error.InvalidCertificate)
+}
+
+test "rfc6125 hostname and wildcard rules" {
+    assert match_dns_hostname("example.com", "EXAMPLE.COM")
+    assert match_dns_hostname("*.example.com", "a.example.com")
+    assert match_dns_hostname("*.EXAMPLE.com", "Sub1.example.COM")
+
+    assert !match_dns_hostname("*.example.com", "example.com")
+    assert !match_dns_hostname("*.example.com", "a.b.example.com")
+    assert !match_dns_hostname("*.com", "example.com")
+    assert !match_dns_hostname("*a.example.com", "ba.example.com")
+    assert !match_dns_hostname("a*.example.com", "ab.example.com")
+    assert !match_dns_hostname("*.*.example.com", "a.b.example.com")
+    assert !match_dns_hostname("foo.*.example.com", "foo.bar.example.com")
+    assert !match_dns_hostname("example..com", "example..com")
+    assert !match_dns_hostname(".example.com", ".example.com")
+    assert !match_dns_hostname("example.com.", "example.com.")
+    assert !match_dns_hostname("", "")
+}
+
+priv fn make_label_from_tape(mut tape: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < len {
+        let idx: u64 = tape.pick(26u64)
+        out.push((97u64 + idx).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_bytes(mut dst: Vec<u8>, src: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+test "pbt match_dns_hostname rejects multi-level and single-label wildcards" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let tld_len: u64 = 2u64 + tape.pick(5u64)
+    let dom_len: u64 = 1u64 + tape.pick(8u64)
+    let sub1_len: u64 = 1u64 + tape.pick(6u64)
+    let sub2_len: u64 = 1u64 + tape.pick(6u64)
+
+    let tld: Vec<u8> = make_label_from_tape(mut tape, tld_len)
+    let dom: Vec<u8> = make_label_from_tape(mut tape, dom_len)
+    let sub1: Vec<u8> = make_label_from_tape(mut tape, sub1_len)
+    let sub2: Vec<u8> = make_label_from_tape(mut tape, sub2_len)
+
+    // Single-label wildcard: "*.<tld>" must never match "<dom>.<tld>"
+    let single_pat_b: Vec<u8> = [42u8, 46u8]
+    push_bytes(mut single_pat_b, tld.clone())
+    let single_host_b: Vec<u8> = dom.clone()
+    single_host_b.push(46u8)
+    push_bytes(mut single_host_b, tld.clone())
+    let single_pat: str = single_pat_b.to_str() catch { std.Malformed { .. } => "" }
+    let single_host: str = single_host_b.to_str() catch { std.Malformed { .. } => "" }
+    assert !match_dns_hostname(single_pat, single_host)
+
+    // Multi-level wildcard: "*.*.<dom>.<tld>" must never match "<sub1>.<sub2>.<dom>.<tld>"
+    let multi_pat_b: Vec<u8> = [42u8, 46u8, 42u8, 46u8]
+    push_bytes(mut multi_pat_b, dom.clone())
+    multi_pat_b.push(46u8)
+    push_bytes(mut multi_pat_b, tld.clone())
+
+    let multi_host_b: Vec<u8> = sub1
+    multi_host_b.push(46u8)
+    push_bytes(mut multi_host_b, sub2)
+    multi_host_b.push(46u8)
+    push_bytes(mut multi_host_b, dom)
+    multi_host_b.push(46u8)
+    push_bytes(mut multi_host_b, tld)
+
+    let multi_pat: str = multi_pat_b.to_str() catch { std.Malformed { .. } => "" }
+    let multi_host: str = multi_host_b.to_str() catch { std.Malformed { .. } => "" }
+    assert !match_dns_hostname(multi_pat, multi_host)
+}
+
+test "pbt parse_der_tlv never panics on out-of-bounds or arbitrary buffers" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let buf_len: u64 = tape.pick(24u64)
+    let buf: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < buf_len {
+        buf.push(tape.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let offset: u64 = tape.pick(40u64)
+    let res: DerTlv = parse_der_tlv(buf.clone(), offset) catch {
+        X509Error.TruncatedDer => x509_empty_tlv()
+        X509Error.InvalidTag => x509_empty_tlv()
+        X509Error.InvalidLength => x509_empty_tlv()
+        X509Error.NonCanonicalLength => x509_empty_tlv()
+        X509Error.InvalidCertificate => x509_empty_tlv()
+        X509Error.HostnameMismatch => x509_empty_tlv()
+        X509Error.ExpiredCertificate => x509_empty_tlv()
+        X509Error.NotYetValid => x509_empty_tlv()
+        X509Error.MissingSanAndCn => x509_empty_tlv()
+    }
+    if offset >= buf_len {
+        assert res.total_len == 0u64
+    } else if res.total_len > 0u64 {
+        assert offset + res.total_len <= buf_len
+    }
+}

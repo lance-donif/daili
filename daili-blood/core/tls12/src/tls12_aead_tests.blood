@@ -1,0 +1,292 @@
+namespace daili_tls12
+
+priv fn aead_hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        assert false
+        0u8
+    }
+}
+
+priv fn aead_from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    assert (s.len() % 2u64) == 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi: u8 = aead_hex_val(s.byte(i))
+        let lo: u8 = aead_hex_val(s.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn aead_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn aead_range_bytes(start: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < count {
+        let v: u64 = (start.to_u64() + i) % 256u64
+        out.push(v.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn must_chacha20_block(key: Vec<u8>, counter: u32, nonce: Vec<u8>) -> Vec<u8> {
+    chacha20_block(key, counter, nonce) catch {
+        AeadError.InvalidKeyLength => {
+            assert false
+            []
+        }
+        AeadError.InvalidNonceLength => {
+            assert false
+            []
+        }
+        AeadError.InvalidTagLength => {
+            assert false
+            []
+        }
+        AeadError.AuthFailed => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn must_poly1305_mac(key32: Vec<u8>, msg: Vec<u8>) -> Vec<u8> {
+    poly1305_mac(key32, msg) catch {
+        AeadError.InvalidKeyLength => {
+            assert false
+            []
+        }
+        AeadError.InvalidNonceLength => {
+            assert false
+            []
+        }
+        AeadError.InvalidTagLength => {
+            assert false
+            []
+        }
+        AeadError.AuthFailed => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn must_aead_seal(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    plaintext: Vec<u8>
+) -> (Vec<u8>, Vec<u8>) {
+    aead_chacha20_poly1305_seal(key32, nonce12, aad, plaintext) catch {
+        AeadError.InvalidKeyLength => {
+            assert false
+            ([], [])
+        }
+        AeadError.InvalidNonceLength => {
+            assert false
+            ([], [])
+        }
+        AeadError.InvalidTagLength => {
+            assert false
+            ([], [])
+        }
+        AeadError.AuthFailed => {
+            assert false
+            ([], [])
+        }
+    }
+}
+
+priv fn must_aead_open(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    ciphertext: Vec<u8>,
+    tag16: Vec<u8>
+) -> Vec<u8> {
+    aead_chacha20_poly1305_open(key32, nonce12, aad, ciphertext, tag16) catch {
+        AeadError.InvalidKeyLength => {
+            assert false
+            []
+        }
+        AeadError.InvalidNonceLength => {
+            assert false
+            []
+        }
+        AeadError.InvalidTagLength => {
+            assert false
+            []
+        }
+        AeadError.AuthFailed => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn expect_auth_failed(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    ciphertext: Vec<u8>,
+    tag16: Vec<u8>
+) -> bool {
+    let ok: bool = false
+    let empty: Vec<u8> = []
+    let out: Vec<u8> = aead_chacha20_poly1305_open(key32, nonce12, aad, ciphertext, tag16) catch {
+        AeadError.InvalidKeyLength => {
+            ok = false
+            empty.clone()
+        }
+        AeadError.InvalidNonceLength => {
+            ok = false
+            empty.clone()
+        }
+        AeadError.InvalidTagLength => {
+            ok = false
+            empty.clone()
+        }
+        AeadError.AuthFailed => {
+            ok = true
+            empty.clone()
+        }
+    }
+    ok && out.len() == 0u64
+}
+
+test "rfc 8439 2.3.2 chacha20 block kat" {
+    let key: Vec<u8> = aead_range_bytes(0u8, 32u64)
+    let nonce: Vec<u8> = aead_from_hex("000000090000004a00000000")
+    let got: Vec<u8> = must_chacha20_block(key, 1u32, nonce)
+    let expected: Vec<u8> = aead_from_hex(
+        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+    )
+    assert got.len() == 64u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 8439 2.5.2 poly1305 mac kat" {
+    let key: Vec<u8> = aead_from_hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    let msg: Vec<u8> = aead_str_bytes("Cryptographic Forum Research Group")
+    let got: Vec<u8> = must_poly1305_mac(key, msg)
+    let expected: Vec<u8> = aead_from_hex("a8061dc1305136c6c22b8baf0c0127a9")
+    assert got.len() == 16u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 8439 2.8.2 aead chacha20-poly1305 seal and open kat" {
+    let key: Vec<u8> = aead_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce: Vec<u8> = aead_from_hex("070000004041424344454647")
+    let aad: Vec<u8> = aead_from_hex("50515253c0c1c2c3c4c5c6c7")
+    let plaintext: Vec<u8> = aead_str_bytes(
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    )
+    let expected_ct: Vec<u8> = aead_from_hex(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+    )
+    let expected_tag: Vec<u8> = aead_from_hex("1ae10b594f09e26a7e902ecbd0600691")
+
+    let pair: (Vec<u8>, Vec<u8>) = must_aead_seal(key.clone(), nonce.clone(), aad.clone(), plaintext.clone())
+    let ct: Vec<u8> = pair.0
+    let tag: Vec<u8> = pair.1
+    assert ct.len() == 114u64
+    assert tag.len() == 16u64
+    assert ct_eq(ct.clone(), expected_ct)
+    assert ct_eq(tag.clone(), expected_tag)
+
+    let opened: Vec<u8> = must_aead_open(key, nonce, aad, ct, tag)
+    assert ct_eq(opened, plaintext)
+}
+
+test "aead chacha20-poly1305 fail-closed on tampered ct, tag, and aad" {
+    let key: Vec<u8> = aead_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce: Vec<u8> = aead_from_hex("070000004041424344454647")
+    let aad: Vec<u8> = aead_from_hex("50515253c0c1c2c3c4c5c6c7")
+    let plaintext: Vec<u8> = aead_str_bytes("fail closed verification payload")
+
+    let pair: (Vec<u8>, Vec<u8>) = must_aead_seal(key.clone(), nonce.clone(), aad.clone(), plaintext)
+    let ct: Vec<u8> = pair.0
+    let tag: Vec<u8> = pair.1
+
+    let bad_ct: Vec<u8> = ct.clone()
+    bad_ct[0u64] = bad_ct[0u64] ^ 0x01u8
+    assert expect_auth_failed(key.clone(), nonce.clone(), aad.clone(), bad_ct, tag.clone())
+
+    let bad_tag: Vec<u8> = tag.clone()
+    bad_tag[15u64] = bad_tag[15u64] ^ 0x80u8
+    assert expect_auth_failed(key.clone(), nonce.clone(), aad.clone(), ct.clone(), bad_tag)
+
+    let bad_aad: Vec<u8> = aad.clone()
+    bad_aad[3u64] = bad_aad[3u64] ^ 0x04u8
+    assert expect_auth_failed(key, nonce, bad_aad, ct, tag)
+}
+
+test "pbt aead chacha20-poly1305 seal open roundtrip" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let key: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let nonce: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), 12u64)
+    let aad_len: u64 = tape.pick(64u64)
+    let pt_len: u64 = tape.pick(192u64)
+    let aad: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), aad_len)
+    let plaintext: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), pt_len)
+
+    let pair: (Vec<u8>, Vec<u8>) = must_aead_seal(key.clone(), nonce.clone(), aad.clone(), plaintext.clone())
+    let ct: Vec<u8> = pair.0
+    let tag: Vec<u8> = pair.1
+    assert ct.len() == pt_len
+    assert tag.len() == 16u64
+
+    let opened: Vec<u8> = must_aead_open(key, nonce, aad, ct, tag)
+    assert ct_eq(opened, plaintext)
+}
+
+test "pbt aead chacha20-poly1305 single-bit tamper always rejected" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let key: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let nonce: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), 12u64)
+    let aad_len: u64 = 1u64 + tape.pick(48u64)
+    let pt_len: u64 = 1u64 + tape.pick(128u64)
+    let aad: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), aad_len)
+    let plaintext: Vec<u8> = aead_range_bytes(tape.pick(256u64).to_u8(), pt_len)
+
+    let pair: (Vec<u8>, Vec<u8>) = must_aead_seal(key.clone(), nonce.clone(), aad.clone(), plaintext)
+    let ct: Vec<u8> = pair.0
+    let tag: Vec<u8> = pair.1
+
+    let target: u64 = tape.pick(3u64)
+    let flip_bit: u8 = (1u64 << tape.pick(8u64)).to_u8()
+    if target == 0u64 {
+        let idx: u64 = tape.pick(pt_len)
+        let bad_ct: Vec<u8> = ct.clone()
+        bad_ct[idx] = bad_ct[idx] ^ flip_bit
+        assert expect_auth_failed(key, nonce, aad, bad_ct, tag)
+    } else if target == 1u64 {
+        let idx: u64 = tape.pick(16u64)
+        let bad_tag: Vec<u8> = tag.clone()
+        bad_tag[idx] = bad_tag[idx] ^ flip_bit
+        assert expect_auth_failed(key, nonce, aad, ct, bad_tag)
+    } else {
+        let idx: u64 = tape.pick(aad_len)
+        let bad_aad: Vec<u8> = aad.clone()
+        bad_aad[idx] = bad_aad[idx] ^ flip_bit
+        assert expect_auth_failed(key, nonce, bad_aad, ct, tag)
+    }
+}

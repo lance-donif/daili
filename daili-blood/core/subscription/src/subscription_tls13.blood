@@ -1,0 +1,88 @@
+namespace daili_subscription
+
+// HTTPS/TLS 1.3 subscription fetch path backed by Blood's official `http` package.
+//
+// At runtime under `http.Client.Host` (which bundles `std.sys.Host`, `std.tasks.PoolTasks`,
+// `http.DnsLookup`, and `http.Client.Live`), requests are executed over `pkg/tls` (RFC 8446
+// TLS 1.3) using the system trust store. Unit tests inject `http.Client.Stub(.empty())` via
+// `fetch_subscription_tls13_with_client`.
+
+priv fn map_http_client_error(err: http.ClientError) -> FetchError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.InvalidUrl { .. } => FetchError.InvalidUrl,
+            http.RequestError.InvalidHeader { .. } => FetchError.BadHeader,
+            http.RequestError.Insecure => FetchError.UnsupportedScheme,
+            http.RequestError.PrivateAddress { .. } => FetchError.UnsupportedHost,
+            http.RequestError.Downgrade { .. } => FetchError.TlsUnavailable,
+            http.RequestError.BadRedirect { .. } => FetchError.BadHeader,
+            http.RequestError.TooManyRedirects { .. } => FetchError.RecvFailed,
+            http.RequestError.Connect { .. } => FetchError.ConnectFailed,
+            http.RequestError.Dns { .. } => FetchError.ConnectFailed,
+            http.RequestError.Tls { .. } => FetchError.TlsUnavailable,
+            http.RequestError.Timeout { .. } => FetchError.RecvFailed,
+            http.RequestError.Cancelled => FetchError.RecvFailed,
+            http.RequestError.Transport { .. } => FetchError.RecvFailed,
+            http.RequestError.BodyRead { .. } => FetchError.RecvFailed,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => FetchError.HttpStatus { status: status.to_u64() },
+            http.ResponseError.BodyTooLarge { .. } => FetchError.TooLarge,
+            http.ResponseError.Decode { detail } => FetchError.ParseFailed { detail: detail.clone() },
+            http.ResponseError.Malformed { detail } => FetchError.ParseFailed { detail: detail.clone() },
+        },
+    }
+}
+
+pub fn fetch_subscription_tls13_with_client(url: str, timeout_ms: u64, max_bytes: u64) -> str needs { http.Client } fails { FetchError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail FetchError.EmptyUrl
+    }
+    if !sub_starts_with_ci(trimmed.clone(), "https://") {
+        fail FetchError.UnsupportedScheme
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req = http.ClientRequest.get(trimmed)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_bytes)
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail map_http_client_error(err),
+    }
+    if !resp.is_ok() {
+        fail FetchError.HttpStatus { status: resp.status.to_u64() }
+    }
+    let body = try {
+        resp.text()?
+    } catch {
+        err => fail map_http_client_error(err),
+    }
+    if body.is_empty() {
+        fail FetchError.EmptyBody
+    }
+    body
+}
+
+// Note: Blood 0.0.25 forbids providing `http.Client.Host` outside `main` or `test` because
+// it bundles `std.sys.Host` ("only a program root grants it"). This helper layers
+// `http.DnsLookup` + `http.Client.Live` over the caller-granted host services.
+pub fn fetch_subscription_tls13(url: str, opts: FetchOptions) -> str needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { FetchError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_subscription_tls13_with_client(url, opts.timeout_ms, opts.max_bytes)?
+    }
+}

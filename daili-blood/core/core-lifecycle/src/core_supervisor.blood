@@ -289,39 +289,93 @@ pub fn supervise_bounded(plan: CoreLaunchPlan, policy: SupervisorPolicy, max_spa
             stop = true
         } else {
             let started_ns = std.perf.now_ns()
+            let launch_err = ""
+            let fatal_launch = false
             let child_opt: Option<std.sys.IoChild> = try {
                 .Some(spawn_core(plan.clone())?)
             } catch {
-                CoreLaunchError.SpawnFailed => .None,
-                CoreLaunchError.EmptyBinaryPath => .None,
-                CoreLaunchError.DisallowedBinary => .None,
-                CoreLaunchError.InvalidConfigPath => .None,
-                CoreLaunchError.WaitFailed => .None,
-            }
-            let exit: CoreExit = match child_opt {
-                .Some(child) => wait_core(child) catch {
-                    CoreLaunchError.WaitFailed => CoreExit { code: -1i32, signal: 0i32 },
-                    CoreLaunchError.EmptyBinaryPath => CoreExit { code: -1i32, signal: 0i32 },
-                    CoreLaunchError.DisallowedBinary => CoreExit { code: -1i32, signal: 0i32 },
-                    CoreLaunchError.InvalidConfigPath => CoreExit { code: -1i32, signal: 0i32 },
-                    CoreLaunchError.SpawnFailed => CoreExit { code: -1i32, signal: 0i32 },
-                },
-                .None => CoreExit { code: -1i32, signal: 0i32 },
-            }
-            let ran_ms = (std.perf.now_ns() - started_ns) / 1_000_000u64
-            last_exit = exit
-            let decision = decide_after_exit(state.clone(), exit, ran_ms, policy.clone(), false)
-            state = apply_decision(state.clone(), exit, decision)
-            spawns = spawns + 1
-            match decision {
-                .Restart { delay_ms } => {
-                    if spawns < limit {
-                        total_backoff = total_backoff + delay_ms
-                        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
-                    }
+                CoreLaunchError.SpawnFailed => {
+                    launch_err = "spawn_failed"
+                    .None
                 }
-                _ => {
-                    stop = true
+                CoreLaunchError.EmptyBinaryPath => {
+                    launch_err = "empty_binary_path"
+                    fatal_launch = true
+                    .None
+                }
+                CoreLaunchError.DisallowedBinary => {
+                    launch_err = "disallowed_binary"
+                    fatal_launch = true
+                    .None
+                }
+                CoreLaunchError.InvalidConfigPath => {
+                    launch_err = "invalid_config_path"
+                    fatal_launch = true
+                    .None
+                }
+                CoreLaunchError.WaitFailed => {
+                    launch_err = "wait_failed"
+                    .None
+                }
+            }
+            if fatal_launch {
+                match child_opt {
+                    .Some(child) => {
+                        let _ = terminate_core(child)
+                    }
+                    .None => {}
+                }
+                last_exit = CoreExit { code: -1i32, signal: 0i32 }
+                state = CoreState { backend: .Stopped, health: .Failed, restart_count: state.restart_count, last_error: launch_err, binary_name: state.binary_name.clone() }
+                spawns = spawns + 1
+                stop = true
+            } else {
+                let exit: CoreExit = match child_opt {
+                    .Some(child) => wait_core(child) catch {
+                        CoreLaunchError.WaitFailed => {
+                            launch_err = "wait_failed"
+                            CoreExit { code: -1i32, signal: 0i32 }
+                        }
+                        CoreLaunchError.EmptyBinaryPath => {
+                            launch_err = "empty_binary_path"
+                            CoreExit { code: -1i32, signal: 0i32 }
+                        }
+                        CoreLaunchError.DisallowedBinary => {
+                            launch_err = "disallowed_binary"
+                            CoreExit { code: -1i32, signal: 0i32 }
+                        }
+                        CoreLaunchError.InvalidConfigPath => {
+                            launch_err = "invalid_config_path"
+                            CoreExit { code: -1i32, signal: 0i32 }
+                        }
+                        CoreLaunchError.SpawnFailed => {
+                            launch_err = "spawn_failed"
+                            CoreExit { code: -1i32, signal: 0i32 }
+                        }
+                    },
+                    .None => CoreExit { code: -1i32, signal: 0i32 },
+                }
+                let ran_ms = (std.perf.now_ns() - started_ns) / 1_000_000u64
+                last_exit = exit
+                let decision = decide_after_exit(state.clone(), exit, ran_ms, policy.clone(), false)
+                state = apply_decision(state.clone(), exit, decision)
+                if launch_err.len() > 0u64 {
+                    state = CoreState { backend: state.backend, health: state.health, restart_count: state.restart_count, last_error: launch_err, binary_name: state.binary_name.clone() }
+                }
+                spawns = spawns + 1
+                match decision {
+                    RestartDecision.Restart { delay_ms } => {
+                        if spawns < limit {
+                            total_backoff = total_backoff + delay_ms
+                            std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+                        }
+                    }
+                    RestartDecision.GiveUp => {
+                        stop = true
+                    }
+                    RestartDecision.Stopped => {
+                        stop = true
+                    }
                 }
             }
         }

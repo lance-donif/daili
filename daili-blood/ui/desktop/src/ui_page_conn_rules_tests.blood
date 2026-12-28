@@ -1,0 +1,186 @@
+namespace daili_desktop
+
+// Tests for `ui_page_conn_rules.blood` covering honest capability gating,
+// pause / show closed / close all controls, rule type filtering & stats,
+// and headless `ui.Scene` rendering.
+
+@derive(Eq, Show)
+struct ConnectionsSceneState {
+    slice: ConnectionsSlice,
+    caps: UiCapabilities,
+}
+
+fn draw_conn_scene(state: ConnectionsSceneState, mut v: ui.View<ConnectionsMsg>) {
+    draw_connections_page(
+        state.slice.clone(),
+        state.caps,
+        ui.Theme.dark(),
+        ui.tokens.Theme.Dark,
+        mut v,
+    )
+}
+
+fn update_conn_scene(
+    mut state: ConnectionsSceneState,
+    move msg: ConnectionsMsg,
+    move cmds: ui.Cmds<ConnectionsMsg>,
+) -> ui.Cmds<ConnectionsMsg> {
+    let _ = apply_connections_msg(mut state.slice, msg)
+    move cmds
+}
+
+@derive(Eq, Show)
+struct RulesSceneState {
+    slice: RulesSlice,
+    caps: UiCapabilities,
+}
+
+fn draw_rules_scene(state: RulesSceneState, mut v: ui.View<RulesMsg>) {
+    draw_rules_page(
+        state.slice.clone(),
+        state.caps,
+        ui.Theme.dark(),
+        ui.tokens.Theme.Dark,
+        mut v,
+    )
+}
+
+fn update_rules_scene(
+    mut state: RulesSceneState,
+    move msg: RulesMsg,
+    move cmds: ui.Cmds<RulesMsg>,
+) -> ui.Cmds<RulesMsg> {
+    let _ = apply_rules_msg(mut state.slice, msg)
+    move cmds
+}
+
+fn ready_connections_caps() -> UiCapabilities {
+    let caps = default_ui_capabilities()
+    UiCapabilities {
+        windows_shell_available: caps.windows_shell_available,
+        core_lifecycle_ipc_ready: caps.core_lifecycle_ipc_ready,
+        proxy_delay_ipc_ready: caps.proxy_delay_ipc_ready,
+        proxy_chain_ipc_ready: caps.proxy_chain_ipc_ready,
+        connections_ipc_ready: true,
+        rules_ipc_ready: caps.rules_ipc_ready,
+        traffic_ipc_ready: caps.traffic_ipc_ready,
+    }
+}
+
+fn ready_rules_caps() -> UiCapabilities {
+    let caps = default_ui_capabilities()
+    UiCapabilities {
+        windows_shell_available: caps.windows_shell_available,
+        core_lifecycle_ipc_ready: caps.core_lifecycle_ipc_ready,
+        proxy_delay_ipc_ready: caps.proxy_delay_ipc_ready,
+        proxy_chain_ipc_ready: caps.proxy_chain_ipc_ready,
+        connections_ipc_ready: caps.connections_ipc_ready,
+        rules_ipc_ready: true,
+        traffic_ipc_ready: caps.traffic_ipc_ready,
+    }
+}
+
+test "connections page gates cleanly when connections_ipc_ready is false" {
+    let st = ConnectionsSceneState {
+        slice: new_connections_slice(),
+        caps: default_ui_capabilities(),
+    }
+    let scene = ui.Scene.open<ConnectionsMsg>(64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_conn_scene)
+
+    assert !st.caps.connections_ipc_ready
+    assert st.slice.items.len() == 0u64
+    assert count_active_connections(st.slice.clone()) == 0u64
+    assert count_closed_connections(st.slice.clone()) == 0u64
+}
+
+test "connections page ui.Scene toggles pause, show closed, and close all" {
+    let slice = new_connections_slice()
+    let _ = apply_connections_msg(mut slice, .PushConnection {
+        conn: ConnectionSummary {
+            id: "c1", host: "example.com", network: "tcp", rule: "MATCH",
+            up_bytes: 120u64, down_bytes: 480u64, closed: false,
+        },
+    })
+    let _ = apply_connections_msg(mut slice, .PushConnection {
+        conn: ConnectionSummary {
+            id: "c2", host: "closed.example", network: "udp", rule: "DOMAIN-SUFFIX",
+            up_bytes: 10u64, down_bytes: 20u64, closed: true,
+        },
+    })
+
+    let st = ConnectionsSceneState {
+        slice: slice,
+        caps: ready_connections_caps(),
+    }
+    let scene = ui.Scene.open<ConnectionsMsg>(128, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_conn_scene)
+
+    let pause_btn = ui.key("connections_page").child("conn_controls").child("conn_control_bar").child("btn_toggle_pause")
+    scene.input_with(mut st, .Activate { id: pause_btn }, draw_conn_scene, update_conn_scene)
+    assert st.slice.paused
+
+    let closed_btn = ui.key("connections_page").child("conn_controls").child("conn_control_bar").child("btn_toggle_closed")
+    scene.input_with(mut st, .Activate { id: closed_btn }, draw_conn_scene, update_conn_scene)
+    assert !st.slice.show_closed
+    assert conn_matches_filter(st.slice.items[0].clone(), st.slice.show_closed, "")
+    assert !conn_matches_filter(st.slice.items[1].clone(), st.slice.show_closed, "")
+
+    let close_all_btn = ui.key("connections_page").child("conn_controls").child("conn_control_bar").child("btn_close_all")
+    scene.input_with(mut st, .Activate { id: close_all_btn }, draw_conn_scene, update_conn_scene)
+    assert count_active_connections(st.slice.clone()) == 0u64
+    assert count_closed_connections(st.slice.clone()) == 2u64
+}
+
+test "rules page gates cleanly when rules_ipc_ready is false" {
+    let st = RulesSceneState {
+        slice: new_rules_slice(),
+        caps: default_ui_capabilities(),
+    }
+    let scene = ui.Scene.open<RulesMsg>(64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_rules_scene)
+
+    assert !st.caps.rules_ipc_ready
+    assert st.slice.items.len() == 0u64
+    assert count_matching_rules(st.slice.clone()) == 0u64
+}
+
+test "rules page ui.Scene filters by rule type and tracks stats" {
+    let slice = new_rules_slice()
+    let _ = apply_rules_msg(mut slice, .SetRules {
+        items: [
+            RuleSummary { rule_type: "DOMAIN-SUFFIX", payload: "google.com", proxy: "PROXY" },
+            RuleSummary { rule_type: "DOMAIN", payload: "api.example.com", proxy: "PROXY" },
+            RuleSummary { rule_type: "IP-CIDR", payload: "192.168.0.0/16", proxy: "DIRECT" },
+            RuleSummary { rule_type: "MATCH", payload: "", proxy: "PROXY" },
+        ],
+    })
+    let _ = apply_rules_msg(mut slice, .SetProviderCount { count: 2u64 })
+
+    let st = RulesSceneState {
+        slice: slice,
+        caps: ready_rules_caps(),
+    }
+    let scene = ui.Scene.open<RulesMsg>(128, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_rules_scene)
+
+    assert count_matching_rules(st.slice.clone()) == 4u64
+    assert st.slice.provider_count == 2u64
+
+    let ip_btn = ui.key("rules_page").child("rules_toolbar").child("rules_type_filters").child("filter_ip-cidr")
+    scene.input_with(mut st, .Activate { id: ip_btn }, draw_rules_scene, update_rules_scene)
+    assert st.slice.type_filter == "IP-CIDR"
+    assert count_matching_rules(st.slice.clone()) == 1u64
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_rules_scene)
+    let all_btn = ui.key("rules_page").child("rules_toolbar").child("rules_type_filters").child("filter_all")
+    scene.input_with(mut st, .Activate { id: all_btn }, draw_rules_scene, update_rules_scene)
+    assert st.slice.type_filter == ""
+    assert count_matching_rules(st.slice.clone()) == 4u64
+}

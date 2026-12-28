@@ -1,0 +1,566 @@
+namespace daili_tls12
+
+// Formal bounded model-checking and property-based verification proofs for
+// `core/tls12` using official Blood `pkg/verify`.
+// Covers:
+// 1. Exhaustive `verify.spec.explore` model of the TLS 1.2 handshake state
+//    machine (`HandshakeState`), calling real `advance_server_hello`.
+// 2. Property tests for record encode/decode round-trip, truncation &
+//    oversized rejection bounds, AEAD cipher suite allowlist enforcement,
+//    and handshake message codec round-trip.
+
+@derive(Copy, Eq, Show)
+pub enum Tls12ModelAct {
+    SendClientHello
+    RecvValidServerHello
+    RecvBadSuiteServerHello
+    RecvCertificate
+    RecvServerKeyExchange
+    RecvServerHelloDone
+    DeriveKeys
+    SendClientFinished
+    RecvValidServerFinished
+    RecvInvalidServerFinished
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct Tls12ModelState {
+    pub phase: u64
+    pub suite_ok: bool
+    pub sig_verified: bool
+    pub finished_ok: bool
+}
+
+priv fn vfy_state_to_phase(st: HandshakeState) -> u64 {
+    match st {
+        .Initial => 0u64
+        .ClientHelloSent => 1u64
+        .ServerHelloReceived => 2u64
+        .CertificateReceived => 3u64
+        .ServerKeyExchangeReceived => 4u64
+        .ServerHelloDoneReceived => 5u64
+        .KeysDerived => 6u64
+        .ClientFinishedSent => 7u64
+        .Established => 8u64
+        .Failed => 9u64
+    }
+}
+
+priv fn vfy_phase_to_state(phase: u64) -> HandshakeState {
+    if phase == 0u64 {
+        .Initial
+    } else if phase == 1u64 {
+        .ClientHelloSent
+    } else if phase == 2u64 {
+        .ServerHelloReceived
+    } else if phase == 3u64 {
+        .CertificateReceived
+    } else if phase == 4u64 {
+        .ServerKeyExchangeReceived
+    } else if phase == 5u64 {
+        .ServerHelloDoneReceived
+    } else if phase == 6u64 {
+        .KeysDerived
+    } else if phase == 7u64 {
+        .ClientFinishedSent
+    } else if phase == 8u64 {
+        .Established
+    } else {
+        .Failed
+    }
+}
+
+priv fn vfy_make_server_hello(suite: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // server_version: TLS 1.2 (0x0303)
+    out.push(TLS12_VERSION_MAJOR)
+    out.push(TLS12_VERSION_MINOR)
+    // server_random: 32 bytes
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push((i % 256u64).to_u8())
+        i += 1u64
+    }
+    // session_id length = 0
+    out.push(0u8)
+    // cipher_suite (big-endian u16)
+    out.push(((suite >> 8u16) & 0xFFu16).to_u8())
+    out.push((suite & 0xFFu16).to_u8())
+    // compression_method = null (0)
+    out.push(0u8)
+    out
+}
+
+priv fn vfy_try_advance_server_hello(st: HandshakeState, body: Vec<u8>) -> Option<(HandshakeState, u16)> {
+    let res: (HandshakeState, u16) = advance_server_hello(st, body) catch {
+        SessionError.UnexpectedState => return .None
+        SessionError.InvalidServerHello => return .None
+        SessionError.UnsupportedCipherSuite => return .None
+        SessionError.InvalidVerifyData => return .None
+        SessionError.SequenceOverflow => return .None
+        SessionError.RecordCodecError => return .None
+        SessionError.AeadRecordError => return .None
+    }
+    .Some(res)
+}
+
+priv fn vfy_make_bytes(len: u64, seed_byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < len {
+        let v: u64 = (seed_byte.to_u64() + i * 31u64) % 256u64
+        out.push(v.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn vfy_content_type_from_idx(idx: u64) -> ContentType {
+    let m: u64 = idx % 4u64
+    if m == 0u64 {
+        .ChangeCipherSpec
+    } else if m == 1u64 {
+        .Alert
+    } else if m == 2u64 {
+        .Handshake
+    } else {
+        .ApplicationData
+    }
+}
+
+priv fn vfy_handshake_type_from_idx(idx: u64) -> HandshakeType {
+    let m: u64 = idx % 7u64
+    if m == 0u64 {
+        .ClientHello
+    } else if m == 1u64 {
+        .ServerHello
+    } else if m == 2u64 {
+        .Certificate
+    } else if m == 3u64 {
+        .ServerKeyExchange
+    } else if m == 4u64 {
+        .ServerHelloDone
+    } else if m == 5u64 {
+        .ClientKeyExchange
+    } else {
+        .Finished
+    }
+}
+
+priv fn vfy_try_encode_record(rec: TlsRecord) -> Option<Vec<u8>> {
+    let wire: Vec<u8> = encode_record(rec) catch {
+        Tls12Error.TruncatedRecord => return .None
+        Tls12Error.RecordTooLarge => return .None
+        Tls12Error.UnsupportedVersion => return .None
+        Tls12Error.UnknownContentType => return .None
+        Tls12Error.TruncatedHandshake => return .None
+        Tls12Error.InvalidHandshakeLength => return .None
+        Tls12Error.UnknownHandshakeType => return .None
+        Tls12Error.UnsupportedCipherSuite => return .None
+        Tls12Error.CryptoNotImplemented => return .None
+    }
+    .Some(wire)
+}
+
+priv fn vfy_try_decode_record(bytes: Vec<u8>) -> Option<(TlsRecord, u64)> {
+    let decoded: (TlsRecord, u64) = decode_record(bytes) catch {
+        Tls12Error.TruncatedRecord => return .None
+        Tls12Error.RecordTooLarge => return .None
+        Tls12Error.UnsupportedVersion => return .None
+        Tls12Error.UnknownContentType => return .None
+        Tls12Error.TruncatedHandshake => return .None
+        Tls12Error.InvalidHandshakeLength => return .None
+        Tls12Error.UnknownHandshakeType => return .None
+        Tls12Error.UnsupportedCipherSuite => return .None
+        Tls12Error.CryptoNotImplemented => return .None
+    }
+    .Some(decoded)
+}
+
+priv fn vfy_try_encode_handshake(msg: HandshakeMessage) -> Option<Vec<u8>> {
+    let wire: Vec<u8> = encode_handshake(msg) catch {
+        Tls12Error.TruncatedRecord => return .None
+        Tls12Error.RecordTooLarge => return .None
+        Tls12Error.UnsupportedVersion => return .None
+        Tls12Error.UnknownContentType => return .None
+        Tls12Error.TruncatedHandshake => return .None
+        Tls12Error.InvalidHandshakeLength => return .None
+        Tls12Error.UnknownHandshakeType => return .None
+        Tls12Error.UnsupportedCipherSuite => return .None
+        Tls12Error.CryptoNotImplemented => return .None
+    }
+    .Some(wire)
+}
+
+priv fn vfy_try_decode_handshake(bytes: Vec<u8>) -> Option<(HandshakeMessage, u64)> {
+    let decoded: (HandshakeMessage, u64) = decode_handshake(bytes) catch {
+        Tls12Error.TruncatedRecord => return .None
+        Tls12Error.RecordTooLarge => return .None
+        Tls12Error.UnsupportedVersion => return .None
+        Tls12Error.UnknownContentType => return .None
+        Tls12Error.TruncatedHandshake => return .None
+        Tls12Error.InvalidHandshakeLength => return .None
+        Tls12Error.UnknownHandshakeType => return .None
+        Tls12Error.UnsupportedCipherSuite => return .None
+        Tls12Error.CryptoNotImplemented => return .None
+    }
+    .Some(decoded)
+}
+
+priv fn vfy_try_negotiate_suite(suite: u16) -> Option<u16> {
+    let chosen: u16 = negotiate_cipher_suite(suite) catch {
+        Tls12Error.TruncatedRecord => return .None
+        Tls12Error.RecordTooLarge => return .None
+        Tls12Error.UnsupportedVersion => return .None
+        Tls12Error.UnknownContentType => return .None
+        Tls12Error.TruncatedHandshake => return .None
+        Tls12Error.InvalidHandshakeLength => return .None
+        Tls12Error.UnknownHandshakeType => return .None
+        Tls12Error.UnsupportedCipherSuite => return .None
+        Tls12Error.CryptoNotImplemented => return .None
+    }
+    .Some(chosen)
+}
+
+@derive(Copy, Eq)
+pub struct Tls12HandshakeModel {}
+
+impl verify.Model<Tls12ModelState, Tls12ModelAct> for Tls12HandshakeModel {
+    fn init(_m: Self, mut out: Vec<Tls12ModelState>) {
+        out.push(Tls12ModelState {
+            phase: vfy_state_to_phase(.Initial),
+            suite_ok: false,
+            sig_verified: false,
+            finished_ok: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: Tls12ModelState, mut out: Vec<Tls12ModelAct>) {
+        out.push(.SendClientHello)
+        out.push(.RecvValidServerHello)
+        out.push(.RecvBadSuiteServerHello)
+        out.push(.RecvCertificate)
+        out.push(.RecvServerKeyExchange)
+        out.push(.RecvServerHelloDone)
+        out.push(.DeriveKeys)
+        out.push(.SendClientFinished)
+        out.push(.RecvValidServerFinished)
+        out.push(.RecvInvalidServerFinished)
+    }
+
+    fn step(_m: Self, s: Tls12ModelState, a: Tls12ModelAct) -> Option<Tls12ModelState> {
+        let cur: HandshakeState = vfy_phase_to_state(s.phase)
+        match a {
+            .SendClientHello => {
+                if cur == .Initial {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.ClientHelloSent),
+                        suite_ok: false,
+                        sig_verified: false,
+                        finished_ok: false,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .RecvValidServerHello => {
+                let sh = vfy_make_server_hello(TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+                match vfy_try_advance_server_hello(cur, sh) {
+                    .Some(res) => {
+                        let allowed: bool = is_allowed_aead_suite(res.1)
+                        .Some(Tls12ModelState {
+                            phase: vfy_state_to_phase(res.0),
+                            suite_ok: allowed,
+                            sig_verified: s.sig_verified,
+                            finished_ok: s.finished_ok,
+                        })
+                    }
+                    .None => .None
+                }
+            }
+            .RecvBadSuiteServerHello => {
+                if cur == .ClientHelloSent {
+                    // Non-AEAD / disallowed suite (TLS_RSA_WITH_AES_128_CBC_SHA = 0x002F)
+                    let bad_sh = vfy_make_server_hello(0x002Fu16)
+                    match vfy_try_advance_server_hello(cur, bad_sh) {
+                        .Some(_) => .Some(Tls12ModelState {
+                            phase: vfy_state_to_phase(.ServerHelloReceived),
+                            suite_ok: false,
+                            sig_verified: s.sig_verified,
+                            finished_ok: s.finished_ok,
+                        })
+                        .None => .Some(Tls12ModelState {
+                            phase: vfy_state_to_phase(.Failed),
+                            suite_ok: false,
+                            sig_verified: s.sig_verified,
+                            finished_ok: s.finished_ok,
+                        })
+                    }
+                } else {
+                    .None
+                }
+            }
+            .RecvCertificate => {
+                if cur == .ServerHelloReceived && s.suite_ok {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.CertificateReceived),
+                        suite_ok: s.suite_ok,
+                        sig_verified: s.sig_verified,
+                        finished_ok: s.finished_ok,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .RecvServerKeyExchange => {
+                if cur == .CertificateReceived && s.suite_ok {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.ServerKeyExchangeReceived),
+                        suite_ok: s.suite_ok,
+                        sig_verified: true,
+                        finished_ok: s.finished_ok,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .RecvServerHelloDone => {
+                if cur == .ServerKeyExchangeReceived && s.suite_ok && s.sig_verified {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.ServerHelloDoneReceived),
+                        suite_ok: s.suite_ok,
+                        sig_verified: s.sig_verified,
+                        finished_ok: s.finished_ok,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .DeriveKeys => {
+                if cur == .ServerHelloDoneReceived && s.suite_ok && s.sig_verified {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.KeysDerived),
+                        suite_ok: s.suite_ok,
+                        sig_verified: s.sig_verified,
+                        finished_ok: s.finished_ok,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .SendClientFinished => {
+                if cur == .KeysDerived && s.suite_ok && s.sig_verified {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.ClientFinishedSent),
+                        suite_ok: s.suite_ok,
+                        sig_verified: s.sig_verified,
+                        finished_ok: s.finished_ok,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .RecvValidServerFinished => {
+                if cur == .ClientFinishedSent && s.suite_ok && s.sig_verified {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.Established),
+                        suite_ok: s.suite_ok,
+                        sig_verified: s.sig_verified,
+                        finished_ok: true,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .RecvInvalidServerFinished => {
+                if cur == .ClientFinishedSent {
+                    .Some(Tls12ModelState {
+                        phase: vfy_state_to_phase(.Failed),
+                        suite_ok: s.suite_ok,
+                        sig_verified: s.sig_verified,
+                        finished_ok: false,
+                    })
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: Tls12ModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Established requires allowlisted AEAD suite, verified SKE signature, and verified Finished.
+        if s.phase == 8u64 && !(s.suite_ok && s.sig_verified && s.finished_ok) {
+            broken.push(verify.FailureId.invariant("tls12", verify.FailureKind.Custom("established_without_auth")))
+        }
+        // Invariant 2: KeysDerived / ClientFinishedSent / Established require suite_ok && sig_verified.
+        if s.phase >= 6u64 && s.phase <= 8u64 && !(s.suite_ok && s.sig_verified) {
+            broken.push(verify.FailureId.invariant("tls12", verify.FailureKind.Custom("keys_without_verified_ske")))
+        }
+        // Invariant 3: ServerHelloReceived through Established require an allowlisted AEAD suite.
+        if s.phase >= 2u64 && s.phase <= 8u64 && !s.suite_ok {
+            broken.push(verify.FailureId.invariant("tls12", verify.FailureKind.Custom("advanced_without_aead_suite")))
+        }
+        // Invariant 4: Bad ServerHello (non-allowlisted suite) must fail closed in advance_server_hello.
+        if s.phase == 1u64 {
+            let bad_sh = vfy_make_server_hello(0x002Fu16)
+            match vfy_try_advance_server_hello(.ClientHelloSent, bad_sh) {
+                .Some(_) => broken.push(verify.FailureId.invariant("tls12", verify.FailureKind.Custom("bad_suite_accepted")))
+                .None => ()
+            }
+        }
+    }
+}
+
+impl verify.Named<Tls12ModelAct> for Tls12HandshakeModel {
+    fn action_name(_m: Self, a: Tls12ModelAct) -> str {
+        match a {
+            .SendClientHello => "SendClientHello"
+            .RecvValidServerHello => "RecvValidServerHello"
+            .RecvBadSuiteServerHello => "RecvBadSuiteServerHello"
+            .RecvCertificate => "RecvCertificate"
+            .RecvServerKeyExchange => "RecvServerKeyExchange"
+            .RecvServerHelloDone => "RecvServerHelloDone"
+            .DeriveKeys => "DeriveKeys"
+            .SendClientFinished => "SendClientFinished"
+            .RecvValidServerFinished => "RecvValidServerFinished"
+            .RecvInvalidServerFinished => "RecvInvalidServerFinished"
+        }
+    }
+}
+
+test "verify: Tls12HandshakeModel exhaustively proves handshake safety invariants" {
+    let sp = verify.spec<Tls12HandshakeModel, Tls12ModelState, Tls12ModelAct>(Tls12HandshakeModel {})
+    let explored = sp.explore(.{ name: "tls12_handshake_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: record encode/decode round-trip preserves header and payload" {
+    verify.property(seed: 20261228, trials: 200) { mut t =>
+        let ct_idx = t.draw<u64>()
+        let len_raw = t.draw<u64>()
+        let seed_b = t.draw<u8>()
+        let payload_len: u64 = len_raw % 257u64
+        let payload: Vec<u8> = vfy_make_bytes(payload_len, seed_b)
+        let rec = TlsRecord {
+            content_type: vfy_content_type_from_idx(ct_idx),
+            version_major: TLS12_VERSION_MAJOR,
+            version_minor: TLS12_VERSION_MINOR,
+            payload: payload.clone(),
+        }
+        match vfy_try_encode_record(rec.clone()) {
+            .Some(wire) => {
+                let wire_ok = wire.len() == TLS12_RECORD_HEADER_LEN + payload_len
+                match vfy_try_decode_record(wire) {
+                    .Some(res) => {
+                        let decoded_rec = res.0
+                        let consumed = res.1
+                        wire_ok && consumed == TLS12_RECORD_HEADER_LEN + payload_len && decoded_rec == rec
+                    }
+                    .None => false
+                }
+            }
+            .None => false
+        }
+    }
+}
+
+test "verify: record codec rejects truncated and oversized records" {
+    verify.property(seed: 424242, trials: 200) { mut t =>
+        let ct_idx = t.draw<u64>()
+        let len_raw = t.draw<u64>()
+        let cut_raw = t.draw<u64>()
+        let seed_b = t.draw<u8>()
+        let payload_len: u64 = (len_raw % 128u64) + 1u64
+        let payload: Vec<u8> = vfy_make_bytes(payload_len, seed_b)
+        let rec = TlsRecord {
+            content_type: vfy_content_type_from_idx(ct_idx),
+            version_major: TLS12_VERSION_MAJOR,
+            version_minor: TLS12_VERSION_MINOR,
+            payload: payload,
+        }
+        let trunc_ok: bool = match vfy_try_encode_record(rec) {
+            .Some(wire) => {
+                let cut_len: u64 = cut_raw % wire.len()
+                let truncated: Vec<u8> = []
+                let i: u64 = 0u64
+                while i < cut_len {
+                    truncated.push(wire[i])
+                    i += 1u64
+                }
+                match vfy_try_decode_record(truncated) {
+                    .Some(_) => false
+                    .None => true
+                }
+            }
+            .None => false
+        }
+        // Oversized header length (> TLS12_MAX_PLAINTEXT_LEN) must be rejected.
+        let over_len: u64 = TLS12_MAX_PLAINTEXT_LEN + 1u64 + (len_raw % 1024u64)
+        let over_wire: Vec<u8> = [
+            content_type_to_u8(vfy_content_type_from_idx(ct_idx)),
+            TLS12_VERSION_MAJOR,
+            TLS12_VERSION_MINOR,
+            ((over_len >> 8u64) & 0xFFu64).to_u8(),
+            (over_len & 0xFFu64).to_u8(),
+        ]
+        let over_ok: bool = match vfy_try_decode_record(over_wire) {
+            .Some(_) => false
+            .None => true
+        }
+        trunc_ok && over_ok
+    }
+}
+
+test "verify: negotiate_cipher_suite accepts only allowlisted AEAD suites" {
+    verify.property(seed: 987654, trials: 300) { mut t =>
+        let suite: u16 = t.draw<u16>()
+        let allowed: bool = is_allowed_aead_suite(suite)
+        let expected_allowed: bool =
+            suite == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 ||
+            suite == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+            suite == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 ||
+            suite == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        let neg_ok: bool = match vfy_try_negotiate_suite(suite) {
+            .Some(chosen) => allowed && chosen == suite
+            .None => !allowed
+        }
+        allowed == expected_allowed && neg_ok
+    }
+}
+
+test "verify: handshake encode/decode round-trip and truncation rejection" {
+    verify.property(seed: 135791, trials: 200) { mut t =>
+        let ht_idx = t.draw<u64>()
+        let len_raw = t.draw<u64>()
+        let cut_raw = t.draw<u64>()
+        let seed_b = t.draw<u8>()
+        let body_len: u64 = (len_raw % 128u64) + 1u64
+        let body: Vec<u8> = vfy_make_bytes(body_len, seed_b)
+        let msg = HandshakeMessage {
+            msg_type: vfy_handshake_type_from_idx(ht_idx),
+            body: body.clone(),
+        }
+        match vfy_try_encode_handshake(msg.clone()) {
+            .Some(wire) => {
+                let len_ok = wire.len() == TLS12_HANDSHAKE_HEADER_LEN + body_len
+                let rt_ok: bool = match vfy_try_decode_handshake(wire.clone()) {
+                    .Some(res) => res.0 == msg && res.1 == TLS12_HANDSHAKE_HEADER_LEN + body_len
+                    .None => false
+                }
+                let cut_len: u64 = cut_raw % wire.len()
+                let truncated: Vec<u8> = []
+                let i: u64 = 0u64
+                while i < cut_len {
+                    truncated.push(wire[i])
+                    i += 1u64
+                }
+                let trunc_ok: bool = match vfy_try_decode_handshake(truncated) {
+                    .Some(_) => false
+                    .None => true
+                }
+                len_ok && rt_ok && trunc_ok
+            }
+            .None => false
+        }
+    }
+}

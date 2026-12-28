@@ -26,6 +26,7 @@ Usage:
 """
 
 import argparse
+from collections import deque
 import pathlib
 import re
 import sys
@@ -121,7 +122,7 @@ SRC_TAURI_DOMAINS = [
         ("src_re", r"std\.json\.encode|yaml\.|daili_enhance_engine", "no YAML/JSON bridge into the script engine in src"),
     ]),
     ("platform/win32", 0, 0, "platform/win32", [
-        ("ffi_used_min", 1, "no Win32 FFI symbol bound and used in src"),
+        ("ffi_all_bound", True, "not all declared Win32 FFI symbols are bound in src"),
         ("windows_link", True, "no Windows import libraries linked in package.blood"),
     ]),
     ("ui/desktop", 0, 0, "ui/desktop", [
@@ -203,6 +204,11 @@ def parse_manifest(text):
     return info
 
 
+def is_test_source(src_dir, f):
+    rel_parts = f.relative_to(src_dir).parts
+    return f.name.endswith("_tests.blood") or f.stem == "tests" or "tests" in rel_parts
+
+
 def collect_package(rel):
     d = DAILI_BLOOD / rel
     manifest_path = d / "package.blood"
@@ -212,15 +218,17 @@ def collect_package(rel):
     src_dir = d / "src"
     files = sorted(src_dir.rglob("*.blood")) if src_dir.is_dir() else []
     prod_text = []
+    prod_file_entries = []
     test_text = []
     prod_files = 0
     for f in files:
         txt = f.read_text(encoding="utf-8", errors="replace")
-        if f.name.endswith("_tests.blood") or f.stem == "tests":
+        if is_test_source(src_dir, f):
             test_text.append(txt)
         else:
             prod_files += 1
             prod_text.append(txt)
+            prod_file_entries.append((f.relative_to(DAILI_BLOOD).as_posix(), txt))
     prod = "\n".join(prod_text)
     all_text = prod + "\n" + "\n".join(test_text)
     namespaces = re.findall(r"^\s*namespace\s+([A-Za-z0-9_]+)", prod, re.M)
@@ -235,6 +243,7 @@ def collect_package(rel):
         "win_libs": manifest["win_libs"],
         "src_files": len(files),
         "prod_files": prod_files,
+        "prod_file_entries": prod_file_entries,
         "loc": sum(len(t.splitlines()) for t in prod_text + test_text),
         "pub_fns": len(re.findall(r"^\s*pub\s+fn\s+", prod, re.M)),
         "pub_types": len(re.findall(r"^\s*pub\s+(?:struct|enum|const|type)\s+", prod, re.M)),
@@ -244,6 +253,217 @@ def collect_package(rel):
         "namespaces": namespaces,
         "extern_bound": set(re.findall(r'=\s*"([A-Za-z0-9_@?]+)"', prod)),
         "external_refs": 0,
+        "bfs_reachable": 0,
+        "bfs_total_pub": 0,
+    }
+
+
+def _strip_comments_and_strings(text):
+    """Remove // and /* */ comments and non-interpolated string text, keeping ${...}."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        if c == '"':
+            i += 1
+            out.append(" ")
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    i += 1
+                    out.append(" ")
+                    break
+                if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                    i += 2
+                    depth = 1
+                    out.append(" ")
+                    while i < n and depth > 0:
+                        if text[i] == "{":
+                            depth += 1
+                        elif text[i] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                i += 1
+                                break
+                        out.append(text[i])
+                        i += 1
+                    out.append(" ")
+                    continue
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_brace(text, open_pos):
+    depth = 0
+    for i in range(open_pos, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _extract_fn_definitions(clean_text):
+    """Extract top-level (pub/priv)? fn bodies, skipping extern service declarations."""
+    defs = []
+    pos = 0
+    n = len(clean_text)
+    fn_re = re.compile(r"^[ \t]*(pub\s+|priv\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", re.M)
+    for m in fn_re.finditer(clean_text):
+        if m.start() < pos:
+            continue
+        is_pub = bool(m.group(1) and m.group(1).strip() == "pub")
+        name = m.group(2)
+        # Advance past parameter list (...)
+        paren_depth = 0
+        i = m.end() - 1
+        while i < n:
+            if clean_text[i] == "(":
+                paren_depth += 1
+            elif clean_text[i] == ")":
+                paren_depth -= 1
+                if paren_depth == 0:
+                    i += 1
+                    break
+            i += 1
+        # Advance to function body `{`, skipping `needs { ... }` and `fails { ... }`
+        body_open = -1
+        while i < n:
+            ch = clean_text[i]
+            if ch == "\n" and i > 0:
+                # If a top-level declaration has no body (e.g. extern), bail on `=`
+                pass
+            if ch == "=":
+                # extern binding or signature without body
+                break
+            if ch == "{":
+                prefix = clean_text[max(0, i - 16):i]
+                prev_word = re.findall(r"([A-Za-z0-9_]+)\s*$", prefix)
+                if prev_word and prev_word[-1] in ("needs", "fails"):
+                    close_meta = _find_matching_brace(clean_text, i)
+                    if close_meta == -1:
+                        break
+                    i = close_meta + 1
+                    continue
+                body_open = i
+                break
+            i += 1
+        if body_open == -1:
+            continue
+        body_close = _find_matching_brace(clean_text, body_open)
+        if body_close == -1:
+            continue
+        defs.append((name, is_pub, clean_text[body_open + 1:body_close]))
+        pos = body_close + 1
+    return defs
+
+
+def build_symbol_bfs_reachability(index):
+    """Build symbol-level call graph from production sources and run BFS from main()."""
+    sym_table = {}  # (ns, fn_name) -> {pkg, file, is_pub, body}
+    for rel, info in index.items():
+        if not info.get("present"):
+            continue
+        for file_rel, raw_txt in info.get("prod_file_entries", []):
+            ns_match = re.search(r"^\s*namespace\s+([A-Za-z0-9_]+)", raw_txt, re.M)
+            if not ns_match:
+                continue
+            ns = ns_match.group(1)
+            clean = _strip_comments_and_strings(raw_txt)
+            for fn_name, is_pub, body in _extract_fn_definitions(clean):
+                sym_table[(ns, fn_name)] = {
+                    "pkg": rel,
+                    "file": file_rel,
+                    "is_pub": is_pub,
+                    "body": body,
+                }
+
+    qual_call_re = re.compile(r"\b([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*\(")
+    unqual_call_re = re.compile(r"(?<![.\w])([A-Za-z0-9_]+)\s*\(")
+    call_graph = {sym: set() for sym in sym_table}
+    for (ns, fn_name), meta in sym_table.items():
+        body = meta["body"]
+        for m in qual_call_re.finditer(body):
+            target = (m.group(1), m.group(2))
+            if target in sym_table:
+                call_graph[(ns, fn_name)].add(target)
+        for m in unqual_call_re.finditer(body):
+            target = (ns, m.group(1))
+            if target in sym_table and target != (ns, fn_name):
+                call_graph[(ns, fn_name)].add(target)
+
+    # Production entry roots: main() in non-test files.
+    roots = sorted(sym for sym in sym_table if sym[1] == "main")
+    reachable = set()
+    q = deque(roots)
+    while q:
+        cur = q.popleft()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        for nxt in call_graph.get(cur, ()):
+            if nxt not in reachable:
+                q.append(nxt)
+
+    # Populate per-package BFS counts (pub fn level).
+    for rel, info in index.items():
+        if not info.get("present"):
+            continue
+        pkg_pubs = [sym for sym, meta in sym_table.items() if meta["pkg"] == rel and meta["is_pub"]]
+        info["bfs_total_pub"] = len(pkg_pubs)
+        info["bfs_reachable"] = sum(1 for sym in pkg_pubs if sym in reachable)
+
+    # Build per-file reachability summary.
+    file_stats = {}
+    for sym, meta in sym_table.items():
+        if not meta["is_pub"]:
+            continue
+        f_rel = meta["file"]
+        st = file_stats.setdefault(f_rel, {"total_pub": 0, "reachable_pub": 0, "unreachable_fns": []})
+        st["total_pub"] += 1
+        if sym in reachable:
+            st["reachable_pub"] += 1
+        else:
+            st["unreachable_fns"].append(sym[1])
+
+    orphan_files = sorted(
+        (f_rel, st["total_pub"])
+        for f_rel, st in file_stats.items()
+        if st["total_pub"] > 0 and st["reachable_pub"] == 0
+    )
+    return {
+        "roots": [f"{ns}.{fn} ({sym_table[(ns, fn)]['file']})" for ns, fn in roots],
+        "total_syms": len(sym_table),
+        "reachable_syms": len(reachable),
+        "total_pub": sum(1 for m in sym_table.values() if m["is_pub"]),
+        "reachable_pub": sum(1 for s, m in sym_table.items() if m["is_pub"] and s in reachable),
+        "file_stats": file_stats,
+        "orphan_files": orphan_files,
     }
 
 
@@ -271,7 +491,48 @@ def build_index():
             if hits:
                 info["external_refs"] += hits
                 info["external_callers"].append(other_rel)
-    return members, index
+    bfs_report = build_symbol_bfs_reachability(index)
+    return members, index, bfs_report
+
+
+def _strip_comments(text):
+    """Remove // and /* */ comments while preserving string literals intact."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        if c == '"':
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = text[i]
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if ch == '"':
+                    break
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def run_probe(info, probe):
@@ -285,7 +546,7 @@ def run_probe(info, probe):
     elif kind == "caps_all":
         ok = all(c in info["caps"] for c in arg)
     elif kind == "src_re":
-        ok = re.search(arg, info["prod"], re.I | re.M) is not None
+        ok = re.search(arg, _strip_comments(info["prod"]), re.I | re.M) is not None
     elif kind == "tests_min":
         ok = info["tests"] >= arg
     elif kind == "external_refs_min":
@@ -293,6 +554,12 @@ def run_probe(info, probe):
     elif kind == "ffi_used_min":
         used = [s for s in info["ffi_symbols"] if s in info["extern_bound"]]
         ok = len(used) >= arg
+    elif kind == "ffi_all_bound":
+        total = len(info["ffi_symbols"])
+        used = [s for s in info["ffi_symbols"] if s in info["extern_bound"]]
+        ok = (total > 0 and len(used) == total) if arg else True
+        if not ok and total > 0:
+            note = f"{total - len(used)}/{total} Win32 FFI symbols unbound in src (ffi_used={len(used)}/{total})"
     elif kind == "windows_link":
         ok = bool(info["win_libs"]) == bool(arg)
     else:
@@ -319,6 +586,8 @@ def classify(info):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--strict-parity", action="store_true", help="Exit 1 if any crate/domain package has parity gaps")
+    parser.add_argument("--require-complete", action="store_true", help="Alias for --strict-parity: exit 1 if any gap or orphan production file remains")
+    parser.add_argument("--purity-only", action="store_true", help="Check purity only and exit 0 when purity passes even if parity gaps remain")
     args = parser.parse_args()
 
     violations = scan_purity()
@@ -332,7 +601,7 @@ def main():
         wf_note = "workflows checked" if wf.is_dir() else "no .github/workflows directory"
         print(f"PASS: 0 forbidden dirs, 0 .rs/.ts/.js/.css files, 0 terminal-token hits; {wf_note}")
 
-    members, index = build_index()
+    members, index, bfs_report = build_index()
     print(f"\n=== 2. BLOOD WORKSPACE ===\nMembers in daili-blood/workspace.blood: {len(members)}")
     missing_members = [m for m in members if not index.get(m, {}).get("present")]
     if missing_members:
@@ -342,6 +611,8 @@ def main():
     untracked = [r for r, i in index.items() if i.get("present") and not i.get("in_workspace")]
     if untracked:
         print("  packages on disk not listed in workspace.blood: " + ", ".join(untracked))
+
+    incomplete_items = []
 
     def report_group(title, rows):
         print(f"\n=== {title} ===")
@@ -372,7 +643,8 @@ def main():
             facts = (
                 f"caps={info.get('caps', [])} deps={len(info.get('deps', []))} "
                 f"pub={info.get('pub_fns', 0)} tests={info.get('tests', 0)} "
-                f"xcallers={info.get('external_refs', 0)}"
+                f"xcallers={info.get('external_refs', 0)} "
+                f"bfs_reachable={info.get('bfs_reachable', 0)}/{info.get('bfs_total_pub', 0)}"
             )
             if info.get("present") and info.get("win_libs"):
                 used = sum(1 for s in info["ffi_symbols"] if s in info["extern_bound"])
@@ -382,6 +654,7 @@ def main():
                 print(f"               GAP: {p}")
             if problems:
                 gap_entries += 1
+                incomplete_items.append({"target": label, "pkg": rel, "gaps": problems})
         return total, gap_entries
 
     total_c, gaps_c = report_group(
@@ -393,17 +666,36 @@ def main():
         [(str(domain), rel, probes) for domain, _uf, _ul, rel, probes in SRC_TAURI_DOMAINS],
     )
 
+    print("\n=== 5. SYMBOL-LEVEL BFS REACHABILITY (from production main()) ===")
+    print("  entry roots: " + ", ".join(bfs_report["roots"]))
+    print(
+        f"  reachable pub fn: {bfs_report['reachable_pub']}/{bfs_report['total_pub']} "
+        f"(all fn: {bfs_report['reachable_syms']}/{bfs_report['total_syms']})"
+    )
+    print(f"  orphan production files ({len(bfs_report['orphan_files'])}/{len(bfs_report['file_stats'])} files with 0 reachable pub fn):")
+    for f_rel, total_p in bfs_report["orphan_files"]:
+        print(f"    - {f_rel} (bfs_reachable=0/{total_p})")
+
+    is_incomplete = bool(gaps_c > 0 or gaps_d > 0 or missing_members or bfs_report["orphan_files"])
+    gate_state = "INCOMPLETE" if is_incomplete else "COMPLETE"
     print(
         f"\nSUMMARY: purity={'PASS' if not violations else 'FAIL'}, "
+        f"GATE={gate_state}, "
         f"workspace_members={len(members)}, "
-        f"crates_with_gaps={gaps_c}/{total_c}, domains_with_gaps={gaps_d}/{total_d}"
+        f"crates_with_gaps={gaps_c}/{total_c}, domains_with_gaps={gaps_d}/{total_d}, "
+        f"bfs_reachable={bfs_report['reachable_pub']}/{bfs_report['total_pub']}, "
+        f"orphan_files={len(bfs_report['orphan_files'])}"
     )
+    if is_incomplete:
+        print(f"INCOMPLETE: {len(incomplete_items)} crate/domain entries with gaps, {len(bfs_report['orphan_files'])} orphan production files (use --strict-parity / --require-complete to fail CI)")
     print("NOTE: parity status and gaps are heuristic and recomputed from disk on every run.")
 
     if violations:
         return 1
-    if args.strict_parity and (gaps_c > 0 or gaps_d > 0 or missing_members):
-        print("FAIL (--strict-parity): runtime parity gaps still remain (see GAP lines above)")
+    if args.purity_only:
+        return 0
+    if (args.strict_parity or args.require_complete) and is_incomplete:
+        print("FAIL (--strict-parity/--require-complete): runtime parity gaps or orphan production files still remain (see GAP / orphan lines above)")
         return 1
     return 0
 

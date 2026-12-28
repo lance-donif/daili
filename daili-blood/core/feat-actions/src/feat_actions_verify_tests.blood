@@ -1,0 +1,292 @@
+namespace daili_feat_actions
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable AppMode (Normal/Lightweight/Quitting),
+// toggle state, clash mode normalization, and system proxy toggle planning
+// transitions via `verify.spec.explore`, and verifies pure function invariants
+// via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum FeatActionsModelAct {
+    ToggleSysProxy
+    ToggleTunMode
+    SwitchClashRule
+    SwitchClashGlobal
+    SwitchClashDirect
+    SwitchClashInvalid
+    EnterLightweight
+    ExitLightweight
+    BeginQuit
+    SetProxyPortZero
+    SetProxyPortDefault
+    SetProxyPortMax
+    SetProxyPortTooHigh
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct FeatActionsModelState {
+    pub mode_tag: u64
+    pub sys_proxy: bool
+    pub tun_mode: bool
+    pub clash_mode_tag: u64
+    pub core_running: bool
+    pub proxy_port_tag: u64
+}
+
+fn mode_to_tag(m: AppMode) -> u64 {
+    match m {
+        AppMode.Normal => 0u64
+        AppMode.Lightweight => 1u64
+        AppMode.Quitting => 2u64
+    }
+}
+
+fn tag_to_mode(t: u64) -> AppMode {
+    if t == 0u64 {
+        AppMode.Normal
+    } else if t == 1u64 {
+        AppMode.Lightweight
+    } else {
+        AppMode.Quitting
+    }
+}
+
+fn clash_mode_to_tag(mode: str) -> u64 {
+    if mode == "global" {
+        1u64
+    } else if mode == "direct" {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+fn tag_to_clash_mode(t: u64) -> str {
+    if t == 1u64 {
+        "global"
+    } else if t == 2u64 {
+        "direct"
+    } else {
+        "rule"
+    }
+}
+
+fn tag_to_proxy_port(t: u64) -> u64 {
+    if t == 0u64 {
+        0u64
+    } else if t == 1u64 {
+        7897u64
+    } else if t == 2u64 {
+        65535u64
+    } else {
+        65536u64
+    }
+}
+
+fn model_to_real(s: FeatActionsModelState) -> FeatState {
+    FeatState {
+        mode: tag_to_mode(s.mode_tag),
+        sys_proxy: s.sys_proxy,
+        tun_mode: s.tun_mode,
+        clash_mode: tag_to_clash_mode(s.clash_mode_tag),
+        core_running: s.core_running,
+        active_profile: "default",
+    }
+}
+
+fn real_to_model(st: FeatState, proxy_port_tag: u64) -> FeatActionsModelState {
+    FeatActionsModelState {
+        mode_tag: mode_to_tag(st.mode),
+        sys_proxy: st.sys_proxy,
+        tun_mode: st.tun_mode,
+        clash_mode_tag: clash_mode_to_tag(st.clash_mode),
+        core_running: st.core_running,
+        proxy_port_tag: proxy_port_tag,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FeatActionsModel {}
+
+impl verify.Model<FeatActionsModelState, FeatActionsModelAct> for FeatActionsModel {
+    fn init(_m: Self, mut out: Vec<FeatActionsModelState>) {
+        out.push(real_to_model(default_state("default"), 1u64))
+    }
+
+    fn actions(_m: Self, _s: FeatActionsModelState, mut out: Vec<FeatActionsModelAct>) {
+        out.push(FeatActionsModelAct.ToggleSysProxy)
+        out.push(FeatActionsModelAct.ToggleTunMode)
+        out.push(FeatActionsModelAct.SwitchClashRule)
+        out.push(FeatActionsModelAct.SwitchClashGlobal)
+        out.push(FeatActionsModelAct.SwitchClashDirect)
+        out.push(FeatActionsModelAct.SwitchClashInvalid)
+        out.push(FeatActionsModelAct.EnterLightweight)
+        out.push(FeatActionsModelAct.ExitLightweight)
+        out.push(FeatActionsModelAct.BeginQuit)
+        out.push(FeatActionsModelAct.SetProxyPortZero)
+        out.push(FeatActionsModelAct.SetProxyPortDefault)
+        out.push(FeatActionsModelAct.SetProxyPortMax)
+        out.push(FeatActionsModelAct.SetProxyPortTooHigh)
+    }
+
+    fn step(_m: Self, s: FeatActionsModelState, a: FeatActionsModelAct) -> Option<FeatActionsModelState> {
+        let real = model_to_real(s)
+        match a {
+            FeatActionsModelAct.ToggleSysProxy => Option.Some(real_to_model(toggle_sys_proxy(real), s.proxy_port_tag)),
+            FeatActionsModelAct.ToggleTunMode => Option.Some(real_to_model(toggle_tun_mode(real), s.proxy_port_tag)),
+            FeatActionsModelAct.SwitchClashRule => Option.Some(real_to_model(switch_clash_mode(real, "rule"), s.proxy_port_tag)),
+            FeatActionsModelAct.SwitchClashGlobal => Option.Some(real_to_model(switch_clash_mode(real, " GLOBAL "), s.proxy_port_tag)),
+            FeatActionsModelAct.SwitchClashDirect => Option.Some(real_to_model(switch_clash_mode(real, "\tDirect\n"), s.proxy_port_tag)),
+            FeatActionsModelAct.SwitchClashInvalid => Option.Some(real_to_model(switch_clash_mode(real, "invalid"), s.proxy_port_tag)),
+            FeatActionsModelAct.EnterLightweight => Option.Some(real_to_model(enter_lightweight(real), s.proxy_port_tag)),
+            FeatActionsModelAct.ExitLightweight => Option.Some(real_to_model(exit_lightweight(real), s.proxy_port_tag)),
+            FeatActionsModelAct.BeginQuit => Option.Some(real_to_model(begin_quit(real), s.proxy_port_tag)),
+            FeatActionsModelAct.SetProxyPortZero => Option.Some(real_to_model(real, 0u64)),
+            FeatActionsModelAct.SetProxyPortDefault => Option.Some(real_to_model(real, 1u64)),
+            FeatActionsModelAct.SetProxyPortMax => Option.Some(real_to_model(real, 2u64)),
+            FeatActionsModelAct.SetProxyPortTooHigh => Option.Some(real_to_model(real, 3u64)),
+        }
+    }
+
+    fn check(_m: Self, s: FeatActionsModelState, mut broken: Vec<verify.FailureId>) {
+        let real = model_to_real(s)
+
+        if real.mode == AppMode.Quitting && real.core_running {
+            broken.push(verify.FailureId.invariant("feat_actions", verify.FailureKind.Custom("quitting_core_still_running")))
+        }
+        if !is_valid_clash_mode(real.clash_mode.clone()) {
+            broken.push(verify.FailureId.invariant("feat_actions", verify.FailureKind.Custom("invalid_clash_mode")))
+        }
+        if toggle_sys_proxy(toggle_sys_proxy(real.clone())) != real {
+            broken.push(verify.FailureId.invariant("feat_actions", verify.FailureKind.Custom("toggle_sys_proxy_not_involution")))
+        }
+        if toggle_tun_mode(toggle_tun_mode(real.clone())) != real {
+            broken.push(verify.FailureId.invariant("feat_actions", verify.FailureKind.Custom("toggle_tun_mode_not_involution")))
+        }
+        if real.mode == AppMode.Quitting {
+            let after_enter = enter_lightweight(real.clone())
+            let after_exit = exit_lightweight(real.clone())
+            let after_quit = begin_quit(real.clone())
+            if after_enter.mode != AppMode.Quitting || after_exit.mode != AppMode.Quitting || after_quit != real {
+                broken.push(verify.FailureId.invariant("feat_actions", verify.FailureKind.Custom("quitting_not_absorbing")))
+            }
+        }
+
+        let port = tag_to_proxy_port(s.proxy_port_tag)
+        let port_valid = port >= 1u64 && port <= 65535u64
+        let plan_ok = try {
+            let plan = plan_sysproxy_action(real.sys_proxy, port)?
+            match plan {
+                ActionPlan.SystemProxy { plan: proxy } => port_valid && proxy.enabled == real.sys_proxy && proxy.port == port
+                _ => false
+            }
+        } catch {
+            ActionPlanError.InvalidProxyPort { port: bad_port } => !port_valid && bad_port == port
+            _ => false
+        }
+        if !plan_ok {
+            broken.push(verify.FailureId.invariant("feat_actions", verify.FailureKind.Custom("plan_sysproxy_soundness")))
+        }
+    }
+}
+
+impl verify.Named<FeatActionsModelAct> for FeatActionsModel {
+    fn action_name(_m: Self, a: FeatActionsModelAct) -> str {
+        match a {
+            FeatActionsModelAct.ToggleSysProxy => "ToggleSysProxy"
+            FeatActionsModelAct.ToggleTunMode => "ToggleTunMode"
+            FeatActionsModelAct.SwitchClashRule => "SwitchClashRule"
+            FeatActionsModelAct.SwitchClashGlobal => "SwitchClashGlobal"
+            FeatActionsModelAct.SwitchClashDirect => "SwitchClashDirect"
+            FeatActionsModelAct.SwitchClashInvalid => "SwitchClashInvalid"
+            FeatActionsModelAct.EnterLightweight => "EnterLightweight"
+            FeatActionsModelAct.ExitLightweight => "ExitLightweight"
+            FeatActionsModelAct.BeginQuit => "BeginQuit"
+            FeatActionsModelAct.SetProxyPortZero => "SetProxyPortZero"
+            FeatActionsModelAct.SetProxyPortDefault => "SetProxyPortDefault"
+            FeatActionsModelAct.SetProxyPortMax => "SetProxyPortMax"
+            FeatActionsModelAct.SetProxyPortTooHigh => "SetProxyPortTooHigh"
+        }
+    }
+}
+
+test "verify: FeatActionsModel exhaustively proves mode and toggle planning invariants" {
+    let sp = verify.spec<FeatActionsModel, FeatActionsModelState, FeatActionsModelAct>(FeatActionsModel {})
+    let explored = sp.explore(.{ name: "feat_actions_mode_and_toggle_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: toggles are involutions and begin_quit is idempotent and absorbing" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let mode = tag_to_mode(t.draw<u64>() % 3u64)
+        let sys_proxy = (t.draw<u64>() % 2u64) == 1u64
+        let tun_mode = (t.draw<u64>() % 2u64) == 1u64
+        let clash_mode = tag_to_clash_mode(t.draw<u64>() % 3u64)
+        let core_running = (t.draw<u64>() % 2u64) == 1u64
+        let st = FeatState {
+            mode: mode,
+            sys_proxy: sys_proxy,
+            tun_mode: tun_mode,
+            clash_mode: clash_mode,
+            core_running: core_running,
+            active_profile: "p",
+        }
+        let sp_once = toggle_sys_proxy(st.clone())
+        let sp_inv = (toggle_sys_proxy(sp_once.clone()) == st) && (sp_once.sys_proxy == !sys_proxy) && (sp_once.tun_mode == tun_mode) && (sp_once.mode == mode)
+        let tun_once = toggle_tun_mode(st.clone())
+        let tun_inv = (toggle_tun_mode(tun_once.clone()) == st) && (tun_once.tun_mode == !tun_mode) && (tun_once.sys_proxy == sys_proxy) && (tun_once.mode == mode)
+        let q1 = begin_quit(st.clone())
+        let quit_ok = (q1.mode == AppMode.Quitting)
+            && !q1.core_running
+            && (begin_quit(q1.clone()) == q1)
+            && (enter_lightweight(q1.clone()).mode == AppMode.Quitting)
+            && (exit_lightweight(q1.clone()).mode == AppMode.Quitting)
+        sp_inv && tun_inv && quit_ok
+    }
+}
+
+test "verify: normalize_clash_mode always returns valid mode and is idempotent" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let pick = t.draw<u64>() % 8u64
+        let raw = if pick == 0u64 {
+            "rule"
+        } else if pick == 1u64 {
+            "RULE"
+        } else if pick == 2u64 {
+            " global "
+        } else if pick == 3u64 {
+            "\tDIRECT\r\n"
+        } else if pick == 4u64 {
+            ""
+        } else if pick == 5u64 {
+            "  Global"
+        } else if pick == 6u64 {
+            "  Direct  "
+        } else {
+            "invalid"
+        }
+        let norm = normalize_clash_mode(raw)
+        let next = switch_clash_mode(default_state("p"), raw)
+        is_valid_clash_mode(norm.clone())
+            && normalize_clash_mode(norm.clone()) == norm
+            && next.clash_mode == norm
+    }
+}
+
+test "verify: plan_sysproxy_action matches exact valid port interval [1, 65535]" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let enabled = (t.draw<u64>() % 2u64) == 1u64
+        let port = t.draw<u64>() % 70000u64
+        let valid = port >= 1u64 && port <= 65535u64
+        try {
+            let plan = plan_sysproxy_action(enabled, port)?
+            match plan {
+                ActionPlan.SystemProxy { plan: proxy } => valid && proxy.enabled == enabled && proxy.port == port
+                _ => false
+            }
+        } catch {
+            ActionPlanError.InvalidProxyPort { port: bad_port } => !valid && bad_port == port
+            _ => false
+        }
+    }
+}

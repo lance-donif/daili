@@ -1,0 +1,325 @@
+namespace daili_tls12
+
+// RFC 5246 TLS 1.2 Phase 1: Record layer, Handshake message codec,
+// strict AEAD cipher suite allowlist negotiation, and ClientHello builder.
+// Pure Blood (caps: []), strictly fail-closed.
+
+pub const TLS12_VERSION_MAJOR: u8 = 3u8
+pub const TLS12_VERSION_MINOR: u8 = 3u8
+pub const TLS12_MAX_PLAINTEXT_LEN: u64 = 16384u64
+pub const TLS12_RECORD_HEADER_LEN: u64 = 5u64
+pub const TLS12_HANDSHAKE_HEADER_LEN: u64 = 4u64
+pub const TLS12_MAX_HANDSHAKE_LEN: u64 = 16384u64
+
+pub const TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02Bu16
+pub const TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02Fu16
+pub const TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: u16 = 0xCCA9u16
+pub const TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: u16 = 0xCCA8u16
+
+@derive(Copy, Eq, Show)
+pub enum Tls12Error {
+    TruncatedRecord
+    RecordTooLarge
+    UnsupportedVersion
+    UnknownContentType
+    TruncatedHandshake
+    InvalidHandshakeLength
+    UnknownHandshakeType
+    UnsupportedCipherSuite
+    CryptoNotImplemented
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContentType {
+    ChangeCipherSpec
+    Alert
+    Handshake
+    ApplicationData
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandshakeType {
+    ClientHello
+    ServerHello
+    Certificate
+    ServerKeyExchange
+    ServerHelloDone
+    ClientKeyExchange
+    Finished
+}
+
+@derive(Eq, Show)
+pub struct TlsRecord {
+    pub content_type: ContentType
+    pub version_major: u8
+    pub version_minor: u8
+    pub payload: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct HandshakeMessage {
+    pub msg_type: HandshakeType
+    pub body: Vec<u8>
+}
+
+pub fn content_type_to_u8(ct: ContentType) -> u8 {
+    match ct {
+        .ChangeCipherSpec => 20u8
+        .Alert => 21u8
+        .Handshake => 22u8
+        .ApplicationData => 23u8
+    }
+}
+
+pub fn content_type_from_u8(b: u8) -> ContentType fails { Tls12Error } {
+    if b == 20u8 {
+        .ChangeCipherSpec
+    } else if b == 21u8 {
+        .Alert
+    } else if b == 22u8 {
+        .Handshake
+    } else if b == 23u8 {
+        .ApplicationData
+    } else {
+        fail Tls12Error.UnknownContentType
+    }
+}
+
+pub fn handshake_type_to_u8(ht: HandshakeType) -> u8 {
+    match ht {
+        .ClientHello => 1u8
+        .ServerHello => 2u8
+        .Certificate => 11u8
+        .ServerKeyExchange => 12u8
+        .ServerHelloDone => 14u8
+        .ClientKeyExchange => 16u8
+        .Finished => 20u8
+    }
+}
+
+pub fn handshake_type_from_u8(b: u8) -> HandshakeType fails { Tls12Error } {
+    if b == 1u8 {
+        .ClientHello
+    } else if b == 2u8 {
+        .ServerHello
+    } else if b == 11u8 {
+        .Certificate
+    } else if b == 12u8 {
+        .ServerKeyExchange
+    } else if b == 14u8 {
+        .ServerHelloDone
+    } else if b == 16u8 {
+        .ClientKeyExchange
+    } else if b == 20u8 {
+        .Finished
+    } else {
+        fail Tls12Error.UnknownHandshakeType
+    }
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u24_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+}
+
+priv fn read_u16_be(bytes: Vec<u8>, offset: u64) -> u16 {
+    let hi: u16 = bytes[offset].to_u16()
+    let lo: u16 = bytes[offset + 1u64].to_u16()
+    (hi << 8u16) | lo
+}
+
+priv fn read_u24_be(bytes: Vec<u8>, offset: u64) -> u64 {
+    let b0: u64 = bytes[offset].to_u64()
+    let b1: u64 = bytes[offset + 1u64].to_u64()
+    let b2: u64 = bytes[offset + 2u64].to_u64()
+    (b0 << 16u64) | (b1 << 8u64) | b2
+}
+
+priv fn slice_bytes(src: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = start
+    while i < end {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn encode_record(rec: TlsRecord) -> Vec<u8> fails { Tls12Error } {
+    if rec.version_major != TLS12_VERSION_MAJOR || rec.version_minor != TLS12_VERSION_MINOR {
+        fail Tls12Error.UnsupportedVersion
+    }
+    let payload_len: u64 = rec.payload.len()
+    if payload_len > TLS12_MAX_PLAINTEXT_LEN {
+        fail Tls12Error.RecordTooLarge
+    }
+    let out: Vec<u8> = []
+    out.push(content_type_to_u8(rec.content_type))
+    out.push(rec.version_major)
+    out.push(rec.version_minor)
+    push_u16_be(mut out, payload_len.to_u16())
+    let i: u64 = 0u64
+    while i < payload_len {
+        out.push(rec.payload[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn decode_record(bytes: Vec<u8>) -> (TlsRecord, u64) fails { Tls12Error } {
+    if bytes.len() < TLS12_RECORD_HEADER_LEN {
+        fail Tls12Error.TruncatedRecord
+    }
+    let ct: ContentType = content_type_from_u8(bytes[0u64])?
+    let major: u8 = bytes[1u64]
+    let minor: u8 = bytes[2u64]
+    if major != TLS12_VERSION_MAJOR || minor != TLS12_VERSION_MINOR {
+        fail Tls12Error.UnsupportedVersion
+    }
+    let payload_len: u64 = read_u16_be(bytes.clone(), 3u64).to_u64()
+    if payload_len > TLS12_MAX_PLAINTEXT_LEN {
+        fail Tls12Error.RecordTooLarge
+    }
+    let total_len: u64 = TLS12_RECORD_HEADER_LEN + payload_len
+    if bytes.len() < total_len {
+        fail Tls12Error.TruncatedRecord
+    }
+    let payload: Vec<u8> = slice_bytes(bytes, TLS12_RECORD_HEADER_LEN, total_len)
+    let rec = TlsRecord {
+        content_type: ct
+        version_major: major
+        version_minor: minor
+        payload: payload
+    }
+    (rec, total_len)
+}
+
+pub fn encode_handshake(msg: HandshakeMessage) -> Vec<u8> fails { Tls12Error } {
+    let body_len: u64 = msg.body.len()
+    if body_len > TLS12_MAX_HANDSHAKE_LEN {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    let out: Vec<u8> = []
+    out.push(handshake_type_to_u8(msg.msg_type))
+    push_u24_be(mut out, body_len)
+    let i: u64 = 0u64
+    while i < body_len {
+        out.push(msg.body[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn decode_handshake(bytes: Vec<u8>) -> (HandshakeMessage, u64) fails { Tls12Error } {
+    if bytes.len() < TLS12_HANDSHAKE_HEADER_LEN {
+        fail Tls12Error.TruncatedHandshake
+    }
+    let ht: HandshakeType = handshake_type_from_u8(bytes[0u64])?
+    let body_len: u64 = read_u24_be(bytes.clone(), 1u64)
+    if body_len > TLS12_MAX_HANDSHAKE_LEN {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    let total_len: u64 = TLS12_HANDSHAKE_HEADER_LEN + body_len
+    if bytes.len() < total_len {
+        fail Tls12Error.TruncatedHandshake
+    }
+    let body: Vec<u8> = slice_bytes(bytes, TLS12_HANDSHAKE_HEADER_LEN, total_len)
+    let msg = HandshakeMessage {
+        msg_type: ht
+        body: body
+    }
+    (msg, total_len)
+}
+
+pub fn is_allowed_aead_suite(id: u16) -> bool {
+    id == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 ||
+    id == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+    id == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 ||
+    id == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+}
+
+pub fn negotiate_cipher_suite(server_suite: u16) -> u16 fails { Tls12Error } {
+    if is_allowed_aead_suite(server_suite) {
+        server_suite
+    } else {
+        fail Tls12Error.UnsupportedCipherSuite
+    }
+}
+
+pub fn build_client_hello_body(random32: Vec<u8>, sni_host: str) -> Vec<u8> fails { Tls12Error } {
+    if random32.len() != 32u64 {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    let host_len: u64 = sni_host.len()
+    if host_len > 255u64 {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+
+    let out: Vec<u8> = []
+    // client_version: TLS 1.2 (0x0303)
+    out.push(TLS12_VERSION_MAJOR)
+    out.push(TLS12_VERSION_MINOR)
+
+    // random: 32 bytes
+    let ri: u64 = 0u64
+    while ri < 32u64 {
+        out.push(random32[ri])
+        ri += 1u64
+    }
+
+    // session_id: empty (length 0)
+    out.push(0u8)
+
+    // cipher_suites: 4 AEAD suites (8 bytes)
+    push_u16_be(mut out, 8u16)
+    push_u16_be(mut out, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+    push_u16_be(mut out, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+    push_u16_be(mut out, TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+    push_u16_be(mut out, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+
+    // compression_methods: length 1, null (0x00)
+    out.push(1u8)
+    out.push(0u8)
+
+    if host_len == 0u64 {
+        if out.len() > TLS12_MAX_HANDSHAKE_LEN {
+            fail Tls12Error.InvalidHandshakeLength
+        }
+        return out
+    }
+
+    // RFC 6066 SNI extension (0x0000)
+    let ext_data_len: u64 = 5u64 + host_len
+    let ext_total_len: u64 = 4u64 + ext_data_len
+    let list_len: u64 = 3u64 + host_len
+
+    push_u16_be(mut out, ext_total_len.to_u16())
+    push_u16_be(mut out, 0u16)
+    push_u16_be(mut out, ext_data_len.to_u16())
+    push_u16_be(mut out, list_len.to_u16())
+    // name_type = host_name (0)
+    out.push(0u8)
+    push_u16_be(mut out, host_len.to_u16())
+
+    let hi: u64 = 0u64
+    while hi < host_len {
+        out.push(sni_host.byte(hi))
+        hi += 1u64
+    }
+
+    if out.len() > TLS12_MAX_HANDSHAKE_LEN {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    out
+}
+
+// Fail-closed gate until Phases 2-4 (ECDH/X25519, AEAD, PRF, X.509) are implemented and verified.
+pub fn verify_handshake_crypto_ready() -> bool fails { Tls12Error } {
+    fail Tls12Error.CryptoNotImplemented
+}

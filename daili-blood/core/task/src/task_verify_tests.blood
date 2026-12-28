@@ -1,0 +1,478 @@
+namespace daili_task
+
+// Formal bounded model-checking proofs and property checks using official Blood `pkg/verify`.
+// Covers ShutdownLatch, SignalHookState, TimerState, retry_delay_ms, and arm_deadline.
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive Model: ShutdownLatch mutual exclusion and release
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ShutdownLatchAct {
+    TryBegin
+    Finish
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ShutdownLatchModelState {
+    pub is_cleaning_up: bool
+    pub last_accepted: bool
+    pub active_cleanups: u64
+}
+
+@derive(Copy, Eq)
+pub struct ShutdownLatchModel {}
+
+impl verify.Model<ShutdownLatchModelState, ShutdownLatchAct> for ShutdownLatchModel {
+    fn init(_m: Self, mut out: Vec<ShutdownLatchModelState>) {
+        let initial = new_shutdown_latch()
+        out.push(ShutdownLatchModelState {
+            is_cleaning_up: initial.is_cleaning_up,
+            last_accepted: false,
+            active_cleanups: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: ShutdownLatchModelState, mut out: Vec<ShutdownLatchAct>) {
+        out.push(.TryBegin)
+        out.push(.Finish)
+    }
+
+    fn step(_m: Self, s: ShutdownLatchModelState, a: ShutdownLatchAct) -> Option<ShutdownLatchModelState> {
+        let latch = ShutdownLatch { is_cleaning_up: s.is_cleaning_up }
+        match a {
+            .TryBegin => {
+                let attempt = try_begin_shutdown(latch)
+                let next_active = if attempt.accepted {
+                    s.active_cleanups + 1u64
+                } else {
+                    s.active_cleanups
+                }
+                .Some(ShutdownLatchModelState {
+                    is_cleaning_up: attempt.latch.is_cleaning_up,
+                    last_accepted: attempt.accepted,
+                    active_cleanups: next_active,
+                })
+            }
+            .Finish => {
+                let released = finish_shutdown(latch)
+                .Some(ShutdownLatchModelState {
+                    is_cleaning_up: released.is_cleaning_up,
+                    last_accepted: false,
+                    active_cleanups: 0u64,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ShutdownLatchModelState, mut broken: Vec<verify.FailureId>) {
+        if s.active_cleanups > 1u64 {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("shutdown_latch_double_enter")))
+        }
+        if s.is_cleaning_up != (s.active_cleanups == 1u64) {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("shutdown_latch_state_desync")))
+        }
+        if s.last_accepted && !s.is_cleaning_up {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("accepted_without_lock")))
+        }
+        let latch = ShutdownLatch { is_cleaning_up: s.is_cleaning_up }
+        let probe = try_begin_shutdown(latch)
+        if probe.accepted == s.is_cleaning_up {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("shutdown_latch_mutex_violation")))
+        }
+        if !probe.latch.is_cleaning_up {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("try_begin_left_unlocked")))
+        }
+        let released = finish_shutdown(latch)
+        if released.is_cleaning_up {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("finish_did_not_release")))
+        }
+    }
+}
+
+impl verify.Named<ShutdownLatchAct> for ShutdownLatchModel {
+    fn action_name(_m: Self, a: ShutdownLatchAct) -> str {
+        match a {
+            .TryBegin => "TryBegin"
+            .Finish => "Finish"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exhaustive Model: SignalHookState install, record, and consume-clear
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SignalHookAct {
+    Install
+    RecordCtrlC
+    RecordSigTerm
+    RecordShutdownRequest
+    RecordNone
+    Poll
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct SignalHookModelState {
+    pub installed: bool
+    pub pending_tag: u64
+    pub handled_count: u64
+}
+
+fn signal_to_tag(sig: SignalSource) -> u64 {
+    match sig {
+        .None => 0u64
+        .CtrlC => 1u64
+        .SigTerm => 2u64
+        .ShutdownRequest => 3u64
+    }
+}
+
+fn tag_to_signal(tag: u64) -> SignalSource {
+    if tag == 1u64 {
+        .CtrlC
+    } else if tag == 2u64 {
+        .SigTerm
+    } else if tag == 3u64 {
+        .ShutdownRequest
+    } else {
+        .None
+    }
+}
+
+fn model_to_hook(s: SignalHookModelState) -> SignalHookState {
+    SignalHookState {
+        installed: s.installed,
+        pending: tag_to_signal(s.pending_tag),
+        handled_count: s.handled_count,
+    }
+}
+
+fn hook_to_model(h: SignalHookState) -> SignalHookModelState {
+    let capped = if h.handled_count > 2u64 { 2u64 } else { h.handled_count }
+    SignalHookModelState {
+        installed: h.installed,
+        pending_tag: signal_to_tag(h.pending),
+        handled_count: capped,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SignalHookModel {}
+
+impl verify.Model<SignalHookModelState, SignalHookAct> for SignalHookModel {
+    fn init(_m: Self, mut out: Vec<SignalHookModelState>) {
+        out.push(hook_to_model(new_signal_hook_state()))
+    }
+
+    fn actions(_m: Self, _s: SignalHookModelState, mut out: Vec<SignalHookAct>) {
+        out.push(.Install)
+        out.push(.RecordCtrlC)
+        out.push(.RecordSigTerm)
+        out.push(.RecordShutdownRequest)
+        out.push(.RecordNone)
+        out.push(.Poll)
+    }
+
+    fn step(_m: Self, s: SignalHookModelState, a: SignalHookAct) -> Option<SignalHookModelState> {
+        let hook = model_to_hook(s)
+        match a {
+            .Install => .Some(hook_to_model(install_signal_handler(hook))),
+            .RecordCtrlC => .Some(hook_to_model(record_os_signal(hook, .CtrlC))),
+            .RecordSigTerm => .Some(hook_to_model(record_os_signal(hook, .SigTerm))),
+            .RecordShutdownRequest => .Some(hook_to_model(record_os_signal(hook, .ShutdownRequest))),
+            .RecordNone => .Some(hook_to_model(record_os_signal(hook, .None))),
+            .Poll => {
+                let (_, next_hook) = poll_signal_handler(hook)
+                .Some(hook_to_model(next_hook))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SignalHookModelState, mut broken: Vec<verify.FailureId>) {
+        let hook = model_to_hook(s)
+        // Uninstalled hook must never hold a pending signal or record new ones.
+        if !s.installed && s.pending_tag != 0u64 {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("uninstalled_has_pending_signal")))
+        }
+        if !s.installed {
+            let ignored = record_os_signal(hook, .CtrlC)
+            if ignored != hook {
+                broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("uninstalled_accepted_signal")))
+            }
+        }
+        // Recording .None must always be a no-op.
+        if record_os_signal(hook, .None) != hook {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("record_none_mutated_state")))
+        }
+        // Polling always clears pending to .None and a second poll is idempotent.
+        let (first_sig, after_first) = poll_signal_handler(hook)
+        if first_sig != hook.pending {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("poll_returned_wrong_signal")))
+        }
+        if after_first.pending != .None {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("poll_did_not_clear_pending")))
+        }
+        let (second_sig, after_second) = poll_signal_handler(after_first)
+        if second_sig != .None || after_second != after_first {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("poll_not_idempotent")))
+        }
+    }
+}
+
+impl verify.Named<SignalHookAct> for SignalHookModel {
+    fn action_name(_m: Self, a: SignalHookAct) -> str {
+        match a {
+            .Install => "Install"
+            .RecordCtrlC => "RecordCtrlC"
+            .RecordSigTerm => "RecordSigTerm"
+            .RecordShutdownRequest => "RecordShutdownRequest"
+            .RecordNone => "RecordNone"
+            .Poll => "Poll"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exhaustive Model: TimerState transitions and deadline consistency
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum TimerAct {
+    Arm
+    Poll
+    Tick
+    Cancel
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct TimerModelState {
+    pub state_tag: u64
+    pub now_ms: u64
+    pub target_ms: u64
+}
+
+fn timer_to_tag(t: TimerState) -> u64 {
+    match t {
+        .Idle => 0u64
+        .Armed => 1u64
+        .Elapsed => 2u64
+        .Cancelled => 3u64
+    }
+}
+
+fn tag_to_timer(tag: u64) -> TimerState {
+    if tag == 0u64 {
+        .Idle
+    } else if tag == 1u64 {
+        .Armed
+    } else if tag == 2u64 {
+        .Elapsed
+    } else {
+        .Cancelled
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TimerStateModel {}
+
+impl verify.Model<TimerModelState, TimerAct> for TimerStateModel {
+    fn init(_m: Self, mut out: Vec<TimerModelState>) {
+        out.push(TimerModelState { state_tag: 0u64, now_ms: 0u64, target_ms: 2u64 })
+    }
+
+    fn actions(_m: Self, _s: TimerModelState, mut out: Vec<TimerAct>) {
+        out.push(.Arm)
+        out.push(.Poll)
+        out.push(.Tick)
+        out.push(.Cancel)
+    }
+
+    fn step(_m: Self, s: TimerModelState, a: TimerAct) -> Option<TimerModelState> {
+        let st = tag_to_timer(s.state_tag)
+        let d = Deadline { target_ms: s.target_ms }
+        match a {
+            .Arm => {
+                if st == .Idle {
+                    let armed_d = arm_deadline(s.now_ms, 2u64)
+                    .Some(TimerModelState {
+                        state_tag: timer_to_tag(.Armed),
+                        now_ms: s.now_ms,
+                        target_ms: armed_d.target_ms,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .Poll => {
+                let next_st = poll_timer(st, d, s.now_ms)
+                .Some(TimerModelState {
+                    state_tag: timer_to_tag(next_st),
+                    now_ms: s.now_ms,
+                    target_ms: s.target_ms,
+                })
+            }
+            .Tick => {
+                if s.now_ms < 4u64 {
+                    .Some(TimerModelState {
+                        state_tag: s.state_tag,
+                        now_ms: s.now_ms + 1u64,
+                        target_ms: s.target_ms,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .Cancel => {
+                if st == .Idle || st == .Armed {
+                    .Some(TimerModelState {
+                        state_tag: timer_to_tag(.Cancelled),
+                        now_ms: s.now_ms,
+                        target_ms: s.target_ms,
+                    })
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TimerModelState, mut broken: Vec<verify.FailureId>) {
+        let st = tag_to_timer(s.state_tag)
+        let d = Deadline { target_ms: s.target_ms }
+        let elapsed = is_deadline_elapsed(d, s.now_ms)
+        let rem = deadline_remaining_ms(d, s.now_ms)
+
+        if elapsed != (rem == 0u64) {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("elapsed_remaining_mismatch")))
+        }
+        // Terminal and Idle states must not transition under poll_timer.
+        if (st == .Idle || st == .Elapsed || st == .Cancelled) && poll_timer(st, d, s.now_ms) != st {
+            broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("poll_mutated_non_armed_state")))
+        }
+        // Armed transitions to Elapsed iff deadline has elapsed.
+        if st == .Armed {
+            let next = poll_timer(st, d, s.now_ms)
+            if elapsed && next != .Elapsed {
+                broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("armed_elapsed_did_not_fire")))
+            }
+            if !elapsed && next != .Armed {
+                broken.push(verify.FailureId.invariant("task", verify.FailureKind.Custom("armed_fired_early")))
+            }
+        }
+    }
+}
+
+impl verify.Named<TimerAct> for TimerStateModel {
+    fn action_name(_m: Self, a: TimerAct) -> str {
+        match a {
+            .Arm => "Arm"
+            .Poll => "Poll"
+            .Tick => "Tick"
+            .Cancel => "Cancel"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model-checking tests
+// ---------------------------------------------------------------------------
+
+test "verify: ShutdownLatchModel exhaustively proves mutex and release" {
+    let sp = verify.spec<ShutdownLatchModel, ShutdownLatchModelState, ShutdownLatchAct>(ShutdownLatchModel {})
+    let explored = sp.explore(.{ name: "task_shutdown_latch_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: SignalHookModel exhaustively proves signal hook invariants" {
+    let sp = verify.spec<SignalHookModel, SignalHookModelState, SignalHookAct>(SignalHookModel {})
+    let explored = sp.explore(.{ name: "task_signal_hook_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: TimerStateModel exhaustively proves timer state invariants" {
+    let sp = verify.spec<TimerStateModel, TimerModelState, TimerAct>(TimerStateModel {})
+    let explored = sp.explore(.{ name: "task_timer_state_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Property-based verification tests (`verify.property` returning `bool`)
+// ---------------------------------------------------------------------------
+
+test "verify: retry_delay_ms is monotonic and bounded by max_ms" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let max_attempts = t.draw<u64>()
+        let base_ms = t.draw<u64>()
+        let max_ms = t.draw<u64>()
+        let attempt = t.draw<u64>()
+        let policy = RetryPolicy {
+            max_attempts: max_attempts,
+            base_ms: base_ms,
+            max_ms: max_ms,
+        }
+        let d = retry_delay_ms(policy.clone(), attempt)
+        let bounded = d <= policy.max_ms
+        let zero_safe = if policy.base_ms == 0u64 || policy.max_ms == 0u64 {
+            d == 0u64
+        } else {
+            true
+        }
+        let monotonic = if attempt < 18446744073709551615u64 {
+            retry_delay_ms(policy.clone(), attempt + 1u64) >= d
+        } else {
+            true
+        }
+        bounded && zero_safe && monotonic
+    }
+}
+
+test "verify: arm_deadline uses overflow-safe saturating addition" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let now_ms = t.draw<u64>()
+        let dur_ms = t.draw<u64>()
+        let d = arm_deadline(now_ms, dur_ms)
+        let u64_max: u64 = 18446744073709551615u64
+        let no_wrap = d.target_ms >= now_ms && d.target_ms >= dur_ms
+        let exact_or_sat = if dur_ms > u64_max - now_ms {
+            d.target_ms == u64_max
+        } else {
+            d.target_ms == now_ms + dur_ms
+        }
+        let rem_bounded = deadline_remaining_ms(d, now_ms) <= dur_ms
+        let elapsed_ok = is_deadline_elapsed(d, now_ms) == (deadline_remaining_ms(d, now_ms) == 0u64)
+        no_wrap && exact_or_sat && rem_bounded && elapsed_ok
+    }
+}
+
+test "verify: poll_signal_handler consume-clears idempotently" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let raw_tag = t.draw<u64>() % 4u64
+        let initial_count = t.draw<u64>()
+        let sig = tag_to_signal(raw_tag)
+        let installed = t.draw<bool>()
+        let base = SignalHookState {
+            installed: installed,
+            pending: .None,
+            handled_count: initial_count,
+        }
+        let recorded = record_os_signal(base, sig)
+        let (first_sig, after_first) = poll_signal_handler(recorded)
+        let (second_sig, after_second) = poll_signal_handler(after_first)
+        let expected_sig = if installed { sig } else { SignalSource.None }
+        let u64_max: u64 = 18446744073709551615u64
+        let expected_count = if expected_sig == .None {
+            initial_count
+        } else if initial_count == u64_max {
+            u64_max
+        } else {
+            initial_count + 1u64
+        }
+        first_sig == expected_sig
+            && after_first.pending == .None
+            && after_first.handled_count == expected_count
+            && second_sig == .None
+            && after_second == after_first
+    }
+}

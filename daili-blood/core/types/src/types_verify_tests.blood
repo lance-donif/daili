@@ -1,0 +1,469 @@
+namespace daili_types
+
+// Formal bounded model-checking and property-based proofs for `core/types`
+// using official Blood `pkg/verify`.
+// Exhaustively explores reachable ProxyMode / ProtocolKind / port / TLS /
+// allow_insecure / cert-pin validation transitions via `verify.spec.explore`
+// and verifies pure validation and contract invariants via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum ConfigModelAct {
+    SetModeRule
+    SetModeGlobal
+    SetModeDirect
+    CycleProtocol
+    SetPortZero
+    SetPortValid
+    SetPortOverflow
+    ToggleTls
+    ToggleAllowInsecure
+    SetPinEmpty
+    SetPinValid
+    SetPinInvalid
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ConfigModelState {
+    pub mode_tag: u64
+    pub protocol_tag: u64
+    pub port_tag: u64
+    pub tls: bool
+    pub allow_insecure: bool
+    pub pin_tag: u64
+}
+
+fn tag_to_mode(t: u64) -> ProxyMode {
+    if t == 0u64 {
+        ProxyMode.Rule
+    } else if t == 1u64 {
+        ProxyMode.Global
+    } else {
+        ProxyMode.Direct
+    }
+}
+
+fn tag_to_protocol(t: u64) -> ProtocolKind {
+    if t == 0u64 {
+        ProtocolKind.Vless
+    } else if t == 1u64 {
+        ProtocolKind.Vmess
+    } else if t == 2u64 {
+        ProtocolKind.Trojan
+    } else if t == 3u64 {
+        ProtocolKind.Shadowsocks
+    } else if t == 4u64 {
+        ProtocolKind.Socks5
+    } else {
+        ProtocolKind.Http
+    }
+}
+
+fn tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        0u64
+    } else if t == 1u64 {
+        443u64
+    } else {
+        65536u64
+    }
+}
+
+fn tag_to_pin(t: u64) -> str {
+    if t == 0u64 {
+        ""
+    } else if t == 1u64 {
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    } else {
+        "not-a-valid-sha256"
+    }
+}
+
+fn tag_to_ipc_error(t: u64) -> IpcErrorCode {
+    if t == 0u64 {
+        IpcErrorCode.ParseError
+    } else if t == 1u64 {
+        IpcErrorCode.InvalidRequest
+    } else if t == 2u64 {
+        IpcErrorCode.MethodNotFound
+    } else if t == 3u64 {
+        IpcErrorCode.InvalidParams
+    } else if t == 4u64 {
+        IpcErrorCode.InternalError
+    } else if t == 5u64 {
+        IpcErrorCode.NotImplemented
+    } else if t == 6u64 {
+        IpcErrorCode.NotAllowed
+    } else if t == 7u64 {
+        IpcErrorCode.Unavailable
+    } else if t == 8u64 {
+        IpcErrorCode.Timeout
+    } else {
+        IpcErrorCode.Cancelled
+    }
+}
+
+fn tag_to_log_level(t: u64) -> LogLevel {
+    if t == 0u64 {
+        LogLevel.Trace
+    } else if t == 1u64 {
+        LogLevel.Debug
+    } else if t == 2u64 {
+        LogLevel.Info
+    } else if t == 3u64 {
+        LogLevel.Warn
+    } else {
+        LogLevel.Error
+    }
+}
+
+fn model_to_node(s: ConfigModelState) -> ProxyNode {
+    ProxyNode {
+        name: "verify-node",
+        protocol: tag_to_protocol(s.protocol_tag),
+        server: "127.0.0.1",
+        port: tag_to_port(s.port_tag),
+        tls: s.tls,
+        pinned_peer_cert_sha256: tag_to_pin(s.pin_tag),
+        verify_peer_cert_by_name: "localhost",
+        allow_insecure: s.allow_insecure,
+    }
+}
+
+fn model_to_config(s: ConfigModelState) -> ClientConfig {
+    let node = model_to_node(s)
+    ClientConfig {
+        version: 1u64,
+        mixed_port: tag_to_port(s.port_tag),
+        mode: tag_to_mode(s.mode_tag),
+        dns_mode: DnsMode.FakeIp,
+        nodes: [node],
+        rules: [],
+    }
+}
+
+fn classify_node_validation(n: ProxyNode) -> u64 {
+    validate_node(n) catch {
+        ConfigError.EmptyName => { return 1u64 }
+        ConfigError.EmptyServer => { return 2u64 }
+        ConfigError.InvalidPort => { return 3u64 }
+        ConfigError.AllowInsecureForbidden => { return 4u64 }
+        ConfigError.InvalidCertPin => { return 5u64 }
+        ConfigError.EmptyPattern => { return 6u64 }
+        ConfigError.EmptyConfig => { return 7u64 }
+    }
+    0u64
+}
+
+fn classify_config_validation(cfg: ClientConfig) -> u64 {
+    validate_config(cfg) catch {
+        ConfigError.EmptyName => { return 1u64 }
+        ConfigError.EmptyServer => { return 2u64 }
+        ConfigError.InvalidPort => { return 3u64 }
+        ConfigError.AllowInsecureForbidden => { return 4u64 }
+        ConfigError.InvalidCertPin => { return 5u64 }
+        ConfigError.EmptyPattern => { return 6u64 }
+        ConfigError.EmptyConfig => { return 7u64 }
+    }
+    0u64
+}
+
+@derive(Copy, Eq)
+pub struct ConfigValidationModel {}
+
+impl verify.Model<ConfigModelState, ConfigModelAct> for ConfigValidationModel {
+    fn init(_m: Self, mut out: Vec<ConfigModelState>) {
+        out.push(ConfigModelState {
+            mode_tag: 0u64,
+            protocol_tag: 0u64,
+            port_tag: 1u64,
+            tls: true,
+            allow_insecure: false,
+            pin_tag: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: ConfigModelState, mut out: Vec<ConfigModelAct>) {
+        out.push(ConfigModelAct.SetModeRule)
+        out.push(ConfigModelAct.SetModeGlobal)
+        out.push(ConfigModelAct.SetModeDirect)
+        out.push(ConfigModelAct.CycleProtocol)
+        out.push(ConfigModelAct.SetPortZero)
+        out.push(ConfigModelAct.SetPortValid)
+        out.push(ConfigModelAct.SetPortOverflow)
+        out.push(ConfigModelAct.ToggleTls)
+        out.push(ConfigModelAct.ToggleAllowInsecure)
+        out.push(ConfigModelAct.SetPinEmpty)
+        out.push(ConfigModelAct.SetPinValid)
+        out.push(ConfigModelAct.SetPinInvalid)
+    }
+
+    fn step(_m: Self, s: ConfigModelState, a: ConfigModelAct) -> Option<ConfigModelState> {
+        match a {
+            ConfigModelAct.SetModeRule => {
+                Option.Some(ConfigModelState {
+                    mode_tag: 0u64,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.SetModeGlobal => {
+                Option.Some(ConfigModelState {
+                    mode_tag: 1u64,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.SetModeDirect => {
+                Option.Some(ConfigModelState {
+                    mode_tag: 2u64,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.CycleProtocol => {
+                let next_proto = if s.protocol_tag >= 5u64 { 0u64 } else { s.protocol_tag + 1u64 }
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: next_proto,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.SetPortZero => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: 0u64,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.SetPortValid => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: 1u64,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.SetPortOverflow => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: 2u64,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.ToggleTls => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: !s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.ToggleAllowInsecure => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: !s.allow_insecure,
+                    pin_tag: s.pin_tag,
+                })
+            }
+            ConfigModelAct.SetPinEmpty => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: 0u64,
+                })
+            }
+            ConfigModelAct.SetPinValid => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: 1u64,
+                })
+            }
+            ConfigModelAct.SetPinInvalid => {
+                Option.Some(ConfigModelState {
+                    mode_tag: s.mode_tag,
+                    protocol_tag: s.protocol_tag,
+                    port_tag: s.port_tag,
+                    tls: s.tls,
+                    allow_insecure: s.allow_insecure,
+                    pin_tag: 2u64,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ConfigModelState, mut broken: Vec<verify.FailureId>) {
+        let mode = tag_to_mode(s.mode_tag)
+        let mname = mode_name(mode)
+        if mname != "rule" && mname != "global" && mname != "direct" {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("invalid_mode_name")))
+        }
+
+        let node = model_to_node(s)
+        let cfg = model_to_config(s)
+        let node_code = classify_node_validation(node.clone())
+        let cfg_code = classify_config_validation(cfg.clone())
+
+        if node_code != cfg_code {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("node_config_parity_mismatch")))
+        }
+
+        if s.port_tag != 1u64 && node_code != 3u64 {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("invalid_port_not_rejected")))
+        }
+
+        if s.port_tag == 1u64 && s.allow_insecure && node_code != 4u64 {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("allow_insecure_not_rejected")))
+        }
+
+        if s.port_tag == 1u64 && !s.allow_insecure && s.tls && s.pin_tag == 2u64 && node_code != 5u64 {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("invalid_cert_pin_not_rejected")))
+        }
+
+        if s.port_tag == 1u64 && !s.allow_insecure && (!s.tls || s.pin_tag != 2u64) && node_code != 0u64 {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("valid_config_rejected")))
+        }
+
+        let summary = summary_of_config(cfg, "verify")
+        if summary.mixed_port != tag_to_port(s.port_tag) || summary.mode != mode || summary.node_count != 1u64 || summary.rule_count != 0u64 {
+            broken.push(verify.FailureId.invariant("types", verify.FailureKind.Custom("summary_inconsistent")))
+        }
+    }
+}
+
+impl verify.Named<ConfigModelAct> for ConfigValidationModel {
+    fn action_name(_m: Self, a: ConfigModelAct) -> str {
+        match a {
+            ConfigModelAct.SetModeRule => "SetModeRule"
+            ConfigModelAct.SetModeGlobal => "SetModeGlobal"
+            ConfigModelAct.SetModeDirect => "SetModeDirect"
+            ConfigModelAct.CycleProtocol => "CycleProtocol"
+            ConfigModelAct.SetPortZero => "SetPortZero"
+            ConfigModelAct.SetPortValid => "SetPortValid"
+            ConfigModelAct.SetPortOverflow => "SetPortOverflow"
+            ConfigModelAct.ToggleTls => "ToggleTls"
+            ConfigModelAct.ToggleAllowInsecure => "ToggleAllowInsecure"
+            ConfigModelAct.SetPinEmpty => "SetPinEmpty"
+            ConfigModelAct.SetPinValid => "SetPinValid"
+            ConfigModelAct.SetPinInvalid => "SetPinInvalid"
+        }
+    }
+}
+
+test "verify: ConfigValidationModel exhaustively proves config validation invariants" {
+    let sp = verify.spec<ConfigValidationModel, ConfigModelState, ConfigModelAct>(ConfigValidationModel {})
+    let explored = sp.explore(.{ name: "core_types_config_validation" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: validate_node enforces port bounds and forbids allow_insecure" {
+    verify.property(seed: 2026, trials: 250) { mut t =>
+        let port = t.draw<u64>()
+        let tls = t.draw<bool>()
+        let allow_insecure = t.draw<bool>()
+        let proto = tag_to_protocol(t.draw<u64>() % 6u64)
+        let node = ProxyNode {
+            name: "prop-node",
+            protocol: proto,
+            server: "127.0.0.1",
+            port: port,
+            tls: tls,
+            pinned_peer_cert_sha256: "",
+            verify_peer_cert_by_name: "localhost",
+            allow_insecure: allow_insecure,
+        }
+        let code = classify_node_validation(node)
+        if port == 0u64 || port > 65535u64 {
+            code == 3u64
+        } else if allow_insecure {
+            code == 4u64
+        } else {
+            code == 0u64
+        }
+    }
+}
+
+test "verify: is_valid_sha256_hex and TLS cert pin enforcement match contract" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let tls = t.draw<bool>()
+        let choice = t.draw<u64>() % 5u64
+        let pin = if choice == 0u64 {
+            ""
+        } else if choice == 1u64 {
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
+        } else if choice == 2u64 {
+            "0123456789abcdef"
+        } else if choice == 3u64 {
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        } else {
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+        }
+        let hex_ok = is_valid_sha256_hex(pin.clone())
+        let expected_hex = choice == 1u64
+        let node = ProxyNode {
+            name: "pin-node",
+            protocol: ProtocolKind.Trojan,
+            server: "127.0.0.1",
+            port: 443u64,
+            tls: tls,
+            pinned_peer_cert_sha256: pin.clone(),
+            verify_peer_cert_by_name: "localhost",
+            allow_insecure: false,
+        }
+        let code = classify_node_validation(node)
+        let expected_code = if tls && choice >= 2u64 { 5u64 } else { 0u64 }
+        hex_ok == expected_hex && code == expected_code
+    }
+}
+
+test "verify: contract error codes, delay results, and log level roundtrip hold" {
+    verify.property(seed: 7331, trials: 200) { mut t =>
+        let code = tag_to_ipc_error(t.draw<u64>() % 10u64)
+        let num = ipc_error_number(code)
+        let name = ipc_error_name(code)
+        let payload = ipc_error_payload(code, "verify-err")
+        let err_ok = num < 0 && !name.is_empty() && payload.code == num && payload.kind == code && payload.message == "verify-err"
+
+        let d_ms = t.draw<u64>()
+        let ok_res = delay_ok("hk-1", d_ms)
+        let fail_res = delay_failed("hk-1", true, "timeout")
+        let delay_ok_inv = ok_res.alive && !ok_res.timed_out && ok_res.delay_ms == d_ms && !fail_res.alive && fail_res.timed_out && fail_res.delay_ms == 0u64
+
+        let lvl = tag_to_log_level(t.draw<u64>() % 5u64)
+        let lvl_name = log_level_name(lvl)
+        let roundtrip_ok = log_level_name(log_level_from_name(lvl_name.clone())) == lvl_name
+
+        err_ok && delay_ok_inv && roundtrip_ok
+    }
+}

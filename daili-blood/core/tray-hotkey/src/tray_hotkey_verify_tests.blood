@@ -1,0 +1,417 @@
+namespace daili_tray_hotkey
+
+// Formal bounded model-checking and property-based proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable tray menu and hotkey registration transitions via
+// `verify.spec.explore` and checks invariants over pure planners/encoders in `tray_hotkey.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum TrayHotkeyModelAct {
+    ClickLeft
+    ClickRight
+    CmdShowMain
+    CmdToggleSysProxy
+    CmdToggleTun
+    CmdToggleLightweight
+    CmdQuit
+    RegisterValidHotkey
+    RegisterInvalidHotkey
+    FireHotkey
+    UnregisterHotkey
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct TrayHotkeyModelState {
+    pub sys_proxy: bool
+    pub tun_mode: bool
+    pub lightweight: bool
+    pub hotkey_registered: bool
+    pub hotkey_valid: bool
+    pub menu_open: bool
+}
+
+fn valid_model_hotkey() -> HotkeyBinding {
+    HotkeyBinding {
+        modifiers: MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+        vk: 0x41u32,
+    }
+}
+
+fn invalid_model_hotkey() -> HotkeyBinding {
+    HotkeyBinding {
+        modifiers: 0x0080u32,
+        vk: 0u32,
+    }
+}
+
+fn model_to_tray_state(s: TrayHotkeyModelState) -> TrayState {
+    TrayState {
+        sys_proxy: s.sys_proxy,
+        tun_mode: s.tun_mode,
+        mode: "rule",
+        profile_name: "default",
+        lightweight: s.lightweight,
+    }
+}
+
+fn model_state_with_menu(s: TrayHotkeyModelState, menu_open: bool) -> TrayHotkeyModelState {
+    TrayHotkeyModelState {
+        sys_proxy: s.sys_proxy,
+        tun_mode: s.tun_mode,
+        lightweight: s.lightweight,
+        hotkey_registered: s.hotkey_registered,
+        hotkey_valid: s.hotkey_valid,
+        menu_open: menu_open,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TrayHotkeyModel {}
+
+impl verify.Model<TrayHotkeyModelState, TrayHotkeyModelAct> for TrayHotkeyModel {
+    fn init(_m: Self, mut out: Vec<TrayHotkeyModelState>) {
+        out.push(TrayHotkeyModelState {
+            sys_proxy: false,
+            tun_mode: false,
+            lightweight: false,
+            hotkey_registered: false,
+            hotkey_valid: false,
+            menu_open: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: TrayHotkeyModelState, mut out: Vec<TrayHotkeyModelAct>) {
+        out.push(.ClickLeft)
+        out.push(.ClickRight)
+        out.push(.CmdShowMain)
+        out.push(.CmdToggleSysProxy)
+        out.push(.CmdToggleTun)
+        out.push(.CmdToggleLightweight)
+        out.push(.CmdQuit)
+        out.push(.RegisterValidHotkey)
+        out.push(.RegisterInvalidHotkey)
+        out.push(.FireHotkey)
+        out.push(.UnregisterHotkey)
+    }
+
+    fn step(_m: Self, s: TrayHotkeyModelState, a: TrayHotkeyModelAct) -> Option<TrayHotkeyModelState> {
+        match a {
+            .ClickLeft => {
+                match plan_tray_message(TRAY_CALLBACK_MESSAGE, 0u64, WM_LBUTTONUP.to_u64()) {
+                    TrayMessagePlan.ShowMainWindow => .Some(model_state_with_menu(s, false))
+                    _ => .None
+                }
+            }
+            .ClickRight => {
+                match plan_tray_message(TRAY_CALLBACK_MESSAGE, 0u64, WM_RBUTTONUP.to_u64()) {
+                    TrayMessagePlan.ShowContextMenu => .Some(model_state_with_menu(s, true))
+                    _ => .None
+                }
+            }
+            .CmdShowMain => {
+                match plan_tray_message(WM_COMMAND, CMD_SHOW_MAIN.to_u64(), 0u64) {
+                    TrayMessagePlan.DispatchMenu { command: TrayMenuCommand.ShowMain } => {
+                        .Some(model_state_with_menu(s, false))
+                    }
+                    _ => .None
+                }
+            }
+            .CmdToggleSysProxy => {
+                match plan_tray_message(WM_COMMAND, CMD_TOGGLE_SYSPROXY.to_u64(), 0u64) {
+                    TrayMessagePlan.DispatchMenu { command: TrayMenuCommand.ToggleSysProxy } => {
+                        .Some(TrayHotkeyModelState {
+                            sys_proxy: !s.sys_proxy,
+                            tun_mode: s.tun_mode,
+                            lightweight: s.lightweight,
+                            hotkey_registered: s.hotkey_registered,
+                            hotkey_valid: s.hotkey_valid,
+                            menu_open: false,
+                        })
+                    }
+                    _ => .None
+                }
+            }
+            .CmdToggleTun => {
+                match plan_tray_message(WM_COMMAND, CMD_TOGGLE_TUN.to_u64(), 0u64) {
+                    TrayMessagePlan.DispatchMenu { command: TrayMenuCommand.ToggleTun } => {
+                        .Some(TrayHotkeyModelState {
+                            sys_proxy: s.sys_proxy,
+                            tun_mode: !s.tun_mode,
+                            lightweight: s.lightweight,
+                            hotkey_registered: s.hotkey_registered,
+                            hotkey_valid: s.hotkey_valid,
+                            menu_open: false,
+                        })
+                    }
+                    _ => .None
+                }
+            }
+            .CmdToggleLightweight => {
+                match plan_tray_message(WM_COMMAND, CMD_TOGGLE_LIGHTWEIGHT.to_u64(), 0u64) {
+                    TrayMessagePlan.DispatchMenu { command: TrayMenuCommand.ToggleLightweight } => {
+                        .Some(TrayHotkeyModelState {
+                            sys_proxy: s.sys_proxy,
+                            tun_mode: s.tun_mode,
+                            lightweight: !s.lightweight,
+                            hotkey_registered: s.hotkey_registered,
+                            hotkey_valid: s.hotkey_valid,
+                            menu_open: false,
+                        })
+                    }
+                    _ => .None
+                }
+            }
+            .CmdQuit => {
+                match plan_tray_message(WM_COMMAND, CMD_QUIT.to_u64(), 0u64) {
+                    TrayMessagePlan.DispatchMenu { command: TrayMenuCommand.Quit } => {
+                        .Some(TrayHotkeyModelState {
+                            sys_proxy: false,
+                            tun_mode: false,
+                            lightweight: false,
+                            hotkey_registered: false,
+                            hotkey_valid: false,
+                            menu_open: false,
+                        })
+                    }
+                    _ => .None
+                }
+            }
+            .RegisterValidHotkey => {
+                let binding = valid_model_hotkey()
+                if is_valid_hotkey_binding(binding) && is_valid_app_hotkey_id(1i32) {
+                    .Some(TrayHotkeyModelState {
+                        sys_proxy: s.sys_proxy,
+                        tun_mode: s.tun_mode,
+                        lightweight: s.lightweight,
+                        hotkey_registered: true,
+                        hotkey_valid: true,
+                        menu_open: s.menu_open,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .RegisterInvalidHotkey => {
+                let binding = invalid_model_hotkey()
+                if is_valid_hotkey_binding(binding) {
+                    .Some(TrayHotkeyModelState {
+                        sys_proxy: s.sys_proxy,
+                        tun_mode: s.tun_mode,
+                        lightweight: s.lightweight,
+                        hotkey_registered: true,
+                        hotkey_valid: false,
+                        menu_open: s.menu_open,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .FireHotkey => {
+                if !s.hotkey_registered {
+                    .None
+                } else {
+                    let binding = valid_model_hotkey()
+                    let packed = encode_hotkey_lparam(binding)
+                    match plan_tray_message(WM_HOTKEY, 1u64, packed) {
+                        TrayMessagePlan.DispatchHotkey { id: id, binding: got } => {
+                            if id == 1i32 && got == binding {
+                                .Some(TrayHotkeyModelState {
+                                    sys_proxy: !s.sys_proxy,
+                                    tun_mode: s.tun_mode,
+                                    lightweight: s.lightweight,
+                                    hotkey_registered: s.hotkey_registered,
+                                    hotkey_valid: s.hotkey_valid,
+                                    menu_open: s.menu_open,
+                                })
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None
+                    }
+                }
+            }
+            .UnregisterHotkey => {
+                if s.hotkey_registered {
+                    .Some(TrayHotkeyModelState {
+                        sys_proxy: s.sys_proxy,
+                        tun_mode: s.tun_mode,
+                        lightweight: s.lightweight,
+                        hotkey_registered: false,
+                        hotkey_valid: false,
+                        menu_open: s.menu_open,
+                    })
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TrayHotkeyModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. No invalid hotkey binding may ever be registered.
+        if s.hotkey_registered && !s.hotkey_valid {
+            broken.push(verify.FailureId.invariant("tray_hotkey", verify.FailureKind.Custom("invalid_hotkey_registered")))
+        }
+        // 2. Tray menu keeps stable 5-item order, command IDs, and checked flags mirroring state.
+        let items = plan_tray_menu(model_to_tray_state(s))
+        if items.len() != 5u64 {
+            broken.push(verify.FailureId.invariant("tray_hotkey", verify.FailureKind.Custom("menu_len_mismatch")))
+        } else {
+            let order_ok = items[0].command == TrayMenuCommand.ShowMain
+                && items[0].command_id == CMD_SHOW_MAIN
+                && !items[0].checked
+                && items[1].command == TrayMenuCommand.ToggleSysProxy
+                && items[1].command_id == CMD_TOGGLE_SYSPROXY
+                && items[1].checked == s.sys_proxy
+                && items[2].command == TrayMenuCommand.ToggleTun
+                && items[2].command_id == CMD_TOGGLE_TUN
+                && items[2].checked == s.tun_mode
+                && items[3].command == TrayMenuCommand.ToggleLightweight
+                && items[3].command_id == CMD_TOGGLE_LIGHTWEIGHT
+                && items[3].checked == s.lightweight
+                && items[4].command == TrayMenuCommand.Quit
+                && items[4].command_id == CMD_QUIT
+                && !items[4].checked
+            if !order_ok {
+                broken.push(verify.FailureId.invariant("tray_hotkey", verify.FailureKind.Custom("menu_contract_violation")))
+            }
+            // 3. Every planned menu entry roundtrips between command enum and Win32 command ID.
+            let i: u64 = 0u64
+            while i < items.len() {
+                let entry = items[i]
+                if tray_menu_command_id(entry.command) != entry.command_id {
+                    broken.push(verify.FailureId.invariant("tray_hotkey", verify.FailureKind.Custom("cmd_id_mismatch")))
+                }
+                if tray_menu_command_from_id(entry.command_id) != Option.Some(entry.command) {
+                    broken.push(verify.FailureId.invariant("tray_hotkey", verify.FailureKind.Custom("cmd_from_id_mismatch")))
+                }
+                i += 1u64
+            }
+        }
+        // 4. Registered hotkey must always produce a valid DispatchHotkey plan on WM_HOTKEY.
+        if s.hotkey_registered {
+            let binding = valid_model_hotkey()
+            let packed = encode_hotkey_lparam(binding)
+            if plan_tray_message(WM_HOTKEY, 1u64, packed) != (TrayMessagePlan.DispatchHotkey { id: 1i32, binding: binding }) {
+                broken.push(verify.FailureId.invariant("tray_hotkey", verify.FailureKind.Custom("registered_hotkey_not_dispatchable")))
+            }
+        }
+    }
+}
+
+impl verify.Named<TrayHotkeyModelAct> for TrayHotkeyModel {
+    fn action_name(_m: Self, a: TrayHotkeyModelAct) -> str {
+        match a {
+            .ClickLeft => "ClickLeft"
+            .ClickRight => "ClickRight"
+            .CmdShowMain => "CmdShowMain"
+            .CmdToggleSysProxy => "CmdToggleSysProxy"
+            .CmdToggleTun => "CmdToggleTun"
+            .CmdToggleLightweight => "CmdToggleLightweight"
+            .CmdQuit => "CmdQuit"
+            .RegisterValidHotkey => "RegisterValidHotkey"
+            .RegisterInvalidHotkey => "RegisterInvalidHotkey"
+            .FireHotkey => "FireHotkey"
+            .UnregisterHotkey => "UnregisterHotkey"
+        }
+    }
+}
+
+test "verify: TrayHotkeyModel exhaustively proves menu and hotkey safety invariants" {
+    let sp = verify.spec<TrayHotkeyModel, TrayHotkeyModelState, TrayHotkeyModelAct>(TrayHotkeyModel {})
+    let explored = sp.explore(.{ name: "tray_hotkey_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: hotkey lparam encode/decode roundtrips and dispatches valid WM_HOTKEY" {
+    verify.property(seed: 2026, trials: 256) { mut t =>
+        let mods_raw = t.draw<u64>()
+        let vk_raw = t.draw<u64>()
+        let id_raw = t.draw<u64>()
+        let mods = (mods_raw & 0xFFFFu64).to_u32() & HOTKEY_MODIFIER_MASK
+        let vk = 1u32 + (vk_raw % 254u64).to_u32()
+        let id_u32 = (id_raw % 49152u64).to_u32()
+        let binding = HotkeyBinding { modifiers: mods, vk: vk }
+        let packed = encode_hotkey_lparam(binding)
+        let decoded_ok = decode_hotkey_lparam(packed) == binding
+        let valid_ok = is_valid_hotkey_binding(binding) && is_valid_app_hotkey_id(id_u32.to_i32())
+        let dispatch_ok = match plan_tray_message(WM_HOTKEY, id_u32.to_u64(), packed) {
+            TrayMessagePlan.DispatchHotkey { id: got_id, binding: got_binding } => {
+                got_id == id_u32.to_i32() && got_binding == binding
+            }
+            _ => false
+        }
+        valid_ok && decoded_ok && dispatch_ok
+    }
+}
+
+test "verify: plan_tray_message rejects invalid hotkey IDs and bindings" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let offset = t.draw<u64>() % 0x10000u64
+        let bad_vk_offset = t.draw<u64>() % 256u64
+        let valid_packed = encode_hotkey_lparam(valid_model_hotkey())
+        let bad_id_rejected = plan_tray_message(WM_HOTKEY, 0xC000u64 + offset, valid_packed) == TrayMessagePlan.None
+        let zero_vk_rejected = plan_tray_message(WM_HOTKEY, 0u64, encode_hotkey_lparam(HotkeyBinding { modifiers: 0u32, vk: 0u32 })) == TrayMessagePlan.None
+        let high_vk_rejected = plan_tray_message(WM_HOTKEY, 0u64, encode_hotkey_lparam(HotkeyBinding { modifiers: 0u32, vk: 0xFFu32 })) == TrayMessagePlan.None
+        let bad_mod_rejected = plan_tray_message(WM_HOTKEY, 0u64, encode_hotkey_lparam(HotkeyBinding { modifiers: 0x0010u32, vk: 0x41u32 })) == TrayMessagePlan.None
+        let vk_range_ok = !is_valid_virtual_key(0xFFu32 + bad_vk_offset.to_u32())
+        bad_id_rejected && zero_vk_rejected && high_vk_rejected && bad_mod_rejected && vk_range_ok
+    }
+}
+
+test "verify: normalize_hotkey is idempotent and removes ASCII uppercase" {
+    verify.property(seed: 7331, trials: 200) { mut t =>
+        let pick = t.draw<u64>() % 5u64
+        let raw = if pick == 0u64 {
+            "  Ctrl + Shift + A  "
+        } else if pick == 1u64 {
+            "ALT + F12"
+        } else if pick == 2u64 {
+            "   +   "
+        } else if pick == 3u64 {
+            "Super + K"
+        } else {
+            "CTRL+ALT+Z"
+        }
+        let once = normalize_hotkey(raw)
+        let twice = normalize_hotkey(once.clone())
+        let idempotent = twice == once
+        let no_upper = true
+        let i: u64 = 0u64
+        while i < once.len() {
+            let b: u8 = once.byte(i)
+            if b >= 65 && b <= 90 {
+                no_upper = false
+            }
+            i += 1u64
+        }
+        let validity_ok = if pick == 2u64 { !is_valid_hotkey(once) } else { is_valid_hotkey(once) }
+        idempotent && no_upper && validity_ok
+    }
+}
+
+test "verify: plan_tray_menu mirrors state and command IDs reject unknown values" {
+    verify.property(seed: 9001, trials: 200) { mut t =>
+        let bits = t.draw<u64>()
+        let sys_proxy = (bits & 1u64) == 1u64
+        let tun_mode = (bits & 2u64) == 2u64
+        let lightweight = (bits & 4u64) == 4u64
+        let st = TrayState {
+            sys_proxy: sys_proxy,
+            tun_mode: tun_mode,
+            mode: "rule",
+            profile_name: "p",
+            lightweight: lightweight,
+        }
+        let items = plan_tray_menu(st)
+        let checked_ok = items.len() == 5u64
+            && items[0].checked == false
+            && items[1].checked == sys_proxy
+            && items[2].checked == tun_mode
+            && items[3].checked == lightweight
+            && items[4].checked == false
+        let unknown_id = 0x2000u32 + ((bits >> 3) % 0x1000u64).to_u32()
+        let unknown_ok = tray_menu_command_from_id(unknown_id) == Option.None
+        checked_ok && unknown_ok
+    }
+}

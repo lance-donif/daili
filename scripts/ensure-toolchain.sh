@@ -44,7 +44,7 @@ if [ "$need_blood_install" -eq 1 ]; then
   tmp_tar="/tmp/blood-${BLOOD_VERSION}-${target}.tar.gz"
   url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${target}.tar.gz"
   curl -fL --retry 3 -A "$USER_AGENT" -o "$tmp_tar" "$url"
-  tar -xzf "$tmp_tar" -C "$BLOOD_HOME" --strip-components=1 2>/dev/null || tar -xzf "$tmp_tar" -C "$BLOOD_HOME"
+  tar -xzf "$tmp_tar" -C "$BLOOD_HOME"
   rm -f "$tmp_tar"
 fi
 

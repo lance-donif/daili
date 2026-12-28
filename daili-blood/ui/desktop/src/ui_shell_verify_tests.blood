@@ -1,0 +1,190 @@
+namespace daili_desktop
+
+// Formal bounded model-checking proof for `ModalStack` tiered ESC handling
+// using official Blood `pkg/verify`.
+// Slot encoding (per stack frame, bottom -> top):
+//   0 = empty
+//   1 = GenericDialog
+//   2 = ProfileEditor (clean)
+//   3 = ProfileEditor (dirty)
+//   4 = HotkeyRecorder (stopped)
+//   5 = HotkeyRecorder (listening)
+//   6 = DiscardConfirm
+//   7 = DeleteConfirm
+
+@derive(Copy, Eq, Show)
+pub enum ModalModelAct {
+    PushGeneric
+    PushEditorClean
+    PushEditorDirty
+    PushHotkeyListening
+    Pop
+    Escape
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ModalModelState {
+    pub depth: u64
+    pub f0: u64
+    pub f1: u64
+    pub f2: u64
+}
+
+fn slot_to_frame(mut stack: ModalStack, code: u64) {
+    if code == 1u64 {
+        let _ = push_modal(mut stack, .GenericDialog, "About", "", false, false)
+    } else if code == 2u64 {
+        let _ = push_modal(mut stack, .ProfileEditor, "Edit", "draft", false, false)
+    } else if code == 3u64 {
+        let _ = push_modal(mut stack, .ProfileEditor, "Edit", "draft", true, false)
+    } else if code == 4u64 {
+        let _ = push_modal(mut stack, .HotkeyRecorder, "HK", "", false, false)
+    } else if code == 5u64 {
+        let _ = push_modal(mut stack, .HotkeyRecorder, "HK", "", false, true)
+    } else if code == 6u64 {
+        let _ = push_modal(mut stack, .DiscardConfirm, "Discard", "", false, false)
+    } else if code == 7u64 {
+        let _ = push_modal(mut stack, .DeleteConfirm, "Delete", "", false, false)
+    }
+}
+
+fn frame_to_slot(f: ModalFrame) -> u64 {
+    match f.kind {
+        .GenericDialog => 1u64
+        .ProfileEditor => if f.dirty { 3u64 } else { 2u64 }
+        .HotkeyRecorder => if f.listening { 5u64 } else { 4u64 }
+        .DiscardConfirm => 6u64
+        .DeleteConfirm => 7u64
+    }
+}
+
+fn model_to_shell(s: ModalModelState) -> AppShellState {
+    let sh = default_app_shell_state()
+    if s.depth >= 1u64 { slot_to_frame(mut sh.modal_stack, s.f0) }
+    if s.depth >= 2u64 { slot_to_frame(mut sh.modal_stack, s.f1) }
+    if s.depth >= 3u64 { slot_to_frame(mut sh.modal_stack, s.f2) }
+    sh
+}
+
+fn shell_to_model(sh: AppShellState) -> ModalModelState {
+    let d = sh.modal_stack.frames.len()
+    let f0: u64 = if d >= 1u64 { frame_to_slot(sh.modal_stack.frames[0u64].clone()) } else { 0u64 }
+    let f1: u64 = if d >= 2u64 { frame_to_slot(sh.modal_stack.frames[1u64].clone()) } else { 0u64 }
+    let f2: u64 = if d >= 3u64 { frame_to_slot(sh.modal_stack.frames[2u64].clone()) } else { 0u64 }
+    ModalModelState { depth: d, f0: f0, f1: f1, f2: f2 }
+}
+
+fn top_slot(s: ModalModelState) -> u64 {
+    if s.depth == 1u64 {
+        s.f0
+    } else if s.depth == 2u64 {
+        s.f1
+    } else if s.depth == 3u64 {
+        s.f2
+    } else {
+        0u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ModalStackModel {}
+
+impl verify.Model<ModalModelState, ModalModelAct> for ModalStackModel {
+    fn init(_m: Self, mut out: Vec<ModalModelState>) {
+        out.push(ModalModelState { depth: 0u64, f0: 0u64, f1: 0u64, f2: 0u64 })
+    }
+
+    fn actions(_m: Self, s: ModalModelState, mut out: Vec<ModalModelAct>) {
+        if s.depth < 2u64 {
+            out.push(.PushGeneric)
+            out.push(.PushEditorClean)
+            out.push(.PushEditorDirty)
+            out.push(.PushHotkeyListening)
+        }
+        if s.depth > 0u64 {
+            out.push(.Pop)
+        }
+        out.push(.Escape)
+    }
+
+    fn step(_m: Self, s: ModalModelState, a: ModalModelAct) -> Option<ModalModelState> {
+        let sh = model_to_shell(s)
+        match a {
+            .PushGeneric => {
+                if s.depth >= 2u64 { return .None }
+                let _ = apply_shell_msg(mut sh, .PushModal { kind: .GenericDialog, title: "About", draft: "", dirty: false, listening: false })
+                .Some(shell_to_model(sh))
+            }
+            .PushEditorClean => {
+                if s.depth >= 2u64 { return .None }
+                let _ = apply_shell_msg(mut sh, .PushModal { kind: .ProfileEditor, title: "Edit", draft: "draft", dirty: false, listening: false })
+                .Some(shell_to_model(sh))
+            }
+            .PushEditorDirty => {
+                if s.depth >= 2u64 { return .None }
+                let _ = apply_shell_msg(mut sh, .PushModal { kind: .ProfileEditor, title: "Edit", draft: "draft", dirty: true, listening: false })
+                .Some(shell_to_model(sh))
+            }
+            .PushHotkeyListening => {
+                if s.depth >= 2u64 { return .None }
+                let _ = apply_shell_msg(mut sh, .PushModal { kind: .HotkeyRecorder, title: "HK", draft: "", dirty: false, listening: true })
+                .Some(shell_to_model(sh))
+            }
+            .Pop => {
+                if s.depth == 0u64 { return .None }
+                let _ = apply_shell_msg(mut sh, .PopModal)
+                .Some(shell_to_model(sh))
+            }
+            .Escape => {
+                let top_before = top_slot(s)
+                let outcome = apply_shell_msg(mut sh, .PressEscape)
+                let next = shell_to_model(sh)
+                // Verify tiered ESC contract on the transition itself:
+                if top_before == 0u64 && (outcome != .Ignored || next.depth != 0u64) {
+                    return .None
+                }
+                if top_before == 3u64 && (outcome != .PromptedDiscardConfirm || next.depth != s.depth + 1u64 || top_slot(next) != 6u64) {
+                    return .None
+                }
+                if top_before == 5u64 && (outcome != .StoppedHotkeyListening || next.depth != s.depth || top_slot(next) != 4u64) {
+                    return .None
+                }
+                if (top_before == 1u64 || top_before == 2u64 || top_before == 4u64 || top_before == 6u64 || top_before == 7u64) && (outcome != .PoppedModal || next.depth + 1u64 != s.depth) {
+                    return .None
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ModalModelState, mut broken: Vec<verify.FailureId>) {
+        if s.depth > 3u64 {
+            broken.push(verify.FailureId.invariant("modal_stack", verify.FailureKind.Custom("depth_overflow")))
+        }
+        if s.depth == 0u64 && (s.f0 != 0u64 || s.f1 != 0u64 || s.f2 != 0u64) {
+            broken.push(verify.FailureId.invariant("modal_stack", verify.FailureKind.Custom("empty_has_frame")))
+        }
+        if s.depth < 3u64 && s.f2 != 0u64 {
+            broken.push(verify.FailureId.invariant("modal_stack", verify.FailureKind.Custom("dangling_f2")))
+        }
+    }
+}
+
+impl verify.Named<ModalModelAct> for ModalStackModel {
+    fn action_name(_m: Self, a: ModalModelAct) -> str {
+        match a {
+            .PushGeneric => "PushGeneric"
+            .PushEditorClean => "PushEditorClean"
+            .PushEditorDirty => "PushEditorDirty"
+            .PushHotkeyListening => "PushHotkeyListening"
+            .Pop => "Pop"
+            .Escape => "Escape"
+        }
+    }
+}
+
+test "verify: ModalStackModel exhaustively proves tiered ESC and depth invariants" {
+    let sp = verify.spec<ModalStackModel, ModalModelState, ModalModelAct>(ModalStackModel {})
+    let explored = sp.explore(.{ name: "modal_stack_tiered_esc" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}

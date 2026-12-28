@@ -1,0 +1,352 @@
+namespace daili_tls12
+
+// Pure Blood TLS 1.2 end-to-end handshake client & minimal HTTP/1.1 codec.
+// Chains all 7 TLS 1.2 modules (record, prf, aead, x25519, p256, x509, session)
+// for ECDHE-ECDSA-CHACHA20-POLY1305 (0xCCA9). Caps: [], strictly fail-closed.
+
+@derive(Copy, Eq, Show)
+pub enum ClientError {
+    InvalidState
+    HandshakeError
+    VerifyFailed
+    KeyExchangeFailed
+    BadVerifyData
+    RecordError
+    SessionFailed
+    HttpError
+}
+
+@derive(Eq, Show)
+pub struct Tls12ClientConfig {
+    pub sni_host: str
+    pub client_random32: Vec<u8>
+    pub client_ephemeral_priv32: Vec<u8>
+    pub now_unix: u64
+}
+
+@derive(Eq, Show)
+pub struct Tls12HandshakeResult {
+    pub negotiated_suite: u16
+    pub master_secret: Vec<u8>
+    pub traffic_keys: TrafficKeys
+    pub client_finished_wire: Vec<u8>
+    pub expected_server_verify: Vec<u8>
+    pub state: HandshakeState
+}
+
+priv fn cli_append_bytes(mut out: Vec<u8>, src: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn cli_append_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn cli_slice_bytes(src: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = start
+    while i < end {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cli_map_session_err(err: SessionError) -> ClientError {
+    match err {
+        .UnexpectedState => .InvalidState
+        .InvalidServerHello => .HandshakeError
+        .UnsupportedCipherSuite => .HandshakeError
+        .InvalidVerifyData => .BadVerifyData
+        .SequenceOverflow => .SessionFailed
+        .RecordCodecError => .RecordError
+        .AeadRecordError => .SessionFailed
+    }
+}
+
+priv fn cli_map_tls12_err(err: Tls12Error) -> ClientError {
+    match err {
+        .TruncatedRecord => .RecordError
+        .RecordTooLarge => .RecordError
+        .UnsupportedVersion => .RecordError
+        .UnknownContentType => .RecordError
+        .TruncatedHandshake => .HandshakeError
+        .InvalidHandshakeLength => .HandshakeError
+        .UnknownHandshakeType => .HandshakeError
+        .UnsupportedCipherSuite => .HandshakeError
+        .CryptoNotImplemented => .HandshakeError
+    }
+}
+
+priv fn cli_map_ecdsa_err(err: EcdsaError) -> ClientError {
+    match err {
+        .InvalidPublicKey => .VerifyFailed
+        .InvalidSignature => .VerifyFailed
+        .InvalidHashLength => .VerifyFailed
+        .VerificationFailed => .VerifyFailed
+    }
+}
+
+priv fn cli_map_x25519_err(err: X25519Error) -> ClientError {
+    match err {
+        .InvalidScalarLength => .KeyExchangeFailed
+        .InvalidPointLength => .KeyExchangeFailed
+        .LowOrderPoint => .KeyExchangeFailed
+    }
+}
+
+// TLS 1.2 ServerECDHParams for X25519:
+// curve_type = 0x03 (named_curve), named_curve = 0x001D (x25519),
+// public_len = 0x20 (32), followed by curve_pub32.
+pub fn build_server_key_exchange_params(curve_pub32: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x03u8, 0x00u8, 0x1Du8, 0x20u8]
+    cli_append_bytes(mut out, curve_pub32)
+    out
+}
+
+// Verifies the TLS 1.2 ServerKeyExchange ECDSA-P256-SHA256 signature over
+// client_random32 || server_random32 || server_params. Strictly fail-closed.
+pub fn verify_server_key_exchange_sig(
+    server_pub65: Vec<u8>,
+    client_random32: Vec<u8>,
+    server_random32: Vec<u8>,
+    server_params: Vec<u8>,
+    r32: Vec<u8>,
+    s32: Vec<u8>
+) -> bool fails { ClientError } {
+    if client_random32.len() != 32u64 || server_random32.len() != 32u64 {
+        fail ClientError.HandshakeError
+    }
+    if server_params.len() == 0u64 {
+        fail ClientError.HandshakeError
+    }
+    let signed_buf: Vec<u8> = []
+    cli_append_bytes(mut signed_buf, client_random32)
+    cli_append_bytes(mut signed_buf, server_random32)
+    cli_append_bytes(mut signed_buf, server_params)
+    let digest32: Vec<u8> = sha256(signed_buf)
+    let ok: bool = p256_ecdsa_verify(server_pub65, digest32, r32, s32) catch {
+        EcdsaError.InvalidPublicKey => fail cli_map_ecdsa_err(.InvalidPublicKey)
+        EcdsaError.InvalidSignature => fail cli_map_ecdsa_err(.InvalidSignature)
+        EcdsaError.InvalidHashLength => fail cli_map_ecdsa_err(.InvalidHashLength)
+        EcdsaError.VerificationFailed => fail cli_map_ecdsa_err(.VerificationFailed)
+    }
+    if !ok {
+        fail ClientError.VerifyFailed
+    }
+    true
+}
+
+// Executes the full client-side TLS 1.2 handshake cryptography and state transitions:
+// advance_server_hello -> verify_server_key_exchange_sig -> x25519_shared_secret ->
+// derive_master_secret -> derive_chacha_traffic_keys -> client & server Finished verify_data.
+pub fn complete_client_handshake(
+    cfg: Tls12ClientConfig,
+    server_random32: Vec<u8>,
+    server_hello_body: Vec<u8>,
+    server_eph_pub32: Vec<u8>,
+    server_cert_pub65: Vec<u8>,
+    ske_r32: Vec<u8>,
+    ske_s32: Vec<u8>,
+    handshake_transcript_hash32: Vec<u8>
+) -> Tls12HandshakeResult fails { ClientError } {
+    if cfg.client_random32.len() != 32u64 || cfg.client_ephemeral_priv32.len() != 32u64 {
+        fail ClientError.HandshakeError
+    }
+    if server_random32.len() != 32u64 || server_eph_pub32.len() != 32u64 {
+        fail ClientError.HandshakeError
+    }
+    if handshake_transcript_hash32.len() != 32u64 {
+        fail ClientError.HandshakeError
+    }
+
+    let sh_res: (HandshakeState, u16) = advance_server_hello(
+        .ClientHelloSent,
+        server_hello_body.clone()
+    ) catch {
+        SessionError.UnexpectedState => fail cli_map_session_err(.UnexpectedState)
+        SessionError.InvalidServerHello => fail cli_map_session_err(.InvalidServerHello)
+        SessionError.UnsupportedCipherSuite => fail cli_map_session_err(.UnsupportedCipherSuite)
+        SessionError.InvalidVerifyData => fail cli_map_session_err(.InvalidVerifyData)
+        SessionError.SequenceOverflow => fail cli_map_session_err(.SequenceOverflow)
+        SessionError.RecordCodecError => fail cli_map_session_err(.RecordCodecError)
+        SessionError.AeadRecordError => fail cli_map_session_err(.AeadRecordError)
+    }
+    let negotiated_suite: u16 = sh_res.1
+
+    // Ensure server_random32 matches the random field embedded in ServerHello [2..34].
+    let sh_random: Vec<u8> = cli_slice_bytes(server_hello_body, 2u64, 34u64)
+    if !ct_eq(sh_random, server_random32.clone()) {
+        fail ClientError.HandshakeError
+    }
+
+    let server_params: Vec<u8> = build_server_key_exchange_params(server_eph_pub32.clone())
+    let sig_ok: bool = verify_server_key_exchange_sig(
+        server_cert_pub65,
+        cfg.client_random32.clone(),
+        server_random32.clone(),
+        server_params,
+        ske_r32,
+        ske_s32
+    )?
+    if !sig_ok {
+        fail ClientError.VerifyFailed
+    }
+
+    let pre_master_secret: Vec<u8> = x25519_shared_secret(
+        cfg.client_ephemeral_priv32.clone(),
+        server_eph_pub32
+    ) catch {
+        X25519Error.InvalidScalarLength => fail cli_map_x25519_err(.InvalidScalarLength)
+        X25519Error.InvalidPointLength => fail cli_map_x25519_err(.InvalidPointLength)
+        X25519Error.LowOrderPoint => fail cli_map_x25519_err(.LowOrderPoint)
+    }
+
+    let master_secret: Vec<u8> = derive_master_secret(
+        pre_master_secret,
+        cfg.client_random32.clone(),
+        server_random32.clone()
+    )
+
+    let traffic_keys: TrafficKeys = derive_chacha_traffic_keys(
+        master_secret.clone(),
+        server_random32,
+        cfg.client_random32
+    ) catch {
+        SessionError.UnexpectedState => fail cli_map_session_err(.UnexpectedState)
+        SessionError.InvalidServerHello => fail cli_map_session_err(.InvalidServerHello)
+        SessionError.UnsupportedCipherSuite => fail cli_map_session_err(.UnsupportedCipherSuite)
+        SessionError.InvalidVerifyData => fail cli_map_session_err(.InvalidVerifyData)
+        SessionError.SequenceOverflow => fail cli_map_session_err(.SequenceOverflow)
+        SessionError.RecordCodecError => fail cli_map_session_err(.RecordCodecError)
+        SessionError.AeadRecordError => fail cli_map_session_err(.AeadRecordError)
+    }
+
+    let client_verify: Vec<u8> = compute_finished_verify_data(
+        master_secret.clone(),
+        true,
+        handshake_transcript_hash32.clone()
+    )
+    let expected_server_verify: Vec<u8> = compute_finished_verify_data(
+        master_secret.clone(),
+        false,
+        handshake_transcript_hash32
+    )
+
+    let fin_msg = HandshakeMessage {
+        msg_type: .Finished
+        body: client_verify
+    }
+    let client_finished_wire: Vec<u8> = encode_handshake(fin_msg) catch {
+        Tls12Error.TruncatedRecord => fail cli_map_tls12_err(.TruncatedRecord)
+        Tls12Error.RecordTooLarge => fail cli_map_tls12_err(.RecordTooLarge)
+        Tls12Error.UnsupportedVersion => fail cli_map_tls12_err(.UnsupportedVersion)
+        Tls12Error.UnknownContentType => fail cli_map_tls12_err(.UnknownContentType)
+        Tls12Error.TruncatedHandshake => fail cli_map_tls12_err(.TruncatedHandshake)
+        Tls12Error.InvalidHandshakeLength => fail cli_map_tls12_err(.InvalidHandshakeLength)
+        Tls12Error.UnknownHandshakeType => fail cli_map_tls12_err(.UnknownHandshakeType)
+        Tls12Error.UnsupportedCipherSuite => fail cli_map_tls12_err(.UnsupportedCipherSuite)
+        Tls12Error.CryptoNotImplemented => fail cli_map_tls12_err(.CryptoNotImplemented)
+    }
+
+    Tls12HandshakeResult {
+        negotiated_suite: negotiated_suite
+        master_secret: master_secret
+        traffic_keys: traffic_keys
+        client_finished_wire: client_finished_wire
+        expected_server_verify: expected_server_verify
+        state: .ClientFinishedSent
+    }
+}
+
+// Constant-time verification of the server Finished verify_data (12 bytes).
+// Fails closed with ClientError.BadVerifyData on any mismatch or wrong length.
+pub fn verify_server_finished(
+    expected_verify: Vec<u8>,
+    received_verify: Vec<u8>
+) -> bool fails { ClientError } {
+    if expected_verify.len() != TLS12_FINISHED_VERIFY_LEN {
+        fail ClientError.BadVerifyData
+    }
+    if received_verify.len() != TLS12_FINISHED_VERIFY_LEN {
+        fail ClientError.BadVerifyData
+    }
+    if !ct_eq(expected_verify, received_verify) {
+        fail ClientError.BadVerifyData
+    }
+    true
+}
+
+// Builds a minimal HTTP/1.1 GET request for subscription fetching.
+pub fn build_http_get_request(host: str, path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    cli_append_str(mut out, "GET ")
+    cli_append_str(mut out, path)
+    cli_append_str(mut out, " HTTP/1.1\r\nHost: ")
+    cli_append_str(mut out, host)
+    cli_append_str(mut out, "\r\nConnection: close\r\n\r\n")
+    out
+}
+
+priv fn cli_starts_with_http_prefix(raw: Vec<u8>) -> bool {
+    if raw.len() < 12u64 {
+        return false
+    }
+    let is_http: bool = raw[0u64] == 72u8 &&
+        raw[1u64] == 84u8 &&
+        raw[2u64] == 84u8 &&
+        raw[3u64] == 80u8 &&
+        raw[4u64] == 47u8 &&
+        raw[5u64] == 49u8 &&
+        raw[6u64] == 46u8
+    let minor_ok: bool = raw[7u64] == 49u8 || raw[7u64] == 48u8
+    let space_ok: bool = raw[8u64] == 32u8
+    is_http && minor_ok && space_ok
+}
+
+// Parses HTTP/1.x status code and body after "\r\n\r\n".
+// Fails closed with ClientError.HttpError on malformed status lines or missing header terminator.
+pub fn parse_http_response_body(raw: Vec<u8>) -> (u16, Vec<u8>) fails { ClientError } {
+    if !cli_starts_with_http_prefix(raw.clone()) {
+        fail ClientError.HttpError
+    }
+    let d0: u8 = raw[9u64]
+    let d1: u8 = raw[10u64]
+    let d2: u8 = raw[11u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        fail ClientError.HttpError
+    }
+    let status_u64: u64 = ((d0 - 48u8).to_u64() * 100u64) +
+        ((d1 - 48u8).to_u64() * 10u64) +
+        (d2 - 48u8).to_u64()
+    if raw.len() > 12u64 {
+        let sep: u8 = raw[12u64]
+        if sep != 32u8 && sep != 13u8 && sep != 10u8 {
+            fail ClientError.HttpError
+        }
+    }
+
+    let body_start: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 9u64
+    while i + 3u64 < raw.len() && !found {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            body_start = i + 4u64
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        fail ClientError.HttpError
+    }
+    let body: Vec<u8> = cli_slice_bytes(raw, body_start, raw.len())
+    (status_u64.to_u16(), body)
+}

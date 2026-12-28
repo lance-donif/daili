@@ -1,0 +1,265 @@
+namespace daili_platform_win32
+
+// Formal bounded model-checking proofs and property-based checks using official
+// Blood `pkg/verify`. Pure contract/state/flag verification only (no Win32 FFI
+// calls, runs on Linux/macOS/Windows).
+
+@derive(Copy, Eq, Show)
+pub enum TrayModelAct {
+    Add
+    Update
+    Delete
+    DispatchDashboard
+    DispatchSysProxy
+    DispatchQuit
+    DispatchCancelled
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct TrayModelState {
+    pub active: bool
+    pub callback_valid: bool
+    pub updates: u64
+    pub last_cmd_tag: u64
+}
+
+fn model_callback_msg(valid: bool) -> u32 {
+    if valid {
+        WM_TRAYICON
+    } else {
+        WM_NULL
+    }
+}
+
+fn model_to_tray(s: TrayModelState) -> TrayLifecycleState {
+    TrayLifecycleState {
+        active: s.active,
+        icon_id: 1u32,
+        callback_msg: model_callback_msg(s.callback_valid),
+        updates: s.updates,
+    }
+}
+
+fn tray_to_model(st: TrayLifecycleState, callback_valid: bool, last_cmd_tag: u64) -> TrayModelState {
+    TrayModelState {
+        active: st.active,
+        callback_valid: callback_valid,
+        updates: if st.updates > 4u64 { 4u64 } else { st.updates },
+        last_cmd_tag: last_cmd_tag,
+    }
+}
+
+fn cmd_tag_to_id(tag: u64) -> u32 {
+    if tag == 1u64 {
+        CMD_TOGGLE_DASHBOARD
+    } else if tag == 2u64 {
+        CMD_TOGGLE_SYSPROXY
+    } else if tag == 3u64 {
+        CMD_QUIT
+    } else {
+        0u32
+    }
+}
+
+fn cmd_tag_matches_action(tag: u64, act: TrayMenuAction) -> bool {
+    if tag == 1u64 {
+        act == TrayMenuAction.ToggleDashboard
+    } else if tag == 2u64 {
+        act == TrayMenuAction.ToggleSystemProxy
+    } else if tag == 3u64 {
+        act == TrayMenuAction.Quit
+    } else {
+        act == TrayMenuAction.Cancelled
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TrayLifecycleModel {}
+
+impl verify.Model<TrayModelState, TrayModelAct> for TrayLifecycleModel {
+    fn init(_m: Self, mut out: Vec<TrayModelState>) {
+        let valid_init = new_tray_lifecycle_state(1u32, WM_TRAYICON)
+        let invalid_init = new_tray_lifecycle_state(1u32, WM_NULL)
+        out.push(tray_to_model(valid_init, true, 0u64))
+        out.push(tray_to_model(invalid_init, false, 0u64))
+    }
+
+    fn actions(_m: Self, _s: TrayModelState, mut out: Vec<TrayModelAct>) {
+        out.push(TrayModelAct.Add)
+        out.push(TrayModelAct.Update)
+        out.push(TrayModelAct.Delete)
+        out.push(TrayModelAct.DispatchDashboard)
+        out.push(TrayModelAct.DispatchSysProxy)
+        out.push(TrayModelAct.DispatchQuit)
+        out.push(TrayModelAct.DispatchCancelled)
+    }
+
+    fn step(_m: Self, s: TrayModelState, a: TrayModelAct) -> Option<TrayModelState> {
+        let real = model_to_tray(s)
+        match a {
+            TrayModelAct.Add => {
+                let next = tray_state_on_add(real) catch { _ => return Option.None }
+                Option.Some(tray_to_model(next, s.callback_valid, s.last_cmd_tag))
+            }
+            TrayModelAct.Update => {
+                if s.updates >= 4u64 {
+                    Option.None
+                } else {
+                    let next = tray_state_on_update(real) catch { _ => return Option.None }
+                    Option.Some(tray_to_model(next, s.callback_valid, s.last_cmd_tag))
+                }
+            }
+            TrayModelAct.Delete => {
+                let next = tray_state_on_delete(real) catch { _ => return Option.None }
+                Option.Some(tray_to_model(next, s.callback_valid, s.last_cmd_tag))
+            }
+            TrayModelAct.DispatchDashboard => {
+                let _ = dispatch_tray_menu_command(CMD_TOGGLE_DASHBOARD)
+                Option.Some(TrayModelState {
+                    active: s.active,
+                    callback_valid: s.callback_valid,
+                    updates: s.updates,
+                    last_cmd_tag: 1u64,
+                })
+            }
+            TrayModelAct.DispatchSysProxy => {
+                let _ = dispatch_tray_menu_command(CMD_TOGGLE_SYSPROXY)
+                Option.Some(TrayModelState {
+                    active: s.active,
+                    callback_valid: s.callback_valid,
+                    updates: s.updates,
+                    last_cmd_tag: 2u64,
+                })
+            }
+            TrayModelAct.DispatchQuit => {
+                let _ = dispatch_tray_menu_command(CMD_QUIT)
+                Option.Some(TrayModelState {
+                    active: s.active,
+                    callback_valid: s.callback_valid,
+                    updates: s.updates,
+                    last_cmd_tag: 3u64,
+                })
+            }
+            TrayModelAct.DispatchCancelled => {
+                let _ = dispatch_tray_menu_command(0u32)
+                Option.Some(TrayModelState {
+                    active: s.active,
+                    callback_valid: s.callback_valid,
+                    updates: s.updates,
+                    last_cmd_tag: 0u64,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TrayModelState, mut broken: Vec<verify.FailureId>) {
+        let cb = model_callback_msg(s.callback_valid)
+        if s.callback_valid != is_valid_callback_message(cb) {
+            broken.push(verify.FailureId.invariant("win32_tray", verify.FailureKind.Custom("callback_validity_mismatch")))
+        }
+        if !s.callback_valid && s.active {
+            broken.push(verify.FailureId.invariant("win32_tray", verify.FailureKind.Custom("invalid_callback_active")))
+        }
+        if !s.callback_valid && s.updates > 0u64 {
+            broken.push(verify.FailureId.invariant("win32_tray", verify.FailureKind.Custom("invalid_callback_updated")))
+        }
+        if s.updates > 4u64 {
+            broken.push(verify.FailureId.invariant("win32_tray", verify.FailureKind.Custom("update_bound_exceeded")))
+        }
+        let dispatched = dispatch_tray_menu_command(cmd_tag_to_id(s.last_cmd_tag))
+        if !cmd_tag_matches_action(s.last_cmd_tag, dispatched) {
+            broken.push(verify.FailureId.invariant("win32_tray", verify.FailureKind.Custom("menu_dispatch_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<TrayModelAct> for TrayLifecycleModel {
+    fn action_name(_m: Self, a: TrayModelAct) -> str {
+        match a {
+            TrayModelAct.Add => "Add"
+            TrayModelAct.Update => "Update"
+            TrayModelAct.Delete => "Delete"
+            TrayModelAct.DispatchDashboard => "DispatchDashboard"
+            TrayModelAct.DispatchSysProxy => "DispatchSysProxy"
+            TrayModelAct.DispatchQuit => "DispatchQuit"
+            TrayModelAct.DispatchCancelled => "DispatchCancelled"
+        }
+    }
+}
+
+test "verify: TrayLifecycleModel exhaustively proves safety invariants" {
+    let sp = verify.spec<TrayLifecycleModel, TrayModelState, TrayModelAct>(TrayLifecycleModel {})
+    let explored = sp.explore(.{ name: "win32_tray_lifecycle_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: make_proxy_plan enforces valid port range and registry flag consistency" {
+    verify.property(seed: 1001, trials: 200) { mut t =>
+        let enabled = t.draw<bool>()
+        let port = t.draw<u64>()
+        let plan = make_proxy_plan(enabled, port)
+        let reg_flag = registry_enable_flag(plan.clone())
+        let expected_flag = if plan.enabled { 1u32 } else { 0u32 }
+        let flag_ok = reg_flag == expected_flag
+        let port_ok = if port == 0u64 || port > 65535u64 {
+            !plan.enabled && plan.port == 7897u64 && reg_flag == 0u32
+        } else {
+            plan.enabled == enabled && plan.port == port
+        }
+        flag_ok && port_ok
+    }
+}
+
+test "verify: decode_wm_hotkey roundtrips pack_hotkey_lparam and rejects invalid inputs" {
+    verify.property(seed: 2002, trials: 200) { mut t =>
+        let raw_id = t.draw<u64>()
+        let id = (raw_id % 0xC000u64).to_i32()
+        let ctrl = t.draw<bool>()
+        let alt = t.draw<bool>()
+        let shift = t.draw<bool>()
+        let win = t.draw<bool>()
+        let norepeat = t.draw<bool>()
+        let mods = build_hotkey_modifiers(ctrl, alt, shift, win, norepeat)
+        let vk = ((t.draw<u64>() % 0xFEu64) + 1u64).to_u32()
+        let lp = pack_hotkey_lparam(mods, vk)
+        let decoded = decode_wm_hotkey(WM_HOTKEY, id.to_u64(), lp)
+        let roundtrip_ok = decoded == (Option.Some(HotkeyEvent { id: id, modifiers: mods, vk: vk }))
+        let wrong_msg_rejected = decode_wm_hotkey(WM_COMMAND, id.to_u64(), lp) == Option.None
+        let reserved_id_rejected = decode_wm_hotkey(WM_HOTKEY, 0xC000u64, lp) == Option.None
+        let bad_vk_rejected = decode_wm_hotkey(WM_HOTKEY, id.to_u64(), pack_hotkey_lparam(mods, 0u32)) == Option.None
+        roundtrip_ok && wrong_msg_rejected && reserved_id_rejected && bad_vk_rejected
+    }
+}
+
+test "verify: classify_service_state partitions SCM states and preserves unknown raw codes" {
+    verify.property(seed: 3003, trials: 200) { mut t =>
+        let raw = t.draw<u32>()
+        let st = classify_service_state(raw)
+        if raw == SERVICE_STOPPED {
+            st == ServiceRunState.Stopped
+        } else if raw == SERVICE_START_PENDING {
+            st == ServiceRunState.StartPending
+        } else if raw == SERVICE_STOP_PENDING {
+            st == ServiceRunState.StopPending
+        } else if raw == SERVICE_RUNNING {
+            st == ServiceRunState.Running
+        } else {
+            st == (ServiceRunState.Other { raw: raw })
+        }
+    }
+}
+
+test "verify: pure Win32 handle, buffer, metric, and menu validators enforce exact closed bounds" {
+    verify.property(seed: 4004, trials: 200) { mut t =>
+        let h = t.draw<u64>()
+        let handle_ok = is_valid_job_handle(h) == (h != 0u64 && h != INVALID_HANDLE_VALUE)
+            && is_valid_io_handle(h) == is_valid_job_handle(h)
+        let len = t.draw<u32>()
+        let len_ok = is_valid_io_buffer_len(len) == (len > 0u32 && len <= MAX_IO_BUFFER_BYTES)
+        let idx = t.draw<i32>()
+        let idx_ok = is_valid_metric_index(idx) == (idx >= 0i32 && idx <= SM_MAX_KNOWN_INDEX)
+        let cmd = t.draw<u32>()
+        let cmd_ok = is_valid_menu_command_id(cmd) == (cmd >= 1u32 && cmd <= MAX_MENU_COMMAND_ID)
+        handle_ok && len_ok && idx_ok && cmd_ok
+    }
+}

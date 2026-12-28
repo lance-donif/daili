@@ -7,4 +7,7 @@ Package {
         description: "Clash Verge Rev rewritten in Blood (Windows x64)"
         company: "daili"
     }
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
 }

@@ -1,0 +1,375 @@
+namespace daili_tls12
+
+// RFC 5246 TLS 1.2 Phase 5 handshake state machine and RFC 7905
+// ChaCha20-Poly1305 encrypted record layer (pure Blood, caps: []).
+// Strictly fail-closed: rejects invalid states, downgrade versions,
+// non-allowlisted suites, sequence overflow, and authentication failures.
+
+pub const TLS12_FINISHED_VERIFY_LEN: u64 = 12u64
+pub const TLS12_CHACHA_KEY_BLOCK_LEN: u64 = 88u64
+pub const TLS12_AAD_LEN: u64 = 13u64
+pub const TLS12_SERVER_HELLO_MIN_LEN: u64 = 38u64
+pub const TLS12_MAX_SESSION_ID_LEN: u64 = 32u64
+pub const TLS12_MAX_SEQ: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+@derive(Copy, Eq, Show)
+pub enum HandshakeState {
+    Initial
+    ClientHelloSent
+    ServerHelloReceived
+    CertificateReceived
+    ServerKeyExchangeReceived
+    ServerHelloDoneReceived
+    KeysDerived
+    ClientFinishedSent
+    Established
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionError {
+    UnexpectedState
+    InvalidServerHello
+    UnsupportedCipherSuite
+    InvalidVerifyData
+    SequenceOverflow
+    RecordCodecError
+    AeadRecordError
+}
+
+@derive(Eq, Show)
+pub struct TrafficKeys {
+    pub client_write_key: Vec<u8>
+    pub server_write_key: Vec<u8>
+    pub client_write_iv: Vec<u8>
+    pub server_write_iv: Vec<u8>
+    pub client_seq: u64
+    pub server_seq: u64
+}
+
+priv fn session_slice_bytes(src: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = start
+    while i < end {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn session_concat_bytes(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < a.len() {
+        out.push(a[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < b.len() {
+        out.push(b[j])
+        j += 1u64
+    }
+    out
+}
+
+priv fn session_push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+}
+
+priv fn session_read_u16_be(bytes: Vec<u8>, offset: u64) -> u16 {
+    let hi: u16 = bytes[offset].to_u16()
+    let lo: u16 = bytes[offset + 1u64].to_u16()
+    (hi << 8u16) | lo
+}
+
+priv fn session_seal_aead(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    plaintext: Vec<u8>
+) -> (Vec<u8>, Vec<u8>) fails { SessionError } {
+    aead_chacha20_poly1305_seal(key32, nonce12, aad, plaintext) catch {
+        AeadError.InvalidKeyLength => fail SessionError.AeadRecordError
+        AeadError.InvalidNonceLength => fail SessionError.AeadRecordError
+        AeadError.InvalidTagLength => fail SessionError.AeadRecordError
+        AeadError.AuthFailed => fail SessionError.AeadRecordError
+    }
+}
+
+priv fn session_open_aead(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    ciphertext: Vec<u8>,
+    tag16: Vec<u8>
+) -> Vec<u8> fails { SessionError } {
+    aead_chacha20_poly1305_open(key32, nonce12, aad, ciphertext, tag16) catch {
+        AeadError.InvalidKeyLength => fail SessionError.AeadRecordError
+        AeadError.InvalidNonceLength => fail SessionError.AeadRecordError
+        AeadError.InvalidTagLength => fail SessionError.AeadRecordError
+        AeadError.AuthFailed => fail SessionError.AeadRecordError
+    }
+}
+
+priv fn session_encode_record(rec: TlsRecord) -> Vec<u8> fails { SessionError } {
+    encode_record(rec) catch {
+        Tls12Error.TruncatedRecord => fail SessionError.RecordCodecError
+        Tls12Error.RecordTooLarge => fail SessionError.RecordCodecError
+        Tls12Error.UnsupportedVersion => fail SessionError.RecordCodecError
+        Tls12Error.UnknownContentType => fail SessionError.RecordCodecError
+        Tls12Error.TruncatedHandshake => fail SessionError.RecordCodecError
+        Tls12Error.InvalidHandshakeLength => fail SessionError.RecordCodecError
+        Tls12Error.UnknownHandshakeType => fail SessionError.RecordCodecError
+        Tls12Error.UnsupportedCipherSuite => fail SessionError.RecordCodecError
+        Tls12Error.CryptoNotImplemented => fail SessionError.RecordCodecError
+    }
+}
+
+priv fn session_decode_record(wire: Vec<u8>) -> (TlsRecord, u64) fails { SessionError } {
+    decode_record(wire) catch {
+        Tls12Error.TruncatedRecord => fail SessionError.RecordCodecError
+        Tls12Error.RecordTooLarge => fail SessionError.RecordCodecError
+        Tls12Error.UnsupportedVersion => fail SessionError.RecordCodecError
+        Tls12Error.UnknownContentType => fail SessionError.RecordCodecError
+        Tls12Error.TruncatedHandshake => fail SessionError.RecordCodecError
+        Tls12Error.InvalidHandshakeLength => fail SessionError.RecordCodecError
+        Tls12Error.UnknownHandshakeType => fail SessionError.RecordCodecError
+        Tls12Error.UnsupportedCipherSuite => fail SessionError.RecordCodecError
+        Tls12Error.CryptoNotImplemented => fail SessionError.RecordCodecError
+    }
+}
+
+priv fn session_negotiate_suite(suite: u16) -> u16 fails { SessionError } {
+    negotiate_cipher_suite(suite) catch {
+        Tls12Error.TruncatedRecord => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.RecordTooLarge => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.UnsupportedVersion => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.UnknownContentType => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.TruncatedHandshake => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.InvalidHandshakeLength => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.UnknownHandshakeType => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.UnsupportedCipherSuite => fail SessionError.UnsupportedCipherSuite
+        Tls12Error.CryptoNotImplemented => fail SessionError.UnsupportedCipherSuite
+    }
+}
+
+// RFC 7905 / RFC 5246 §6.3: key_block (88 bytes) =
+// client_write_key(32) || server_write_key(32) || client_write_iv(12) || server_write_iv(12).
+pub fn derive_chacha_traffic_keys(
+    master_secret: Vec<u8>,
+    server_random: Vec<u8>,
+    client_random: Vec<u8>
+) -> TrafficKeys fails { SessionError } {
+    let key_block: Vec<u8> = derive_key_block(
+        master_secret,
+        server_random,
+        client_random,
+        TLS12_CHACHA_KEY_BLOCK_LEN
+    )
+    if key_block.len() != TLS12_CHACHA_KEY_BLOCK_LEN {
+        fail SessionError.AeadRecordError
+    }
+    let client_key: Vec<u8> = session_slice_bytes(key_block.clone(), 0u64, 32u64)
+    let server_key: Vec<u8> = session_slice_bytes(key_block.clone(), 32u64, 64u64)
+    let client_iv: Vec<u8> = session_slice_bytes(key_block.clone(), 64u64, 76u64)
+    let server_iv: Vec<u8> = session_slice_bytes(key_block, 76u64, 88u64)
+    TrafficKeys {
+        client_write_key: client_key
+        server_write_key: server_key
+        client_write_iv: client_iv
+        server_write_iv: server_iv
+        client_seq: 0u64
+        server_seq: 0u64
+    }
+}
+
+// RFC 7905 §2: 12-byte implicit IV XOR right-aligned 8-byte big-endian sequence number.
+pub fn build_chacha_nonce(iv12: Vec<u8>, seq: u64) -> Vec<u8> fails { SessionError } {
+    if iv12.len() != CHACHA20_NONCE_SIZE {
+        fail SessionError.AeadRecordError
+    }
+    let seq_bytes: Vec<u8> = []
+    session_push_u64_be(mut seq_bytes, seq)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out.push(iv12[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        out.push(iv12[4u64 + j] ^ seq_bytes[j])
+        j += 1u64
+    }
+    out
+}
+
+// RFC 5246 §6.2.3.3: 13-byte AAD = seq_be8 || content_type || 0x03 || 0x03 || len_be2.
+pub fn build_tls12_aad(seq: u64, content_type_byte: u8, payload_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    session_push_u64_be(mut out, seq)
+    out.push(content_type_byte)
+    out.push(TLS12_VERSION_MAJOR)
+    out.push(TLS12_VERSION_MINOR)
+    out.push(((payload_len >> 8u64) & 0xFFu64).to_u8())
+    out.push((payload_len & 0xFFu64).to_u8())
+    out
+}
+
+// Seals an ApplicationData record with client_write_key/iv and increments client_seq.
+pub fn seal_app_record(keys: TrafficKeys, plaintext: Vec<u8>) -> (Vec<u8>, TrafficKeys) fails { SessionError } {
+    if keys.client_seq == TLS12_MAX_SEQ {
+        fail SessionError.SequenceOverflow
+    }
+    let pt_len: u64 = plaintext.len()
+    if pt_len > TLS12_MAX_PLAINTEXT_LEN - POLY1305_TAG_SIZE {
+        fail SessionError.RecordCodecError
+    }
+    let nonce: Vec<u8> = build_chacha_nonce(keys.client_write_iv.clone(), keys.client_seq)?
+    let ct_byte: u8 = content_type_to_u8(.ApplicationData)
+    let aad: Vec<u8> = build_tls12_aad(keys.client_seq, ct_byte, pt_len)
+    let sealed: (Vec<u8>, Vec<u8>) = session_seal_aead(
+        keys.client_write_key.clone(),
+        nonce,
+        aad,
+        plaintext
+    )?
+    let rec_payload: Vec<u8> = session_concat_bytes(sealed.0, sealed.1)
+    let rec = TlsRecord {
+        content_type: .ApplicationData
+        version_major: TLS12_VERSION_MAJOR
+        version_minor: TLS12_VERSION_MINOR
+        payload: rec_payload
+    }
+    let wire: Vec<u8> = session_encode_record(rec)?
+    let next_keys = TrafficKeys {
+        client_write_key: keys.client_write_key.clone()
+        server_write_key: keys.server_write_key.clone()
+        client_write_iv: keys.client_write_iv.clone()
+        server_write_iv: keys.server_write_iv.clone()
+        client_seq: keys.client_seq + 1u64
+        server_seq: keys.server_seq
+    }
+    (wire, next_keys)
+}
+
+// Opens an ApplicationData record with server_write_key/iv and increments server_seq.
+pub fn open_app_record(keys: TrafficKeys, record_wire: Vec<u8>) -> (Vec<u8>, TrafficKeys) fails { SessionError } {
+    if keys.server_seq == TLS12_MAX_SEQ {
+        fail SessionError.SequenceOverflow
+    }
+    let wire_len: u64 = record_wire.len()
+    let decoded: (TlsRecord, u64) = session_decode_record(record_wire)?
+    let rec: TlsRecord = decoded.0
+    let consumed: u64 = decoded.1
+    if consumed != wire_len {
+        fail SessionError.RecordCodecError
+    }
+    let is_app_data: bool = match rec.content_type {
+        .ChangeCipherSpec => false
+        .Alert => false
+        .Handshake => false
+        .ApplicationData => true
+    }
+    if !is_app_data {
+        fail SessionError.RecordCodecError
+    }
+    let payload_len: u64 = rec.payload.len()
+    if payload_len < POLY1305_TAG_SIZE {
+        fail SessionError.AeadRecordError
+    }
+    let ct_len: u64 = payload_len - POLY1305_TAG_SIZE
+    let ciphertext: Vec<u8> = session_slice_bytes(rec.payload.clone(), 0u64, ct_len)
+    let tag16: Vec<u8> = session_slice_bytes(rec.payload, ct_len, payload_len)
+    let nonce: Vec<u8> = build_chacha_nonce(keys.server_write_iv.clone(), keys.server_seq)?
+    let ct_byte: u8 = content_type_to_u8(.ApplicationData)
+    let aad: Vec<u8> = build_tls12_aad(keys.server_seq, ct_byte, ct_len)
+    let plaintext: Vec<u8> = session_open_aead(
+        keys.server_write_key.clone(),
+        nonce,
+        aad,
+        ciphertext,
+        tag16
+    )?
+    let next_keys = TrafficKeys {
+        client_write_key: keys.client_write_key.clone()
+        server_write_key: keys.server_write_key.clone()
+        client_write_iv: keys.client_write_iv.clone()
+        server_write_iv: keys.server_write_iv.clone()
+        client_seq: keys.client_seq
+        server_seq: keys.server_seq + 1u64
+    }
+    (plaintext, next_keys)
+}
+
+// RFC 5246 §7.4.9: verify_data = PRF(master_secret, finished_label, Hash(handshake_messages))[0..11].
+pub fn compute_finished_verify_data(
+    master_secret: Vec<u8>,
+    is_client: bool,
+    handshake_hash32: Vec<u8>
+) -> Vec<u8> {
+    let label: str = if is_client { "client finished" } else { "server finished" }
+    prf_sha256(master_secret, label, handshake_hash32, TLS12_FINISHED_VERIFY_LEN)
+}
+
+// Advances HandshakeState from ClientHelloSent -> ServerHelloReceived after validating
+// TLS 1.2 (0x0303), null compression, extension framing, and AEAD cipher suite allowlist.
+pub fn advance_server_hello(
+    state: HandshakeState,
+    server_hello_body: Vec<u8>
+) -> (HandshakeState, u16) fails { SessionError } {
+    let valid_state: bool = match state {
+        .Initial => false
+        .ClientHelloSent => true
+        .ServerHelloReceived => false
+        .CertificateReceived => false
+        .ServerKeyExchangeReceived => false
+        .ServerHelloDoneReceived => false
+        .KeysDerived => false
+        .ClientFinishedSent => false
+        .Established => false
+        .Failed => false
+    }
+    if !valid_state {
+        fail SessionError.UnexpectedState
+    }
+    let body_len: u64 = server_hello_body.len()
+    if body_len < TLS12_SERVER_HELLO_MIN_LEN {
+        fail SessionError.InvalidServerHello
+    }
+    if server_hello_body[0u64] != TLS12_VERSION_MAJOR || server_hello_body[1u64] != TLS12_VERSION_MINOR {
+        fail SessionError.InvalidServerHello
+    }
+    let sid_len: u64 = server_hello_body[34u64].to_u64()
+    if sid_len > TLS12_MAX_SESSION_ID_LEN {
+        fail SessionError.InvalidServerHello
+    }
+    let suite_off: u64 = 35u64 + sid_len
+    if suite_off + 3u64 > body_len {
+        fail SessionError.InvalidServerHello
+    }
+    let suite: u16 = session_read_u16_be(server_hello_body.clone(), suite_off)
+    let compression: u8 = server_hello_body[suite_off + 2u64]
+    if compression != 0u8 {
+        fail SessionError.InvalidServerHello
+    }
+    let ext_off: u64 = suite_off + 3u64
+    if ext_off < body_len {
+        if ext_off + 2u64 > body_len {
+            fail SessionError.InvalidServerHello
+        }
+        let ext_len: u64 = session_read_u16_be(server_hello_body, ext_off).to_u64()
+        if ext_off + 2u64 + ext_len != body_len {
+            fail SessionError.InvalidServerHello
+        }
+    }
+    let negotiated: u16 = session_negotiate_suite(suite)?
+    (.ServerHelloReceived, negotiated)
+}

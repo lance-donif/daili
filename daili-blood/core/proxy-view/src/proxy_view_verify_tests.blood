@@ -1,0 +1,300 @@
+namespace daili_proxy_view
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores proxy alive/dead selection, delay bucket, and sort mode
+// transitions via `verify.spec.explore` and checks property-based invariants via
+// `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum ProxyViewModelAct {
+    ToggleAAlive
+    ToggleBAlive
+    CycleADelay
+    CycleBDelay
+    SetSortDefault
+    SetSortDelayAsc
+    SetSortNameAsc
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ProxyViewModelState {
+    pub a_alive: bool
+    pub a_delay_bucket: u64
+    pub b_alive: bool
+    pub b_delay_bucket: u64
+    pub sort_tag: u64
+}
+
+fn bucket_to_delay(bucket: u64) -> u64 {
+    if bucket == 0u64 {
+        0u64
+    } else if bucket == 1u64 {
+        40u64
+    } else {
+        120u64
+    }
+}
+
+fn next_delay_bucket(bucket: u64) -> u64 {
+    if bucket == 0u64 {
+        1u64
+    } else if bucket == 1u64 {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+fn tag_to_sort_mode(tag: u64) -> SortMode {
+    if tag == 0u64 {
+        .Default
+    } else if tag == 1u64 {
+        .DelayAsc
+    } else {
+        .NameAsc
+    }
+}
+
+fn model_to_items(s: ProxyViewModelState) -> Vec<ProxyStatusItem> {
+    [
+        ProxyStatusItem {
+            name: "node-a".clone(),
+            protocol: "ss".clone(),
+            delay_ms: bucket_to_delay(s.a_delay_bucket),
+            alive: s.a_alive,
+        },
+        ProxyStatusItem {
+            name: "node-b".clone(),
+            protocol: "vless".clone(),
+            delay_ms: bucket_to_delay(s.b_delay_bucket),
+            alive: s.b_alive,
+        },
+    ]
+}
+
+fn check_delay_order(sorted: Vec<ProxyStatusItem>) -> bool {
+    let seen_unranked = false
+    let ok = true
+    for item in sorted {
+        let ranked = is_ranked_delay(item)
+        if seen_unranked && ranked {
+            ok = false
+        } else if !ranked {
+            seen_unranked = true
+        }
+    }
+    ok
+}
+
+fn check_fastest_invariant(items: Vec<ProxyStatusItem>) -> bool {
+    let best = fastest_alive(items.clone())
+    match best {
+        .Some(chosen) => {
+            if !chosen.alive || chosen.delay_ms == 0u64 {
+                false
+            } else {
+                let ok = true
+                for item in items {
+                    if is_ranked_delay(item) && chosen.delay_ms > item.delay_ms {
+                        ok = false
+                    }
+                }
+                ok
+            }
+        }
+        .None => {
+            let ok = true
+            for item in items {
+                if is_ranked_delay(item) {
+                    ok = false
+                }
+            }
+            ok
+        }
+    }
+}
+
+fn draw_sample_items(n: u64, seed_a: u64, seed_b: u64) -> Vec<ProxyStatusItem> {
+    let out: Vec<ProxyStatusItem> = []
+    let i: u64 = 0u64
+    while i < n {
+        let mixed = seed_a ^ (seed_b + i * 2654435761u64)
+        let alive = (mixed % 2u64) == 1u64
+        let delay_ms = (mixed / 2u64) % 500u64
+        out.push(ProxyStatusItem {
+            name: "node-${i}".clone(),
+            protocol: "ss".clone(),
+            delay_ms: delay_ms,
+            alive: alive,
+        })
+        i += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct ProxyViewModel {}
+
+impl verify.Model<ProxyViewModelState, ProxyViewModelAct> for ProxyViewModel {
+    fn init(_m: Self, mut out: Vec<ProxyViewModelState>) {
+        out.push(ProxyViewModelState {
+            a_alive: true,
+            a_delay_bucket: 0u64,
+            b_alive: false,
+            b_delay_bucket: 0u64,
+            sort_tag: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: ProxyViewModelState, mut out: Vec<ProxyViewModelAct>) {
+        out.push(.ToggleAAlive)
+        out.push(.ToggleBAlive)
+        out.push(.CycleADelay)
+        out.push(.CycleBDelay)
+        out.push(.SetSortDefault)
+        out.push(.SetSortDelayAsc)
+        out.push(.SetSortNameAsc)
+    }
+
+    fn step(_m: Self, s: ProxyViewModelState, a: ProxyViewModelAct) -> Option<ProxyViewModelState> {
+        match a {
+            .ToggleAAlive => .Some(ProxyViewModelState {
+                a_alive: !s.a_alive,
+                a_delay_bucket: s.a_delay_bucket,
+                b_alive: s.b_alive,
+                b_delay_bucket: s.b_delay_bucket,
+                sort_tag: s.sort_tag,
+            }),
+            .ToggleBAlive => .Some(ProxyViewModelState {
+                a_alive: s.a_alive,
+                a_delay_bucket: s.a_delay_bucket,
+                b_alive: !s.b_alive,
+                b_delay_bucket: s.b_delay_bucket,
+                sort_tag: s.sort_tag,
+            }),
+            .CycleADelay => .Some(ProxyViewModelState {
+                a_alive: s.a_alive,
+                a_delay_bucket: next_delay_bucket(s.a_delay_bucket),
+                b_alive: s.b_alive,
+                b_delay_bucket: s.b_delay_bucket,
+                sort_tag: s.sort_tag,
+            }),
+            .CycleBDelay => .Some(ProxyViewModelState {
+                a_alive: s.a_alive,
+                a_delay_bucket: s.a_delay_bucket,
+                b_alive: s.b_alive,
+                b_delay_bucket: next_delay_bucket(s.b_delay_bucket),
+                sort_tag: s.sort_tag,
+            }),
+            .SetSortDefault => .Some(ProxyViewModelState {
+                a_alive: s.a_alive,
+                a_delay_bucket: s.a_delay_bucket,
+                b_alive: s.b_alive,
+                b_delay_bucket: s.b_delay_bucket,
+                sort_tag: 0u64,
+            }),
+            .SetSortDelayAsc => .Some(ProxyViewModelState {
+                a_alive: s.a_alive,
+                a_delay_bucket: s.a_delay_bucket,
+                b_alive: s.b_alive,
+                b_delay_bucket: s.b_delay_bucket,
+                sort_tag: 1u64,
+            }),
+            .SetSortNameAsc => .Some(ProxyViewModelState {
+                a_alive: s.a_alive,
+                a_delay_bucket: s.a_delay_bucket,
+                b_alive: s.b_alive,
+                b_delay_bucket: s.b_delay_bucket,
+                sort_tag: 2u64,
+            }),
+        }
+    }
+
+    fn check(_m: Self, s: ProxyViewModelState, mut broken: Vec<verify.FailureId>) {
+        let items = model_to_items(s)
+        let alive_count = count_alive(items.clone())
+        let alive_items = filter_alive(items.clone())
+        if alive_count != alive_items.len() || alive_count > items.len() {
+            broken.push(verify.FailureId.invariant("proxy_view", verify.FailureKind.Custom("count_alive_mismatch")))
+        }
+        for item in alive_items {
+            if !item.alive {
+                broken.push(verify.FailureId.invariant("proxy_view", verify.FailureKind.Custom("filter_alive_returned_dead")))
+            }
+        }
+        let sorted = sort_items(items.clone(), tag_to_sort_mode(s.sort_tag))
+        if sorted.len() != items.len() {
+            broken.push(verify.FailureId.invariant("proxy_view", verify.FailureKind.Custom("sort_changed_length")))
+        }
+        if s.sort_tag == 1u64 && !check_delay_order(sorted) {
+            broken.push(verify.FailureId.invariant("proxy_view", verify.FailureKind.Custom("delay_sort_misordered")))
+        }
+        if !check_fastest_invariant(items) {
+            broken.push(verify.FailureId.invariant("proxy_view", verify.FailureKind.Custom("fastest_alive_invalid")))
+        }
+    }
+}
+
+impl verify.Named<ProxyViewModelAct> for ProxyViewModel {
+    fn action_name(_m: Self, a: ProxyViewModelAct) -> str {
+        match a {
+            .ToggleAAlive => "ToggleAAlive"
+            .ToggleBAlive => "ToggleBAlive"
+            .CycleADelay => "CycleADelay"
+            .CycleBDelay => "CycleBDelay"
+            .SetSortDefault => "SetSortDefault"
+            .SetSortDelayAsc => "SetSortDelayAsc"
+            .SetSortNameAsc => "SetSortNameAsc"
+        }
+    }
+}
+
+test "verify: ProxyViewModel exhaustively proves selection and delay invariants" {
+    let sp = verify.spec<ProxyViewModel, ProxyViewModelState, ProxyViewModelAct>(ProxyViewModel {})
+    let explored = sp.explore(.{ name: "proxy_view_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: fastest_alive never returns a dead node and is minimal among ranked alive nodes" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let n = t.draw<u64>() % 12u64
+        let seed_a = t.draw<u64>()
+        let seed_b = t.draw<u64>()
+        let items = draw_sample_items(n, seed_a, seed_b)
+        check_fastest_invariant(items)
+    }
+}
+
+test "verify: count_alive matches exact alive count and filter_alive length" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let n = t.draw<u64>() % 12u64
+        let seed_a = t.draw<u64>()
+        let seed_b = t.draw<u64>()
+        let items = draw_sample_items(n, seed_a, seed_b)
+        let exact: u64 = 0u64
+        for item in items.clone() {
+            if item.alive {
+                exact += 1u64
+            }
+        }
+        let alive_items = filter_alive(items.clone())
+        let all_alive = true
+        for item in alive_items.clone() {
+            if !item.alive {
+                all_alive = false
+            }
+        }
+        count_alive(items.clone()) == exact && alive_items.len() == exact && exact <= items.len() && all_alive
+    }
+}
+
+test "verify: sort_items DelayAsc preserves length and ranks alive non-zero delay nodes first" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let n = t.draw<u64>() % 12u64
+        let seed_a = t.draw<u64>()
+        let seed_b = t.draw<u64>()
+        let items = draw_sample_items(n, seed_a, seed_b)
+        let sorted = sort_items(items.clone(), .DelayAsc)
+        sorted.len() == items.len() && check_delay_order(sorted)
+    }
+}

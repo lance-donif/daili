@@ -302,3 +302,137 @@ pub fn activate_profile_with_config(mut store: ProfileStore, id: u64, path: str)
     set_active_profile(mut store, id)?
     cfg
 }
+
+@derive(Eq, Show, std.Json)
+pub struct ProfileSyncSchedule {
+    pub profile_id: str,
+    pub interval_sec: u64,
+    pub last_sync_unix: u64,
+    pub next_sync_unix: u64,
+    pub consecutive_failures: u64,
+    pub enabled: bool,
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615
+    if a > max_u64 - b {
+        max_u64
+    } else {
+        a + b
+    }
+}
+
+priv fn sync_delay_sec(interval_sec: u64, consecutive_failures: u64) -> u64 {
+    if interval_sec == 0 {
+        return 0
+    }
+    if consecutive_failures == 0 {
+        return interval_sec
+    }
+    let max_backoff: u64 = 3600
+    let delay: u64 = if interval_sec > max_backoff {
+        max_backoff
+    } else {
+        interval_sec
+    }
+    let shifts: u64 = if consecutive_failures > 63 {
+        63
+    } else {
+        consecutive_failures
+    }
+    let step: u64 = 0
+    while step < shifts && delay < max_backoff {
+        if delay > max_backoff / 2 {
+            delay = max_backoff
+        } else {
+            delay = delay * 2
+        }
+        step = step + 1
+    }
+    delay
+}
+
+pub fn new_sync_schedule(profile_id: str, interval_sec: u64, now_unix: u64) -> ProfileSyncSchedule {
+    if interval_sec == 0 {
+        ProfileSyncSchedule {
+            profile_id: profile_id.clone(),
+            interval_sec: 0,
+            last_sync_unix: now_unix,
+            next_sync_unix: 0,
+            consecutive_failures: 0,
+            enabled: false,
+        }
+    } else {
+        ProfileSyncSchedule {
+            profile_id: profile_id.clone(),
+            interval_sec: interval_sec,
+            last_sync_unix: now_unix,
+            next_sync_unix: sat_add_u64(now_unix, interval_sec),
+            consecutive_failures: 0,
+            enabled: true,
+        }
+    }
+}
+
+pub fn next_sync_deadline_unix(s: ProfileSyncSchedule) -> u64 {
+    if !s.enabled || s.interval_sec == 0 {
+        return 0
+    }
+    let delay = sync_delay_sec(s.interval_sec, s.consecutive_failures)
+    sat_add_u64(s.last_sync_unix, delay)
+}
+
+pub fn is_sync_due(s: ProfileSyncSchedule, now_unix: u64) -> bool {
+    if !s.enabled || s.interval_sec == 0 {
+        return false
+    }
+    now_unix >= s.next_sync_unix
+}
+
+pub fn record_sync_success(s: ProfileSyncSchedule, now_unix: u64) -> ProfileSyncSchedule {
+    let next_ts: u64 = if !s.enabled || s.interval_sec == 0 {
+        0
+    } else {
+        sat_add_u64(now_unix, s.interval_sec)
+    }
+    ProfileSyncSchedule {
+        profile_id: s.profile_id.clone(),
+        interval_sec: s.interval_sec,
+        last_sync_unix: now_unix,
+        next_sync_unix: next_ts,
+        consecutive_failures: 0,
+        enabled: s.enabled,
+    }
+}
+
+pub fn record_sync_failure(s: ProfileSyncSchedule, now_unix: u64) -> ProfileSyncSchedule {
+    let next_failures: u64 = sat_add_u64(s.consecutive_failures, 1)
+    let next_ts: u64 = if !s.enabled || s.interval_sec == 0 {
+        0
+    } else {
+        let delay = sync_delay_sec(s.interval_sec, next_failures)
+        sat_add_u64(now_unix, delay)
+    }
+    ProfileSyncSchedule {
+        profile_id: s.profile_id.clone(),
+        interval_sec: s.interval_sec,
+        last_sync_unix: s.last_sync_unix,
+        next_sync_unix: next_ts,
+        consecutive_failures: next_failures,
+        enabled: s.enabled,
+    }
+}
+
+pub fn collect_due_profiles(schedules: Vec<ProfileSyncSchedule>, now_unix: u64) -> Vec<str> {
+    let due: Vec<str> = []
+    let i: u64 = 0
+    while i < schedules.len() {
+        let current = schedules[i].clone()
+        if is_sync_due(current.clone(), now_unix) {
+            due.push(current.profile_id.clone())
+        }
+        i = i + 1
+    }
+    due
+}
+

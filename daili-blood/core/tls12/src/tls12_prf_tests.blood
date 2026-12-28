@@ -1,0 +1,215 @@
+namespace daili_tls12
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        assert false
+        0u8
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    assert (s.len() % 2u64) == 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi: u8 = hex_val(s.byte(i))
+        let lo: u8 = hex_val(s.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn bytes_from_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn repeat_byte(val: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < count {
+        out.push(val)
+        i += 1u64
+    }
+    out
+}
+
+priv fn range_bytes(start: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < count {
+        let v: u64 = (start.to_u64() + i) % 256u64
+        out.push(v.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "nist fips 180-4 sha256 kat empty" {
+    let input: Vec<u8> = []
+    let got: Vec<u8> = sha256(input)
+    let expected: Vec<u8> = from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "nist fips 180-4 sha256 kat abc" {
+    let input: Vec<u8> = bytes_from_str("abc")
+    let got: Vec<u8> = sha256(input)
+    let expected: Vec<u8> = from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "nist fips 180-4 sha256 kat 448-bit two-block message" {
+    let input: Vec<u8> = bytes_from_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    let got: Vec<u8> = sha256(input)
+    let expected: Vec<u8> = from_hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 4231 test case 2 hmac-sha256 kat" {
+    let key: Vec<u8> = bytes_from_str("Jefe")
+    let msg: Vec<u8> = bytes_from_str("what do ya want for nothing?")
+    let got: Vec<u8> = hmac_sha256(key, msg)
+    let expected: Vec<u8> = from_hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 4231 test case 6 hmac-sha256 long key over 64 bytes" {
+    let key: Vec<u8> = repeat_byte(0xaau8, 131u64)
+    let msg: Vec<u8> = bytes_from_str("Test Using Larger Than Block-Size Key - Hash Key First")
+    let got: Vec<u8> = hmac_sha256(key, msg)
+    let expected: Vec<u8> = from_hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert got.len() == 32u64
+    assert ct_eq(got, expected)
+}
+
+test "rfc 5246 prf_sha256 length, prefix stability, and reference vector" {
+    let secret: Vec<u8> = range_bytes(0u8, 16u64)
+    let seed: Vec<u8> = range_bytes(16u8, 32u64)
+    let p0: Vec<u8> = prf_sha256(secret.clone(), "test label", seed.clone(), 0u64)
+    assert p0.len() == 0u64
+
+    let p32: Vec<u8> = prf_sha256(secret.clone(), "test label", seed.clone(), 32u64)
+    let p64: Vec<u8> = prf_sha256(secret.clone(), "test label", seed.clone(), 64u64)
+    assert p32.len() == 32u64
+    assert p64.len() == 64u64
+
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert p32[i] == p64[i]
+        i += 1u64
+    }
+
+    let expected64: Vec<u8> = from_hex("d81ef0339cd62ae71752f0b162b73056450ecd2d2dd09f69e7158f94dab64dc68b773640e30f521f18895e4204df79a99960f83dfff02f9876966c8dd1046217")
+    assert ct_eq(p64, expected64)
+
+    let c_rand: Vec<u8> = range_bytes(1u8, 32u64)
+    let s_rand: Vec<u8> = range_bytes(33u8, 32u64)
+    let ms: Vec<u8> = derive_master_secret(secret.clone(), c_rand.clone(), s_rand.clone())
+    assert ms.len() == 48u64
+
+    let kb: Vec<u8> = derive_key_block(ms, s_rand, c_rand, 40u64)
+    assert kb.len() == 40u64
+}
+
+test "ct_eq equality, single-byte diff, and length mismatch" {
+    let a: Vec<u8> = range_bytes(0u8, 32u64)
+    let b: Vec<u8> = range_bytes(0u8, 32u64)
+    assert ct_eq(a.clone(), b.clone())
+
+    let c: Vec<u8> = range_bytes(0u8, 32u64)
+    c[15u64] = c[15u64] ^ 0x01u8
+    assert !ct_eq(a.clone(), c)
+
+    let d: Vec<u8> = range_bytes(0u8, 31u64)
+    assert !ct_eq(a, d)
+}
+
+test "pbt sha256 determinism, length, and ct_eq single-bit sensitivity" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let len: u64 = tape.pick(160u64)
+    let start: u8 = tape.pick(256u64).to_u8()
+    let data: Vec<u8> = range_bytes(start, len)
+    let d1: Vec<u8> = sha256(data.clone())
+    let d2: Vec<u8> = sha256(data)
+    assert d1.len() == 32u64
+    assert ct_eq(d1.clone(), d2)
+
+    let flip_idx: u64 = tape.pick(32u64)
+    let flip_bit: u8 = (1u64 << tape.pick(8u64)).to_u8()
+    let tampered: Vec<u8> = d1.clone()
+    tampered[flip_idx] = tampered[flip_idx] ^ flip_bit
+    assert !ct_eq(d1, tampered)
+}
+
+test "pbt prf prefix stability and hmac long-key equivalence" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let secret_len: u64 = 1u64 + tape.pick(48u64)
+    let secret: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), secret_len)
+    let rand_seed: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), 16u64)
+    let short_len: u64 = tape.pick(48u64)
+    let long_len: u64 = short_len + 1u64 + tape.pick(48u64)
+
+    let p_short: Vec<u8> = prf_sha256(secret.clone(), "pbt label", rand_seed.clone(), short_len)
+    let p_long: Vec<u8> = prf_sha256(secret, "pbt label", rand_seed, long_len)
+    assert p_short.len() == short_len
+    assert p_long.len() == long_len
+
+    let i: u64 = 0u64
+    while i < short_len {
+        assert p_short[i] == p_long[i]
+        i += 1u64
+    }
+
+    let long_key_len: u64 = 65u64 + tape.pick(96u64)
+    let long_key: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), long_key_len)
+    let msg: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), tape.pick(40u64))
+    let h1: Vec<u8> = hmac_sha256(long_key.clone(), msg.clone())
+    let h2: Vec<u8> = hmac_sha256(sha256(long_key), msg)
+    assert ct_eq(h1, h2)
+}
+
+test "pbt master_secret and key_block derivation invariants" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let pms: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let c_rand: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let s_rand: Vec<u8> = range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let out_len: u64 = 16u64 + tape.pick(96u64)
+
+    let ms1: Vec<u8> = derive_master_secret(pms.clone(), c_rand.clone(), s_rand.clone())
+    let ms2: Vec<u8> = derive_master_secret(pms, c_rand.clone(), s_rand.clone())
+    assert ms1.len() == TLS12_MASTER_SECRET_LEN
+    assert ct_eq(ms1.clone(), ms2)
+
+    let kb: Vec<u8> = derive_key_block(ms1.clone(), s_rand.clone(), c_rand.clone(), out_len)
+    assert kb.len() == out_len
+    let kb_seed: Vec<u8> = []
+    let si: u64 = 0u64
+    while si < s_rand.len() {
+        kb_seed.push(s_rand[si])
+        si += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < c_rand.len() {
+        kb_seed.push(c_rand[ci])
+        ci += 1u64
+    }
+    let kb_ref: Vec<u8> = prf_sha256(ms1, "key expansion", kb_seed, out_len)
+    assert ct_eq(kb, kb_ref)
+}

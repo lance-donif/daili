@@ -1,0 +1,717 @@
+namespace daili_tls12
+
+priv fn make_seq_bytes(len: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < len {
+        let v: u64 = (start.to_u64() + i) % 256u64
+        out.push(v.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn content_type_from_index(idx: u64) -> ContentType {
+    match idx {
+        0u64 => .ChangeCipherSpec
+        1u64 => .Alert
+        2u64 => .Handshake
+        _ => .ApplicationData
+    }
+}
+
+priv fn handshake_type_from_index(idx: u64) -> HandshakeType {
+    match idx {
+        0u64 => .ClientHello
+        1u64 => .ServerHello
+        2u64 => .Certificate
+        3u64 => .ServerKeyExchange
+        4u64 => .ServerHelloDone
+        5u64 => .ClientKeyExchange
+        _ => .Finished
+    }
+}
+
+priv fn dummy_record() -> TlsRecord {
+    TlsRecord {
+        content_type: .Alert
+        version_major: 0u8
+        version_minor: 0u8
+        payload: []
+    }
+}
+
+priv fn dummy_handshake() -> HandshakeMessage {
+    HandshakeMessage {
+        msg_type: .ServerHelloDone
+        body: []
+    }
+}
+
+priv fn must_encode_record(rec: TlsRecord) -> Vec<u8> {
+    let fallback: Vec<u8> = []
+    encode_record(rec) catch {
+        Tls12Error.TruncatedRecord => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.CryptoNotImplemented => {
+            assert false
+            fallback.clone()
+        }
+    }
+}
+
+priv fn must_decode_record(bytes: Vec<u8>) -> (TlsRecord, u64) {
+    decode_record(bytes) catch {
+        Tls12Error.TruncatedRecord => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.CryptoNotImplemented => {
+            assert false
+            (dummy_record(), 0u64)
+        }
+    }
+}
+
+priv fn must_encode_handshake(msg: HandshakeMessage) -> Vec<u8> {
+    let fallback: Vec<u8> = []
+    encode_handshake(msg) catch {
+        Tls12Error.TruncatedRecord => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.CryptoNotImplemented => {
+            assert false
+            fallback.clone()
+        }
+    }
+}
+
+priv fn must_decode_handshake(bytes: Vec<u8>) -> (HandshakeMessage, u64) {
+    decode_handshake(bytes) catch {
+        Tls12Error.TruncatedRecord => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.CryptoNotImplemented => {
+            assert false
+            (dummy_handshake(), 0u64)
+        }
+    }
+}
+
+priv fn must_build_client_hello(random32: Vec<u8>, sni_host: str) -> Vec<u8> {
+    let fallback: Vec<u8> = []
+    build_client_hello_body(random32, sni_host) catch {
+        Tls12Error.TruncatedRecord => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            assert false
+            fallback.clone()
+        }
+        Tls12Error.CryptoNotImplemented => {
+            assert false
+            fallback.clone()
+        }
+    }
+}
+
+priv fn decode_record_expect_err(bytes: Vec<u8>, expected: Tls12Error) -> bool {
+    let got_expected: bool = false
+    let res: (TlsRecord, u64) = decode_record(bytes) catch {
+        Tls12Error.TruncatedRecord => {
+            got_expected = expected == Tls12Error.TruncatedRecord
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.RecordTooLarge => {
+            got_expected = expected == Tls12Error.RecordTooLarge
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnsupportedVersion => {
+            got_expected = expected == Tls12Error.UnsupportedVersion
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnknownContentType => {
+            got_expected = expected == Tls12Error.UnknownContentType
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.TruncatedHandshake => {
+            got_expected = expected == Tls12Error.TruncatedHandshake
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            got_expected = expected == Tls12Error.InvalidHandshakeLength
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnknownHandshakeType => {
+            got_expected = expected == Tls12Error.UnknownHandshakeType
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            got_expected = expected == Tls12Error.UnsupportedCipherSuite
+            (dummy_record(), 0u64)
+        }
+        Tls12Error.CryptoNotImplemented => {
+            got_expected = expected == Tls12Error.CryptoNotImplemented
+            (dummy_record(), 0u64)
+        }
+    }
+    let _consumed: u64 = res.1
+    got_expected
+}
+
+priv fn encode_record_expect_err(rec: TlsRecord, expected: Tls12Error) -> bool {
+    let got_expected: bool = false
+    let fallback: Vec<u8> = []
+    let out: Vec<u8> = encode_record(rec) catch {
+        Tls12Error.TruncatedRecord => {
+            got_expected = expected == Tls12Error.TruncatedRecord
+            fallback.clone()
+        }
+        Tls12Error.RecordTooLarge => {
+            got_expected = expected == Tls12Error.RecordTooLarge
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedVersion => {
+            got_expected = expected == Tls12Error.UnsupportedVersion
+            fallback.clone()
+        }
+        Tls12Error.UnknownContentType => {
+            got_expected = expected == Tls12Error.UnknownContentType
+            fallback.clone()
+        }
+        Tls12Error.TruncatedHandshake => {
+            got_expected = expected == Tls12Error.TruncatedHandshake
+            fallback.clone()
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            got_expected = expected == Tls12Error.InvalidHandshakeLength
+            fallback.clone()
+        }
+        Tls12Error.UnknownHandshakeType => {
+            got_expected = expected == Tls12Error.UnknownHandshakeType
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            got_expected = expected == Tls12Error.UnsupportedCipherSuite
+            fallback.clone()
+        }
+        Tls12Error.CryptoNotImplemented => {
+            got_expected = expected == Tls12Error.CryptoNotImplemented
+            fallback.clone()
+        }
+    }
+    assert out.len() == 0u64
+    got_expected
+}
+
+priv fn decode_handshake_expect_err(bytes: Vec<u8>, expected: Tls12Error) -> bool {
+    let got_expected: bool = false
+    let res: (HandshakeMessage, u64) = decode_handshake(bytes) catch {
+        Tls12Error.TruncatedRecord => {
+            got_expected = expected == Tls12Error.TruncatedRecord
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.RecordTooLarge => {
+            got_expected = expected == Tls12Error.RecordTooLarge
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnsupportedVersion => {
+            got_expected = expected == Tls12Error.UnsupportedVersion
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnknownContentType => {
+            got_expected = expected == Tls12Error.UnknownContentType
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.TruncatedHandshake => {
+            got_expected = expected == Tls12Error.TruncatedHandshake
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            got_expected = expected == Tls12Error.InvalidHandshakeLength
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnknownHandshakeType => {
+            got_expected = expected == Tls12Error.UnknownHandshakeType
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            got_expected = expected == Tls12Error.UnsupportedCipherSuite
+            (dummy_handshake(), 0u64)
+        }
+        Tls12Error.CryptoNotImplemented => {
+            got_expected = expected == Tls12Error.CryptoNotImplemented
+            (dummy_handshake(), 0u64)
+        }
+    }
+    let _consumed: u64 = res.1
+    got_expected
+}
+
+priv fn try_negotiate(suite_id: u16) -> (bool, u16) {
+    let failed: bool = false
+    let chosen: u16 = negotiate_cipher_suite(suite_id) catch {
+        Tls12Error.UnsupportedCipherSuite => {
+            failed = true
+            0u16
+        }
+        Tls12Error.TruncatedRecord => {
+            assert false
+            0u16
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            0u16
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            0u16
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            0u16
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            0u16
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            0u16
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            0u16
+        }
+        Tls12Error.CryptoNotImplemented => {
+            assert false
+            0u16
+        }
+    }
+    (!failed, chosen)
+}
+
+priv fn crypto_ready_fails_closed() -> bool {
+    let got_not_impl: bool = false
+    let ready: bool = verify_handshake_crypto_ready() catch {
+        Tls12Error.CryptoNotImplemented => {
+            got_not_impl = true
+            false
+        }
+        Tls12Error.TruncatedRecord => {
+            assert false
+            false
+        }
+        Tls12Error.RecordTooLarge => {
+            assert false
+            false
+        }
+        Tls12Error.UnsupportedVersion => {
+            assert false
+            false
+        }
+        Tls12Error.UnknownContentType => {
+            assert false
+            false
+        }
+        Tls12Error.TruncatedHandshake => {
+            assert false
+            false
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            assert false
+            false
+        }
+        Tls12Error.UnknownHandshakeType => {
+            assert false
+            false
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            assert false
+            false
+        }
+    }
+    assert !ready
+    got_not_impl
+}
+
+priv fn client_hello_expect_err(random32: Vec<u8>, host: str, expected: Tls12Error) -> bool {
+    let got_expected: bool = false
+    let fallback: Vec<u8> = []
+    let out: Vec<u8> = build_client_hello_body(random32, host) catch {
+        Tls12Error.TruncatedRecord => {
+            got_expected = expected == Tls12Error.TruncatedRecord
+            fallback.clone()
+        }
+        Tls12Error.RecordTooLarge => {
+            got_expected = expected == Tls12Error.RecordTooLarge
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedVersion => {
+            got_expected = expected == Tls12Error.UnsupportedVersion
+            fallback.clone()
+        }
+        Tls12Error.UnknownContentType => {
+            got_expected = expected == Tls12Error.UnknownContentType
+            fallback.clone()
+        }
+        Tls12Error.TruncatedHandshake => {
+            got_expected = expected == Tls12Error.TruncatedHandshake
+            fallback.clone()
+        }
+        Tls12Error.InvalidHandshakeLength => {
+            got_expected = expected == Tls12Error.InvalidHandshakeLength
+            fallback.clone()
+        }
+        Tls12Error.UnknownHandshakeType => {
+            got_expected = expected == Tls12Error.UnknownHandshakeType
+            fallback.clone()
+        }
+        Tls12Error.UnsupportedCipherSuite => {
+            got_expected = expected == Tls12Error.UnsupportedCipherSuite
+            fallback.clone()
+        }
+        Tls12Error.CryptoNotImplemented => {
+            got_expected = expected == Tls12Error.CryptoNotImplemented
+            fallback.clone()
+        }
+    }
+    assert out.len() == 0u64
+    got_expected
+}
+
+test "record encode and decode roundtrip with trailing bytes" {
+    let payload = make_seq_bytes(16u64, 1u8)
+    let rec = TlsRecord {
+        content_type: .Handshake
+        version_major: TLS12_VERSION_MAJOR
+        version_minor: TLS12_VERSION_MINOR
+        payload: payload.clone()
+    }
+    let wire = must_encode_record(rec)
+    assert wire.len() == TLS12_RECORD_HEADER_LEN + 16u64
+    let wire_with_tail = wire.clone()
+    wire_with_tail.push(0xAAu8)
+    wire_with_tail.push(0xBBu8)
+
+    let (decoded, consumed) = must_decode_record(wire_with_tail)
+    assert consumed == wire.len()
+    assert decoded.content_type == .Handshake
+    assert decoded.version_major == 3u8
+    assert decoded.version_minor == 3u8
+    assert decoded.payload == payload
+}
+
+test "record rejects unknown content type, old versions, oversized, and truncated frames" {
+    let bad_ct: Vec<u8> = [24u8, 3u8, 3u8, 0u8, 0u8]
+    assert decode_record_expect_err(bad_ct, Tls12Error.UnknownContentType)
+
+    let too_big: Vec<u8> = [23u8, 3u8, 3u8, 0x40u8, 0x01u8]
+    assert decode_record_expect_err(too_big, Tls12Error.RecordTooLarge)
+
+    let short_hdr: Vec<u8> = [22u8, 3u8, 3u8, 0u8]
+    assert decode_record_expect_err(short_hdr, Tls12Error.TruncatedRecord)
+
+    let short_body: Vec<u8> = [22u8, 3u8, 3u8, 0u8, 4u8, 1u8, 2u8]
+    assert decode_record_expect_err(short_body, Tls12Error.TruncatedRecord)
+
+    let old_rec = TlsRecord {
+        content_type: .ApplicationData
+        version_major: 3u8
+        version_minor: 2u8
+        payload: []
+    }
+    assert encode_record_expect_err(old_rec, Tls12Error.UnsupportedVersion)
+}
+
+test "handshake encode, decode, and strict length validation" {
+    let body = make_seq_bytes(12u64, 0x10u8)
+    let msg = HandshakeMessage {
+        msg_type: .ServerHello
+        body: body.clone()
+    }
+    let wire = must_encode_handshake(msg)
+    assert wire.len() == TLS12_HANDSHAKE_HEADER_LEN + 12u64
+    let (decoded, consumed) = must_decode_handshake(wire.clone())
+    assert consumed == wire.len()
+    assert decoded.msg_type == .ServerHello
+    assert decoded.body == body
+
+    let bad_ht: Vec<u8> = [9u8, 0u8, 0u8, 0u8]
+    assert decode_handshake_expect_err(bad_ht, Tls12Error.UnknownHandshakeType)
+
+    let bad_len: Vec<u8> = [1u8, 0x00u8, 0x40u8, 0x01u8]
+    assert decode_handshake_expect_err(bad_len, Tls12Error.InvalidHandshakeLength)
+
+    let trunc_hs: Vec<u8> = [16u8, 0u8, 0u8, 5u8, 1u8, 2u8]
+    assert decode_handshake_expect_err(trunc_hs, Tls12Error.TruncatedHandshake)
+}
+
+test "cipher suite negotiation and fail-closed crypto gate" {
+    assert is_allowed_aead_suite(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+    assert is_allowed_aead_suite(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+    assert is_allowed_aead_suite(TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+    assert is_allowed_aead_suite(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+
+    assert !is_allowed_aead_suite(0x002Fu16)
+    assert !is_allowed_aead_suite(0x0004u16)
+
+    let (ok, chosen) = try_negotiate(TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+    assert ok
+    assert chosen == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+
+    let (bad_ok, _bad_chosen) = try_negotiate(0x002Fu16)
+    assert !bad_ok
+
+    assert crypto_ready_fails_closed()
+}
+
+test "client hello body encoding with and without SNI" {
+    let rand = make_seq_bytes(32u64, 0xA0u8)
+    let body_no_sni = must_build_client_hello(rand.clone(), "")
+    assert body_no_sni.len() == 47u64
+    assert body_no_sni[0u64] == 3u8
+    assert body_no_sni[1u64] == 3u8
+    assert body_no_sni[34u64] == 0u8
+    assert body_no_sni[35u64] == 0u8
+    assert body_no_sni[36u64] == 8u8
+
+    let host = "example.com"
+    let body_sni = must_build_client_hello(rand.clone(), host)
+    assert body_sni.len() == 69u64
+    assert body_sni[47u64] == 0u8
+    assert body_sni[48u64] == 20u8
+    assert body_sni[49u64] == 0u8
+    assert body_sni[50u64] == 0u8
+    assert body_sni[51u64] == 0u8
+    assert body_sni[52u64] == 16u8
+    assert body_sni[53u64] == 0u8
+    assert body_sni[54u64] == 14u8
+    assert body_sni[55u64] == 0u8
+    assert body_sni[56u64] == 0u8
+    assert body_sni[57u64] == 11u8
+
+    let short_rand = make_seq_bytes(31u64, 1u8)
+    assert client_hello_expect_err(short_rand, host, Tls12Error.InvalidHandshakeLength)
+}
+
+test "pbt record encode decode roundtrip invariant" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let ct: ContentType = content_type_from_index(tape.pick(4u64))
+    let payload_len: u64 = tape.pick(64u64)
+    let start_byte: u8 = tape.pick(256u64).to_u8()
+    let payload = make_seq_bytes(payload_len, start_byte)
+    let rec = TlsRecord {
+        content_type: ct
+        version_major: TLS12_VERSION_MAJOR
+        version_minor: TLS12_VERSION_MINOR
+        payload: payload.clone()
+    }
+    let wire = must_encode_record(rec)
+    let (decoded, consumed) = must_decode_record(wire.clone())
+    assert consumed == TLS12_RECORD_HEADER_LEN + payload_len
+    assert decoded.content_type == ct
+    assert decoded.version_major == TLS12_VERSION_MAJOR
+    assert decoded.version_minor == TLS12_VERSION_MINOR
+    assert decoded.payload == payload
+
+    let hs_type: HandshakeType = handshake_type_from_index(tape.pick(7u64))
+    let hs_msg = HandshakeMessage {
+        msg_type: hs_type
+        body: payload.clone()
+    }
+    let hs_wire = must_encode_handshake(hs_msg)
+    let (hs_dec, hs_consumed) = must_decode_handshake(hs_wire.clone())
+    assert hs_consumed == TLS12_HANDSHAKE_HEADER_LEN + payload_len
+    assert hs_dec.msg_type == hs_type
+    assert hs_dec.body == payload
+}
+
+test "pbt rejects TLS 1.0/1.1/SSL3 and oversized record lengths" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let minor: u8 = tape.pick(3u64).to_u8()
+    let old_frame: Vec<u8> = [22u8, 3u8, minor, 0u8, 0u8]
+    assert decode_record_expect_err(old_frame, Tls12Error.UnsupportedVersion)
+
+    let over_len: u64 = TLS12_MAX_PLAINTEXT_LEN + 1u64 + tape.pick(49151u64)
+    let hi: u8 = ((over_len >> 8u64) & 0xFFu64).to_u8()
+    let lo: u8 = (over_len & 0xFFu64).to_u8()
+    let over_frame: Vec<u8> = [23u8, 3u8, 3u8, hi, lo]
+    assert decode_record_expect_err(over_frame, Tls12Error.RecordTooLarge)
+}
+
+test "pbt cipher suite allowlist and ClientHello SNI length boundaries" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let suite_id: u16 = tape.pick(65536u64).to_u16()
+    let expected_allowed: bool =
+        suite_id == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 ||
+        suite_id == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+        suite_id == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 ||
+        suite_id == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    assert is_allowed_aead_suite(suite_id) == expected_allowed
+
+    let (ok, chosen) = try_negotiate(suite_id)
+    assert ok == expected_allowed
+    if ok {
+        assert chosen == suite_id
+    }
+
+    let host = match tape.pick(4u64) {
+        0u64 => ""
+        1u64 => "a.io"
+        2u64 => "daili.local.example"
+        _ => "sub.domain.example.org"
+    }
+    let rand = make_seq_bytes(32u64, tape.pick(256u64).to_u8())
+    let body = must_build_client_hello(rand, host)
+    if host.len() == 0u64 {
+        assert body.len() == 47u64
+    } else {
+        assert body.len() == 47u64 + 11u64 + host.len()
+        assert body[49u64] == 0u8
+        assert body[50u64] == 0u8
+        let got_host_len: u64 = (body[56u64].to_u64() << 8u64) | body[57u64].to_u64()
+        assert got_host_len == host.len()
+    }
+}

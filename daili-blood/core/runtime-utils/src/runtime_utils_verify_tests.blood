@@ -1,0 +1,266 @@
+namespace daili_runtime_utils
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable embedded controller authorization, routing,
+// and singleton port validation states via `verify.spec.explore` and checks
+// property-based invariants over pure functions in `runtime_utils.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum RuntimeUtilsModelAct {
+    SetHostLoopback
+    SetHostRemote
+    SetExpectedEmpty
+    SetExpectedSecret
+    SetProvidedEmpty
+    SetProvidedMatching
+    SetProvidedWrong
+    RoutePing
+    RouteReload
+    RouteOther
+    SetPortLow
+    SetPortValid
+    SetPortHigh
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct RuntimeUtilsModelState {
+    pub host_tag: u64
+    pub expected_tag: u64
+    pub provided_tag: u64
+    pub path_tag: u64
+    pub port: u64
+    pub authorized: bool
+    pub route_tag: u64
+    pub port_valid: bool
+}
+
+fn tag_to_host(t: u64) -> str {
+    if t == 0u64 {
+        "127.0.0.1"
+    } else {
+        "192.168.1.1"
+    }
+}
+
+fn tag_to_expected(t: u64) -> str {
+    if t == 0u64 {
+        ""
+    } else {
+        "secret_a"
+    }
+}
+
+fn tag_to_provided(t: u64) -> str {
+    if t == 0u64 {
+        ""
+    } else if t == 1u64 {
+        "secret_a"
+    } else {
+        "secret_b"
+    }
+}
+
+fn tag_to_path(t: u64) -> str {
+    if t == 0u64 {
+        "/commands/ping"
+    } else if t == 1u64 {
+        "/commands/reload"
+    } else {
+        "/other"
+    }
+}
+
+fn route_to_tag(r: ServerRouteAction) -> u64 {
+    match r {
+        ServerRouteAction.Allow => 0u64
+        ServerRouteAction.RequireAuth => 1u64
+        ServerRouteAction.Deny => 2u64
+    }
+}
+
+fn evaluate_model_state(
+    host_tag: u64,
+    expected_tag: u64,
+    provided_tag: u64,
+    path_tag: u64,
+    port: u64,
+) -> RuntimeUtilsModelState {
+    let host = tag_to_host(host_tag)
+    let expected = tag_to_expected(expected_tag)
+    let provided = tag_to_provided(provided_tag)
+    let path = tag_to_path(path_tag)
+    let auth = authorize_controller_request(host, expected, provided)
+    let route = route_to_tag(classify_embedded_path(path))
+    let valid_port = is_valid_singleton_port(port)
+    RuntimeUtilsModelState {
+        host_tag: host_tag,
+        expected_tag: expected_tag,
+        provided_tag: provided_tag,
+        path_tag: path_tag,
+        port: port,
+        authorized: auth,
+        route_tag: route,
+        port_valid: valid_port,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RuntimeUtilsModel {}
+
+impl verify.Model<RuntimeUtilsModelState, RuntimeUtilsModelAct> for RuntimeUtilsModel {
+    fn init(_m: Self, mut out: Vec<RuntimeUtilsModelState>) {
+        out.push(evaluate_model_state(0u64, 0u64, 0u64, 0u64, 1024u64))
+        out.push(evaluate_model_state(1u64, 0u64, 0u64, 2u64, 1023u64))
+    }
+
+    fn actions(_m: Self, _s: RuntimeUtilsModelState, mut out: Vec<RuntimeUtilsModelAct>) {
+        out.push(RuntimeUtilsModelAct.SetHostLoopback)
+        out.push(RuntimeUtilsModelAct.SetHostRemote)
+        out.push(RuntimeUtilsModelAct.SetExpectedEmpty)
+        out.push(RuntimeUtilsModelAct.SetExpectedSecret)
+        out.push(RuntimeUtilsModelAct.SetProvidedEmpty)
+        out.push(RuntimeUtilsModelAct.SetProvidedMatching)
+        out.push(RuntimeUtilsModelAct.SetProvidedWrong)
+        out.push(RuntimeUtilsModelAct.RoutePing)
+        out.push(RuntimeUtilsModelAct.RouteReload)
+        out.push(RuntimeUtilsModelAct.RouteOther)
+        out.push(RuntimeUtilsModelAct.SetPortLow)
+        out.push(RuntimeUtilsModelAct.SetPortValid)
+        out.push(RuntimeUtilsModelAct.SetPortHigh)
+    }
+
+    fn step(_m: Self, s: RuntimeUtilsModelState, a: RuntimeUtilsModelAct) -> Option<RuntimeUtilsModelState> {
+        let next = match a {
+            RuntimeUtilsModelAct.SetHostLoopback => evaluate_model_state(0u64, s.expected_tag, s.provided_tag, s.path_tag, s.port),
+            RuntimeUtilsModelAct.SetHostRemote => evaluate_model_state(1u64, s.expected_tag, s.provided_tag, s.path_tag, s.port),
+            RuntimeUtilsModelAct.SetExpectedEmpty => evaluate_model_state(s.host_tag, 0u64, s.provided_tag, s.path_tag, s.port),
+            RuntimeUtilsModelAct.SetExpectedSecret => evaluate_model_state(s.host_tag, 1u64, s.provided_tag, s.path_tag, s.port),
+            RuntimeUtilsModelAct.SetProvidedEmpty => evaluate_model_state(s.host_tag, s.expected_tag, 0u64, s.path_tag, s.port),
+            RuntimeUtilsModelAct.SetProvidedMatching => evaluate_model_state(s.host_tag, s.expected_tag, 1u64, s.path_tag, s.port),
+            RuntimeUtilsModelAct.SetProvidedWrong => evaluate_model_state(s.host_tag, s.expected_tag, 2u64, s.path_tag, s.port),
+            RuntimeUtilsModelAct.RoutePing => evaluate_model_state(s.host_tag, s.expected_tag, s.provided_tag, 0u64, s.port),
+            RuntimeUtilsModelAct.RouteReload => evaluate_model_state(s.host_tag, s.expected_tag, s.provided_tag, 1u64, s.port),
+            RuntimeUtilsModelAct.RouteOther => evaluate_model_state(s.host_tag, s.expected_tag, s.provided_tag, 2u64, s.port),
+            RuntimeUtilsModelAct.SetPortLow => evaluate_model_state(s.host_tag, s.expected_tag, s.provided_tag, s.path_tag, 1023u64),
+            RuntimeUtilsModelAct.SetPortValid => evaluate_model_state(s.host_tag, s.expected_tag, s.provided_tag, s.path_tag, 1024u64),
+            RuntimeUtilsModelAct.SetPortHigh => evaluate_model_state(s.host_tag, s.expected_tag, s.provided_tag, s.path_tag, 65536u64),
+        }
+        Option.Some(next)
+    }
+
+    fn check(_m: Self, s: RuntimeUtilsModelState, mut broken: Vec<verify.FailureId>) {
+        let host = tag_to_host(s.host_tag)
+        let expected = tag_to_expected(s.expected_tag)
+        let provided = tag_to_provided(s.provided_tag)
+        let path = tag_to_path(s.path_tag)
+        let loopback = is_loopback_host(host)
+
+        if expected == "" && !loopback && s.authorized {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("remote_no_secret_authorized")))
+        }
+        if expected == "" && loopback && !s.authorized {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("loopback_no_secret_denied")))
+        }
+        if expected != "" && provided != expected && s.authorized {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("secret_mismatch_authorized")))
+        }
+        if expected != "" && provided == expected && !s.authorized {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("secret_match_denied")))
+        }
+        if s.route_tag != route_to_tag(classify_embedded_path(path)) {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("route_classification_mismatch")))
+        }
+        if s.path_tag == 0u64 && s.route_tag != 0u64 {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("ping_not_allowed")))
+        }
+        if s.path_tag == 1u64 && s.route_tag != 1u64 {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("command_not_requiring_auth")))
+        }
+        if s.path_tag == 2u64 && s.route_tag != 2u64 {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("non_command_not_denied")))
+        }
+        if s.port_valid != (s.port >= 1024u64 && s.port <= 65535u64) {
+            broken.push(verify.FailureId.invariant("runtime_utils", verify.FailureKind.Custom("port_validation_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<RuntimeUtilsModelAct> for RuntimeUtilsModel {
+    fn action_name(_m: Self, a: RuntimeUtilsModelAct) -> str {
+        match a {
+            RuntimeUtilsModelAct.SetHostLoopback => "SetHostLoopback"
+            RuntimeUtilsModelAct.SetHostRemote => "SetHostRemote"
+            RuntimeUtilsModelAct.SetExpectedEmpty => "SetExpectedEmpty"
+            RuntimeUtilsModelAct.SetExpectedSecret => "SetExpectedSecret"
+            RuntimeUtilsModelAct.SetProvidedEmpty => "SetProvidedEmpty"
+            RuntimeUtilsModelAct.SetProvidedMatching => "SetProvidedMatching"
+            RuntimeUtilsModelAct.SetProvidedWrong => "SetProvidedWrong"
+            RuntimeUtilsModelAct.RoutePing => "RoutePing"
+            RuntimeUtilsModelAct.RouteReload => "RouteReload"
+            RuntimeUtilsModelAct.RouteOther => "RouteOther"
+            RuntimeUtilsModelAct.SetPortLow => "SetPortLow"
+            RuntimeUtilsModelAct.SetPortValid => "SetPortValid"
+            RuntimeUtilsModelAct.SetPortHigh => "SetPortHigh"
+        }
+    }
+}
+
+test "verify: RuntimeUtilsModel exhaustively proves controller safety invariants" {
+    let sp = verify.spec<RuntimeUtilsModel, RuntimeUtilsModelState, RuntimeUtilsModelAct>(RuntimeUtilsModel {})
+    let explored = sp.explore(.{ name: "runtime_utils_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: authorize_controller_request enforces loopback and secret policy" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let h = t.draw<u64>() % 5u64
+        let e = t.draw<u64>() % 2u64
+        let p = t.draw<u64>() % 3u64
+        let host = if h == 0u64 {
+            "127.0.0.1"
+        } else if h == 1u64 {
+            "  LocalHost  "
+        } else if h == 2u64 {
+            "::1"
+        } else if h == 3u64 {
+            "[::1]"
+        } else {
+            "192.168.1.1"
+        }
+        let expected = if e == 0u64 { "" } else { "secret_a" }
+        let provided = if p == 0u64 { "" } else if p == 1u64 { "secret_a" } else { "secret_b" }
+        let ok = authorize_controller_request(host, expected, provided)
+        let want = if e == 0u64 { is_loopback_host(host) } else { provided == expected }
+        ok == want
+    }
+}
+
+test "verify: is_valid_singleton_port matches unprivileged TCP range" {
+    verify.property(seed: 2026, trials: 300) { mut t =>
+        let p = t.draw<u64>() % 70000u64
+        is_valid_singleton_port(p) == (p >= 1024u64 && p <= 65535u64)
+    }
+}
+
+test "verify: classify_embedded_path partitions ping, commands, and other paths" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let k = t.draw<u64>() % 4u64
+        let path = if k == 0u64 {
+            "/commands/ping"
+        } else if k == 1u64 {
+            "/commands/reload"
+        } else if k == 2u64 {
+            "/commands/"
+        } else {
+            "/other"
+        }
+        let act = classify_embedded_path(path)
+        if k == 0u64 {
+            act == ServerRouteAction.Allow
+        } else if k == 1u64 || k == 2u64 {
+            act == ServerRouteAction.RequireAuth
+        } else {
+            act == ServerRouteAction.Deny
+        }
+    }
+}

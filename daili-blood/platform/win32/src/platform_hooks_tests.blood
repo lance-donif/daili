@@ -1,0 +1,191 @@
+namespace daili_platform_win32
+
+test "external core and driver boundaries remain external" {
+    assert is_external_boundary_component("mihomo")
+    assert is_external_boundary_component("xray")
+    assert is_external_boundary_component("wintun.dll")
+    assert !is_external_boundary_component("daili_platform_win32")
+}
+
+test "win32 hooks ABI layouts match Windows x64 LLP64" {
+    assert std.mem.size_of<WinPoint>() == 8u64
+    assert std.mem.align_of<WinPoint>() == 4u64
+    assert std.mem.size_of<WinMsg>() == 48u64
+    assert std.mem.align_of<WinMsg>() == 8u64
+    assert std.mem.size_of<WinServiceStatus>() == 28u64
+    assert std.mem.align_of<WinServiceStatus>() == 4u64
+
+    let g_roam = known_folder_guid(.RoamingAppData)
+    let g_local = known_folder_guid(.LocalAppData)
+    let g_prog = known_folder_guid(.ProgramData)
+    assert g_roam.data1 == 0x3EB685DBu32
+    assert g_local.data1 == 0xF1B32785u32
+    assert g_prog.data1 == 0x62AB5D82u32
+}
+
+test "tray lifecycle state machine enforces add-update-delete ordering" {
+    let s0 = new_tray_lifecycle_state(1u32, WM_TRAYICON)
+    assert !s0.active
+    let s1 = tray_state_on_add(s0)?
+    assert s1.active
+    let s2 = tray_state_on_update(s1)?
+    assert s2.active && s2.updates == 1u64
+    let s3 = tray_state_on_delete(s2)?
+    assert !s3.active && s3.updates == 1u64
+}
+
+test "tray menu specs and command dispatch" {
+    let items = default_tray_menu_items(true, false)
+    assert items.len() == 8
+    assert dispatch_tray_menu_command(0u32) == .Cancelled
+    assert dispatch_tray_menu_command(CMD_TOGGLE_DASHBOARD) == .ToggleDashboard
+    assert dispatch_tray_menu_command(CMD_TOGGLE_SYSPROXY) == .ToggleSystemProxy
+    assert dispatch_tray_menu_command(CMD_TOGGLE_TUN) == .ToggleTunMode
+    assert dispatch_tray_menu_command(CMD_RELOAD_CORE) == .ReloadCore
+    assert dispatch_tray_menu_command(CMD_OPEN_LOGS) == .OpenLogs
+    assert dispatch_tray_menu_command(CMD_QUIT) == .Quit
+    assert dispatch_tray_menu_command(4242u32) == .Unknown { cmd_id: 4242u32 }
+}
+
+test "wm_hotkey decode validates message, id, modifiers, and virtual key" {
+    let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+    let lp = pack_hotkey_lparam(mods, 0x4Du32) // 'M'
+    let ev = decode_wm_hotkey(WM_HOTKEY, 7u64, lp)
+    assert ev == .Some(HotkeyEvent { id: 7i32, modifiers: mods, vk: 0x4Du32 })
+    assert decode_wm_hotkey(WM_COMMAND, 7u64, lp) == .None
+    assert decode_wm_hotkey(WM_HOTKEY, 0xC000u64, lp) == .None
+    assert decode_wm_hotkey(WM_HOTKEY, 1u64, pack_hotkey_lparam(0x8000u32, 0x4Du32)) == .None
+    assert decode_wm_hotkey(WM_HOTKEY, 1u64, pack_hotkey_lparam(mods, 0u32)) == .None
+}
+
+test "mutex name and launch args parameter safety validation" {
+    assert is_valid_mutex_name(DEFAULT_MUTEX_NAME)
+    assert is_valid_mutex_name("Local\\DailiSingleInstanceMutex")
+    assert is_valid_mutex_name("DailiPlainMutex")
+    assert !is_valid_mutex_name("")
+    assert !is_valid_mutex_name("Global\\")
+    assert !is_valid_mutex_name("Local\\")
+    assert !is_valid_mutex_name("Global\\a\\b")
+    assert !is_valid_mutex_name("bad/mutex")
+    assert is_valid_launch_args("--config C:\\daili\\config.yaml")
+    assert !is_valid_launch_args("bad\narg")
+    assert !is_valid_launch_args("bad\rarg")
+}
+
+test "pbt wm_hotkey roundtrip preserves id, modifiers, and vk" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let id: i32 = random.pick(0xC000).to_i32()
+    let mods: u32 = build_hotkey_modifiers(
+        random.pick(2) == 1,
+        random.pick(2) == 1,
+        random.pick(2) == 1,
+        random.pick(2) == 1,
+        random.pick(2) == 1,
+    )
+    let vk: u32 = (random.pick(0xFE) + 1).to_u32()
+    let lp = pack_hotkey_lparam(mods, vk)
+    let decoded = decode_wm_hotkey(WM_HOTKEY, id.to_u64(), lp)
+    assert decoded == .Some(HotkeyEvent { id: id, modifiers: mods, vk: vk })
+}
+
+test "pbt mutex name validator rejects empty, prefix-only, and slash-injection names" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bad = match random.pick(6) {
+        0 => ""
+        1 => "Global\\"
+        2 => "Local\\"
+        3 => "Global\\bad\\sub"
+        4 => "bad/name"
+        _ => "a\\b"
+    }
+    assert !is_valid_mutex_name(bad)
+}
+
+test "pbt menu command validator rejects 0 and values above 65535" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let cmd: u32 = match random.pick(4) {
+        0 => 0u32
+        1 => 65536u32
+        2 => 1001u32
+        _ => 65535u32
+    }
+    let valid = is_valid_menu_command_id(cmd)
+    if (cmd == 0u32 || cmd > 65535u32) {
+        assert !valid
+    } else {
+        assert valid
+    }
+}
+
+test "pbt tray lifecycle rejects double add and inactive update or delete" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let s0 = new_tray_lifecycle_state(1u32, WM_TRAYICON)
+    let op = random.pick(2)
+    let rejected: bool = false
+    if (op == 0) {
+        let _ = (tray_state_on_update(s0) catch {
+            err => {
+                assert err == Win32Error.TrayFailed
+                rejected = true
+                s0
+            }
+        })
+    } else {
+        let _ = (tray_state_on_delete(s0) catch {
+            err => {
+                assert err == Win32Error.TrayFailed
+                rejected = true
+                s0
+            }
+        })
+    }
+    assert rejected
+    let s1 = tray_state_on_add(s0)?
+    assert s1.active && s1.icon_id == 1u32 && s1.callback_msg == WM_TRAYICON && s1.updates == 0u64
+    let double_add_rejected: bool = false
+    let _ = (tray_state_on_add(s1) catch {
+        err => {
+            assert err == Win32Error.TrayFailed
+            double_add_rejected = true
+            s1
+        }
+    })
+    assert double_add_rejected
+}
+
+test "pbt service state classification maps known codes and preserves unknown raw values" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let choice = random.pick(5)
+    let raw: u32 = match choice {
+        0 => SERVICE_STOPPED
+        1 => SERVICE_START_PENDING
+        2 => SERVICE_STOP_PENDING
+        3 => SERVICE_RUNNING
+        _ => 99u32
+    }
+    let expected: ServiceRunState = match choice {
+        0 => .Stopped
+        1 => .StartPending
+        2 => .StopPending
+        3 => .Running
+        _ => .Other { raw: 99u32 }
+    }
+    assert classify_service_state(raw) == expected
+}
+
+test "pbt launch args validator rejects CR, LF, and NUL" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bad = match random.pick(3) {
+        0 => "--a\nb"
+        1 => "--a\rb"
+        _ => {
+            let buf = std.bytes.of_str("--a")
+            buf.push_byte(0u8)
+            buf.push_byte(98u8)
+            let s = buf.to_str()?
+            assert s.len() == 5 && s.byte(3) == 0u8
+            s
+        }
+    }
+    assert !is_valid_launch_args(bad)
+}

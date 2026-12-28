@@ -549,8 +549,8 @@ priv fn trim_lower(s: str) -> str {
 
 priv fn normalize_mode_checked(raw: str) -> Option<str> {
     let l = trim_lower(raw.clone())
-    if l == "rule" || l == "global" || l == "direct" {
-        .Some(l)
+    if daili_feat_actions.is_valid_clash_mode(l.clone()) {
+        .Some(daili_feat_actions.normalize_clash_mode(l))
     } else {
         .None
     }
@@ -672,6 +672,378 @@ priv fn write_mode_checked(home: str, mode_raw: str) -> HomeWrite needs { std.sy
     write_home_file(home, "active_mode", false, "${mode}\n")
 }
 
+// ---------------------------------------------------------------------------
+// Config draft state machine (daili_draft) & feature action plans (daili_feat_actions).
+
+priv fn draft_error_result(route_name: str, err: daili_draft.DraftError, current_rev: u64) -> RouteResult {
+    match err {
+        daili_draft.DraftError.NoPendingDraft => {
+            route_invalid_params("${route_name}: no pending draft (committed_rev=${current_rev})")
+        }
+        daili_draft.DraftError.RevisionConflict => {
+            route_invalid_params("${route_name}: revision conflict (committed_rev=${current_rev})")
+        }
+    }
+}
+
+priv fn load_settings_draft_box(home: str, committed_yaml: str) -> daili_draft.DraftBox needs { std.sys.Fs } {
+    match read_home_file(home, "settings_draft.json", false, 131_072u64) {
+        .Ok { text } => {
+            let doc = std.json.Doc.parse(text) catch {
+                std.json.Bad { .. } => return daili_draft.new_box(committed_yaml),
+            }
+            let root = doc.root()
+            if !root.is_object() {
+                return daili_draft.new_box(committed_yaml)
+            }
+            let committed = match object_str(root.clone(), "committed") {
+                .Value { value } => value,
+                .Absent => return daili_draft.new_box(committed_yaml),
+                .Invalid => return daili_draft.new_box(committed_yaml),
+            }
+            let committed_rev = match object_u64(root.clone(), "committed_rev") {
+                .Value { value } => value,
+                .Absent => return daili_draft.new_box(committed_yaml),
+                .Invalid => return daili_draft.new_box(committed_yaml),
+            }
+            let draft_base_rev = match object_u64(root.clone(), "draft_base_rev") {
+                .Value { value } => value,
+                .Absent => committed_rev,
+                .Invalid => return daili_draft.new_box(committed_yaml),
+            }
+            let draft_opt: Option<str> = match root.get("draft") {
+                .Some(node) => match node.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let loaded = daili_draft.DraftBox {
+                committed: committed,
+                committed_rev: committed_rev,
+                draft: draft_opt,
+                draft_base_rev: draft_base_rev,
+            }
+            if loaded.committed != committed_yaml {
+                daili_draft.replace_committed(loaded, committed_yaml)
+            } else {
+                loaded
+            }
+        }
+        .Missing => daili_draft.new_box(committed_yaml),
+        .InvalidPath => daili_draft.new_box(committed_yaml),
+        .IoFailed => daili_draft.new_box(committed_yaml),
+        .Malformed => daili_draft.new_box(committed_yaml),
+    }
+}
+
+priv fn save_settings_draft_box(home: str, box: daili_draft.DraftBox) -> HomeWrite needs { std.sys.Fs } {
+    let draft_json = match box.draft {
+        .Some(next) => bridge_json_string(next),
+        .None => "null".clone(),
+    }
+    let payload = "{\"committed\":${bridge_json_string(box.committed)},\"committed_rev\":${box.committed_rev},\"draft\":${draft_json},\"draft_base_rev\":${box.draft_base_rev}}"
+    write_home_file(home, "settings_draft.json", false, payload)
+}
+
+priv fn draft_meta_json(box: daili_draft.DraftBox) -> str {
+    let pending = daili_draft.has_draft(box.clone())
+    let latest_yaml = daili_draft.latest(box.clone())
+    "{\"committed_rev\":${box.committed_rev},\"draft_base_rev\":${box.draft_base_rev},\"has_draft\":${bjson(pending)},\"latest\":${bridge_json_string(latest_yaml)}}"
+}
+
+priv enum LockedDraftCommit {
+    Ok { box: daili_draft.DraftBox, notify_epoch: u64, pending_notify: bool, next_waiter: Option<u64> }
+    Err { err: daili_draft.DraftLockError }
+}
+
+priv fn commit_settings_draft_locked(
+    prev_yaml: str,
+    next_yaml: str,
+    base_box: daili_draft.DraftBox,
+    owner_id: u64,
+    expected_rev: u64,
+) -> LockedDraftCommit {
+    let base_m = daili_draft.new_draft_mutex(prev_yaml)
+    let m0 = daili_draft.DraftMutex {
+        inner: base_box.clone(),
+        locked: base_m.locked,
+        owner_id: base_m.owner_id,
+        waiters: base_m.waiters.clone(),
+        notify_epoch: base_m.notify_epoch,
+    }
+    let seen_epoch = m0.notify_epoch
+    let m1 = daili_draft.try_lock_draft(m0, owner_id) catch {
+        daili_draft.DraftLockError.AlreadyLocked => return .Err { err: daili_draft.DraftLockError.AlreadyLocked },
+        daili_draft.DraftLockError.NotLocked => return .Err { err: daili_draft.DraftLockError.NotLocked },
+        daili_draft.DraftLockError.OwnerMismatch => return .Err { err: daili_draft.DraftLockError.OwnerMismatch },
+        daili_draft.DraftLockError.RevisionConflict => return .Err { err: daili_draft.DraftLockError.RevisionConflict },
+    }
+    let m2 = daili_draft.enqueue_waiter(m1, owner_id)
+    let m3 = daili_draft.commit_with_notify(m2, owner_id, next_yaml, expected_rev) catch {
+        daili_draft.DraftLockError.AlreadyLocked => return .Err { err: daili_draft.DraftLockError.AlreadyLocked },
+        daili_draft.DraftLockError.NotLocked => return .Err { err: daili_draft.DraftLockError.NotLocked },
+        daili_draft.DraftLockError.OwnerMismatch => return .Err { err: daili_draft.DraftLockError.OwnerMismatch },
+        daili_draft.DraftLockError.RevisionConflict => return .Err { err: daili_draft.DraftLockError.RevisionConflict },
+    }
+    let pending_notify = daili_draft.has_pending_notify(m3.clone(), seen_epoch)
+    let m4 = daili_draft.unlock_draft(m3, owner_id) catch {
+        daili_draft.DraftLockError.AlreadyLocked => return .Err { err: daili_draft.DraftLockError.AlreadyLocked },
+        daili_draft.DraftLockError.NotLocked => return .Err { err: daili_draft.DraftLockError.NotLocked },
+        daili_draft.DraftLockError.OwnerMismatch => return .Err { err: daili_draft.DraftLockError.OwnerMismatch },
+        daili_draft.DraftLockError.RevisionConflict => return .Err { err: daili_draft.DraftLockError.RevisionConflict },
+    }
+    let taken = daili_draft.take_next_waiter(m4)
+    .Ok {
+        box: taken.1.inner,
+        notify_epoch: taken.1.notify_epoch,
+        pending_notify: pending_notify,
+        next_waiter: taken.0,
+    }
+}
+
+priv fn commit_settings_draft_sync(home: str, prev_yaml: str, next_yaml: str) -> HomeWrite needs { std.sys.Fs } {
+    let box = load_settings_draft_box(home.clone(), prev_yaml.clone())
+    let expected_rev = box.committed_rev
+    let owner_id: u64 = 1u64
+    match commit_settings_draft_locked(prev_yaml, next_yaml, box, owner_id, expected_rev) {
+        .Ok { box: next_box, notify_epoch, pending_notify, next_waiter } => {
+            if !pending_notify || notify_epoch == 0u64 {
+                return .IoFailed
+            }
+            match next_waiter {
+                .Some(w) => {
+                    if w != owner_id {
+                        return .IoFailed
+                    }
+                }
+                .None => return .IoFailed,
+            }
+            save_settings_draft_box(home, next_box)
+        }
+        .Err { err } => match err {
+            daili_draft.DraftLockError.AlreadyLocked => .InvalidPath,
+            daili_draft.DraftLockError.NotLocked => .IoFailed,
+            daili_draft.DraftLockError.OwnerMismatch => .IoFailed,
+            daili_draft.DraftLockError.RevisionConflict => .InvalidPath,
+        },
+    }
+}
+
+priv fn handle_settings_draft_op(
+    home: str,
+    route_name: str,
+    s0: daili_config_store.VergeSettings,
+    s1: daili_config_store.VergeSettings,
+    mode: str,
+    root: std.json.DocNode,
+) -> Option<RouteResult> needs { std.sys.Fs } {
+    let want_stage = match param_bool(root.clone(), "draft_only") {
+        .Absent => false,
+        .Invalid => return .Some(route_invalid_params("invalid draft_only")),
+        .Value { value } => value,
+    }
+    let want_apply = match param_bool(root.clone(), "apply_draft") {
+        .Absent => false,
+        .Invalid => return .Some(route_invalid_params("invalid apply_draft")),
+        .Value { value } => value,
+    }
+    let want_discard = match param_bool(root.clone(), "discard_draft") {
+        .Absent => false,
+        .Invalid => return .Some(route_invalid_params("invalid discard_draft")),
+        .Value { value } => value,
+    }
+    let expected_rev_opt: Option<u64> = match param_u64(root, "expected_rev") {
+        .Absent => .None,
+        .Invalid => return .Some(route_invalid_params("invalid expected_rev")),
+        .Value { value } => .Some(value),
+    }
+    if !want_stage && !want_apply && !want_discard {
+        return .None
+    }
+    let flag_count: u64 = 0u64
+    if want_stage { flag_count += 1u64 }
+    if want_apply { flag_count += 1u64 }
+    if want_discard { flag_count += 1u64 }
+    if flag_count > 1u64 {
+        return .Some(route_invalid_params("draft_only, apply_draft, and discard_draft are mutually exclusive"))
+    }
+    let prev_yaml = daili_config_store.render_verge_settings_yaml(s0)
+    let box = load_settings_draft_box(home.clone(), prev_yaml)
+    if want_discard {
+        let next_box = daili_draft.discard_draft(box)
+        match save_settings_draft_box(home, next_box.clone()) {
+            .Ok => return .Some(route_ok("{\"discarded\":true,\"draft\":${draft_meta_json(next_box)}}")),
+            .InvalidPath => return .Some(route_internal("invalid settings_draft.json path")),
+            .IoFailed => return .Some(route_internal("cannot persist settings_draft.json")),
+        }
+    }
+    if want_stage {
+        if !settings_valid(s1.clone()) {
+            return .Some(route_invalid_params("invalid draft settings"))
+        }
+        let next_yaml = daili_config_store.render_verge_settings_yaml(s1.clone())
+        let next_box = daili_draft.edit_draft(box, next_yaml)
+        match save_settings_draft_box(home, next_box.clone()) {
+            .Ok => return .Some(route_ok("{\"staged\":true,\"config\":${settings_json(s1, mode)},\"draft\":${draft_meta_json(next_box)}}")),
+            .InvalidPath => return .Some(route_internal("invalid settings_draft.json path")),
+            .IoFailed => return .Some(route_internal("cannot persist settings_draft.json")),
+        }
+    }
+    let current_rev = box.committed_rev
+    let applied = match expected_rev_opt {
+        .Some(expected_rev) => daili_draft.apply_draft_cas(box, expected_rev) catch {
+            daili_draft.DraftError.NoPendingDraft => return .Some(draft_error_result(route_name, daili_draft.DraftError.NoPendingDraft, current_rev)),
+            daili_draft.DraftError.RevisionConflict => return .Some(draft_error_result(route_name, daili_draft.DraftError.RevisionConflict, current_rev)),
+        },
+        .None => daili_draft.apply_draft(box) catch {
+            daili_draft.DraftError.NoPendingDraft => return .Some(draft_error_result(route_name, daili_draft.DraftError.NoPendingDraft, current_rev)),
+            daili_draft.DraftError.RevisionConflict => return .Some(draft_error_result(route_name, daili_draft.DraftError.RevisionConflict, current_rev)),
+        },
+    }
+    let .Some(parsed_settings) = daili_config_store.checked_settings(applied.committed.clone()) else {
+        return .Some(route_invalid_params("${route_name}: staged draft is invalid"))
+    }
+    if !settings_valid(parsed_settings.clone()) {
+        return .Some(route_invalid_params("${route_name}: staged draft failed validation"))
+    }
+    match write_home_file(home.clone(), "settings.yaml", false, applied.committed.clone()) {
+        .Ok => {}
+        .InvalidPath => return .Some(route_internal("invalid settings.yaml path")),
+        .IoFailed => return .Some(route_internal("cannot persist settings.yaml")),
+    }
+    match save_settings_draft_box(home, applied.clone()) {
+        .Ok => .Some(route_ok("{\"applied\":true,\"config\":${settings_json(parsed_settings, mode)},\"draft\":${draft_meta_json(applied)}}")),
+        .InvalidPath => .Some(route_internal("invalid settings_draft.json path")),
+        .IoFailed => .Some(route_internal("cannot persist settings_draft.json")),
+    }
+}
+
+priv fn feat_app_mode_name(m: daili_feat_actions.AppMode) -> str {
+    match m {
+        daili_feat_actions.AppMode.Normal => "normal"
+        daili_feat_actions.AppMode.Lightweight => "lightweight"
+        daili_feat_actions.AppMode.Quitting => "quitting"
+    }
+}
+
+priv fn build_feat_state(settings: daili_config_store.VergeSettings, mode: str, active_profile: str) -> daili_feat_actions.FeatState {
+    let st = daili_feat_actions.default_state(active_profile)
+    let st_mode = daili_feat_actions.switch_clash_mode(st, mode)
+    let st_proxy = if settings.enable_sys_proxy {
+        daili_feat_actions.toggle_sys_proxy(st_mode)
+    } else {
+        st_mode
+    }
+    if settings.enable_tun {
+        daili_feat_actions.toggle_tun_mode(st_proxy)
+    } else {
+        st_proxy
+    }
+}
+
+priv fn action_plan_error_result(route_name: str, err: daili_feat_actions.ActionPlanError) -> RouteResult {
+    match err {
+        daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => {
+            route_invalid_params("${route_name}: invalid proxy port ${port}")
+        }
+        daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => {
+            route_invalid_params("${route_name}: invalid tun mtu ${mtu}")
+        }
+        daili_feat_actions.ActionPlanError.InvalidAutostartPath => {
+            route_invalid_params("${route_name}: invalid autostart exe path")
+        }
+        daili_feat_actions.ActionPlanError.InvalidHotkeyId { id } => {
+            route_invalid_params("${route_name}: invalid hotkey id ${id}")
+        }
+        daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk } => {
+            route_invalid_params("${route_name}: invalid hotkey vk ${vk}")
+        }
+    }
+}
+
+priv fn action_plan_json(plan: daili_feat_actions.ActionPlan) -> str {
+    match plan {
+        daili_feat_actions.ActionPlan.SystemProxy { plan: p } => {
+            "{\"kind\":\"system_proxy\",\"enabled\":${bjson(p.enabled)},\"port\":${p.port},\"executed\":false,\"reason\":\"os_shell_not_attached\"}"
+        }
+        daili_feat_actions.ActionPlan.Tun { plan: p } => {
+            let cfg = daili_sysproxy_tun.tun_injection_config(p)
+            "{\"kind\":\"tun\",\"enable\":${bjson(cfg.enable)},\"mtu\":${cfg.mtu},\"executed\":false,\"reason\":\"config_plan_only\"}"
+        }
+        daili_feat_actions.ActionPlan.Autostart { enabled, exe_path } => {
+            "{\"kind\":\"autostart\",\"enabled\":${bjson(enabled)},\"exe_path\":${bridge_json_string(exe_path)},\"executed\":false,\"reason\":\"os_shell_not_attached\"}"
+        }
+        daili_feat_actions.ActionPlan.HotkeyRegister { hwnd, id, modifiers, vk } => {
+            "{\"kind\":\"hotkey_register\",\"hwnd\":${hwnd},\"id\":${id},\"modifiers\":${modifiers},\"vk\":${vk},\"executed\":false,\"reason\":\"os_shell_not_attached\"}"
+        }
+        daili_feat_actions.ActionPlan.HotkeyUnregister { hwnd, id } => {
+            "{\"kind\":\"hotkey_unregister\",\"hwnd\":${hwnd},\"id\":${id},\"executed\":false,\"reason\":\"os_shell_not_attached\"}"
+        }
+    }
+}
+
+priv fn validate_settings_action_plans(route_name: str, s: daili_config_store.VergeSettings) -> Option<RouteResult> {
+    let proxy_plan = daili_feat_actions.plan_sysproxy_action(s.enable_sys_proxy, s.mixed_port) catch {
+        daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port })),
+        daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu: mtu })),
+        daili_feat_actions.ActionPlanError.InvalidAutostartPath => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidAutostartPath)),
+        daili_feat_actions.ActionPlanError.InvalidHotkeyId { id } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: id })),
+        daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: vk })),
+    }
+    if proxy_plan is daili_feat_actions.ActionPlan.SystemProxy { plan: _ } {
+        if s.enable_tun {
+            let tun_cfg = daili_sysproxy_tun.TunConfig {
+                enable: true,
+                stack: daili_sysproxy_tun.TunStack.Mixed,
+                auto_route: true,
+                auto_detect_interface: true,
+                strict_route: false,
+                mtu: 1500u64,
+            }
+            let tun_plan = daili_feat_actions.plan_tun_action(tun_cfg) catch {
+                daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port })),
+                daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu: mtu })),
+                daili_feat_actions.ActionPlanError.InvalidAutostartPath => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidAutostartPath)),
+                daili_feat_actions.ActionPlanError.InvalidHotkeyId { id } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: id })),
+                daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: vk })),
+            }
+            if tun_plan is daili_feat_actions.ActionPlan.Tun { plan: _ } {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn plan_hotkey_action_result(
+    register: bool,
+    hwnd: u64,
+    id: i32,
+    flags: daili_feat_actions.HotkeyModifierFlags,
+    vk: u32,
+) -> RouteResult {
+    let route_name = if register { "hotkey_register" } else { "hotkey_unregister" }
+    let plan = if register {
+        daili_feat_actions.plan_hotkey_register_action(hwnd, id, flags, vk) catch {
+            daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port }),
+            daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu: mtu }),
+            daili_feat_actions.ActionPlanError.InvalidAutostartPath => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidAutostartPath),
+            daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: bad_id } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: bad_id }),
+            daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: bad_vk } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: bad_vk }),
+        }
+    } else {
+        daili_feat_actions.plan_hotkey_unregister_action(hwnd, id) catch {
+            daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port }),
+            daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu: mtu }),
+            daili_feat_actions.ActionPlanError.InvalidAutostartPath => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidAutostartPath),
+            daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: bad_id } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: bad_id }),
+            daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: bad_vk } => return action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: bad_vk }),
+        }
+    }
+    route_ok(action_plan_json(plan))
+}
+
 priv fn save_profiles_checked(home: str, store: daili_profile.ProfileStore) -> bool needs { std.sys.Fs } {
     let ok = try {
         daili_profile.validate_profile_store(store.clone())?
@@ -728,10 +1100,6 @@ priv fn path_has_control(s: str) -> bool {
 // ---------------------------------------------------------------------------
 // Profiles and enhancement.
 
-priv fn parse_profile_kind(raw: str) -> Option<dali_profile_placeholder> {
-    let _ = raw
-    .None
-}
 priv fn parse_profile_kind(raw: str) -> Option<daili_profile.ProfileKind> {
     match trim_lower(raw.clone()) {
         "remote" => .Some(.Remote)
@@ -833,8 +1201,8 @@ priv fn parse_loopback_controller_port(raw: str) -> Option<u16> {
 
 priv fn controller_ready(port: u16, file_secret: str, override_secret: Option<str>) -> ControllerLoad {
     let secret: str = match override_secret {
-        .Some(s) => s,
-        .None => file_secret,
+        .Some(s) => s.clone(),
+        .None => file_secret.clone(),
     }
     if !controller_secret_ok(secret.clone()) {
         return .Invalid { reason: "controller secret is invalid" }
@@ -915,7 +1283,7 @@ priv fn load_controller_from_profile(text: str, override_secret: Option<str>) ->
     controller_ready(port, secret, override_secret)
 }
 
-priv fn load_controller_config(home: str, root: std.json.DocNode) -> ControllerLoad needs { std.sys.Fs } {
+priv fn load_controller_config(home: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> ControllerLoad needs { std.sys.Fs } {
     let p_port = param_u64(root.clone(), "controller_port")
     let p_secret = param_str(root.clone(), "controller_secret")
     let override_secret: Option<str> = match p_secret {
@@ -932,6 +1300,9 @@ priv fn load_controller_config(home: str, root: std.json.DocNode) -> ControllerL
             return controller_ready(value.to_u16(), "".clone(), override_secret)
         }
         .Absent => {}
+    }
+    if default_port > 0u16 {
+        return controller_ready(default_port, default_secret, override_secret)
     }
     match read_home_file(home.clone(), "controller.json", false, 4096u64) {
         .Ok { text } => load_controller_from_json(text, override_secret),
@@ -1001,7 +1372,6 @@ priv fn proxy_delay_request(
     }
     let outcome = daili_proxy_view.parse_delay_payload(resp.body)
     let selector_key = if use_group { "group" } else { "name" }
-    "{\"${selector_key}\":${bridge_json_string(selector)},\"url\":${bridge_json_string(url)},\"timeout_ms\":${timeout_ms},\"ok\":${bjson(outcome.ok)},\"delay_ms\":${outcome.delay_ms}}"
     route_ok("{\"${selector_key}\":${bridge_json_string(selector)},\"url\":${bridge_json_string(url)},\"timeout_ms\":${timeout_ms},\"ok\":${bjson(outcome.ok)},\"delay_ms\":${outcome.delay_ms}}")
 }
 
@@ -1082,19 +1452,16 @@ priv fn optional_string_unless_invalid(root: std.json.DocNode, key: str) -> Para
 
 priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
     if m == "get_clash_info" {
-        let settings: daili_config_store.VergeSettings
-        match load_settings_checked(home.clone()) {
-            .Loaded { settings: s, raw_state: _ } => settings = s,
+        let settings: daili_config_store.VergeSettings = match load_settings_checked(home.clone()) {
+            .Loaded { settings: s, raw_state: _ } => s,
             .Broken { message } => return route_internal(message),
         }
-        let mode: str
-        match load_mode_checked(home.clone()) {
-            .Loaded { mode: v, raw_state: _ } => mode = v,
+        let mode: str = match load_mode_checked(home.clone()) {
+            .Loaded { mode: v, raw_state: _ } => v,
             .Broken { message } => return route_internal(message),
         }
-        let store: daili_profile.ProfileStore
-        match load_profiles_checked(home.clone()) {
-            .Loaded { store: s } => store = s,
+        let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+            .Loaded { store: s } => s,
             .Broken { message } => return route_internal(message),
         }
         let active_name = match store.active_id {
@@ -1111,25 +1478,15 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
         return route_ok("${inner},\"active_profile\":${an},\"profiles\":${store.entries.len()}}")
     }
     if m == "patch_clash_config" {
-        if !params_optional_object(root.clone(), ["mixed_port", "socks_port", "http_port", "mode", "token"]) {
-            return route_invalid_params("patch_clash_config accepts only mixed_port, socks_port, http_port, mode")
+        if !params_optional_object(root.clone(), ["mixed_port", "socks_port", "http_port", "mode", "draft_only", "apply_draft", "discard_draft", "expected_rev", "token"]) {
+            return route_invalid_params("patch_clash_config accepts only mixed_port, socks_port, http_port, mode, draft_only, apply_draft, discard_draft, expected_rev")
         }
-        let s0: daili_config_store.VergeSettings
-        let settings_before: HomeRead
-        match load_settings_checked(home.clone()) {
-            .Loaded { settings, raw_state } => {
-                s0 = settings
-                settings_before = raw_state
-            }
+        let (s0, settings_before): (daili_config_store.VergeSettings, HomeRead) = match load_settings_checked(home.clone()) {
+            .Loaded { settings, raw_state } => (settings, raw_state),
             .Broken { message } => return route_internal(message),
         }
-        let mode_before: HomeRead
-        let old_mode: str
-        match load_mode_checked(home.clone()) {
-            .Loaded { mode, raw_state } => {
-                old_mode = mode
-                mode_before = raw_state
-            }
+        let (old_mode, mode_before): (str, HomeRead) = match load_mode_checked(home.clone()) {
+            .Loaded { mode, raw_state } => (mode, raw_state),
             .Broken { message } => return route_internal(message),
         }
         let s1 = s0.clone()
@@ -1171,6 +1528,9 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
                 .None => return route_invalid_params("invalid mode"),
             },
         }
+        if handle_settings_draft_op(home.clone(), m.clone(), s0.clone(), s1.clone(), next_mode.clone(), root.clone()) is .Some(draft_res) {
+            return draft_res
+        }
         if !want_settings && !want_mode {
             return route_ok(settings_json(s1, next_mode))
         }
@@ -1178,11 +1538,18 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
             return route_invalid_params("invalid clash config ports")
         }
         if want_settings {
-            let w = write_home_file(home.clone(), "settings.yaml", false, daili_config_store.render_verge_settings_yaml(s1.clone()))
+            let prev_yaml = daili_config_store.render_verge_settings_yaml(s0.clone())
+            let next_yaml = daili_config_store.render_verge_settings_yaml(s1.clone())
+            let w = write_home_file(home.clone(), "settings.yaml", false, next_yaml.clone())
             match w {
                 .Ok => {}
                 .InvalidPath => return route_invalid_params("invalid clash config ports"),
                 .IoFailed => return route_internal("cannot persist settings.yaml"),
+            }
+            match commit_settings_draft_sync(home.clone(), prev_yaml, next_yaml) {
+                .Ok => {}
+                .InvalidPath => return route_internal("invalid settings_draft.json path"),
+                .IoFailed => return route_internal("cannot persist settings_draft.json"),
             }
         }
         if want_mode {
@@ -1190,10 +1557,16 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
             match wm {
                 .Ok => {}
                 .InvalidPath => {
-                    if want_settings {
-                        let _ = restore_home_text(home.clone(), "settings.yaml", settings_before)
+                    let rolled = if want_settings {
+                        restore_home_text(home.clone(), "settings.yaml", settings_before)
+                    } else {
+                        true
                     }
-                    return route_invalid_params("invalid mode")
+                    if rolled {
+                        return route_invalid_params("invalid mode")
+                    } else {
+                        return route_internal("invalid mode and settings rollback failed")
+                    }
                 }
                 .IoFailed => {
                     let rolled = if want_settings {
@@ -1241,22 +1614,21 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
         let .Some(mode) = normalize_mode_checked(raw) else {
             return route_invalid_params("invalid mode")
         }
-        let w = write_home_file(home.clone(), "active_mode", false, "${mode}\n")
+        let next_st = daili_feat_actions.switch_clash_mode(daili_feat_actions.default_state("".clone()), mode)
+        let w = write_home_file(home.clone(), "active_mode", false, "${next_st.clash_mode}\n")
         match w {
-            .Ok => return route_ok("{\"mode\":\"${mode}\"}"),
+            .Ok => return route_ok("{\"mode\":\"${next_st.clash_mode}\"}"),
             .InvalidPath => return route_invalid_params("invalid mode"),
             .IoFailed => return route_internal("cannot persist active_mode"),
         }
     }
     if m == "get_verge_config" {
-        let s: daili_config_store.VergeSettings
-        match load_settings_checked(home.clone()) {
-            .Loaded { settings, raw_state: _ } => s = settings,
+        let s: daili_config_store.VergeSettings = match load_settings_checked(home.clone()) {
+            .Loaded { settings, raw_state: _ } => settings,
             .Broken { message } => return route_internal(message),
         }
-        let mode: str
-        match load_mode_checked(home.clone()) {
-            .Loaded { mode: v, raw_state: _ } => mode = v,
+        let mode: str = match load_mode_checked(home.clone()) {
+            .Loaded { mode: v, raw_state: _ } => v,
             .Broken { message } => return route_internal(message),
         }
         return route_ok(settings_json(s, mode))
@@ -1268,13 +1640,13 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
         if !object_has_only(pn, [
             "mixed_port", "socks_port", "http_port", "proxy_guard_duration_sec",
             "language", "theme", "enable_tun", "enable_sys_proxy", "enable_proxy_guard",
-            "auto_launch", "silent_start", "token"
+            "auto_launch", "silent_start", "draft_only", "apply_draft", "discard_draft",
+            "expected_rev", "token"
         ], false) {
             return route_invalid_params("unknown or malformed verge config field")
         }
-        let s0: daili_config_store.VergeSettings
-        match load_settings_checked(home.clone()) {
-            .Loaded { settings, raw_state: _ } => s0 = settings,
+        let s0: daili_config_store.VergeSettings = match load_settings_checked(home.clone()) {
+            .Loaded { settings, raw_state: _ } => settings,
             .Broken { message } => return route_internal(message),
         }
         let s1 = s0.clone()
@@ -1338,19 +1710,31 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
             .Invalid => return route_invalid_params("invalid silent_start"),
             .Value { value } => s1.silent_start = value,
         }
+        let mode: str = match load_mode_checked(home.clone()) {
+            .Loaded { mode: v, raw_state: _ } => v,
+            .Broken { message } => return route_internal(message),
+        }
+        if handle_settings_draft_op(home.clone(), m.clone(), s0.clone(), s1.clone(), mode.clone(), root) is .Some(draft_res) {
+            return draft_res
+        }
         if !settings_valid(s1.clone()) {
             return route_invalid_params("invalid verge config")
         }
+        if validate_settings_action_plans(m, s1.clone()) is .Some(plan_err) {
+            return plan_err
+        }
+        let prev_yaml = daili_config_store.render_verge_settings_yaml(s0)
+        let next_yaml = daili_config_store.render_verge_settings_yaml(s1.clone())
         let w = write_settings_checked(home.clone(), s1.clone())
         match w {
             .Ok => {}
             .InvalidPath => return route_invalid_params("invalid verge config"),
             .IoFailed => return route_internal("cannot persist settings.yaml"),
         }
-        let mode: str
-        match load_mode_checked(home.clone()) {
-            .Loaded { mode: v, raw_state: _ } => mode = v,
-            .Broken { message } => return route_internal(message),
+        match commit_settings_draft_sync(home, prev_yaml, next_yaml) {
+            .Ok => {}
+            .InvalidPath => return route_internal("invalid settings_draft.json path"),
+            .IoFailed => return route_internal("cannot persist settings_draft.json"),
         }
         return route_ok(settings_json(s1, mode))
     }
@@ -1405,15 +1789,14 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
             .Invalid => return route_invalid_params("invalid profile_path"),
             .Value { value } => .Some(value),
         }
-        let script_path: str
-        match param_str(root.clone(), "script_path") {
+        let script_path: str = match param_str(root.clone(), "script_path") {
             .Absent => return route_invalid_params("missing script_path"),
             .Invalid => return route_invalid_params("invalid script_path"),
             .Value { value } => {
                 if value.trim().is_empty() {
                     return route_invalid_params("missing script_path")
                 }
-                script_path = value
+                value
             }
         }
         let output_param: Option<str> = match param_str(root.clone(), "output_path") {
@@ -1429,9 +1812,8 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
             let .Some(id) = id_opt else {
                 return route_invalid_params("invalid profile id")
             }
-            let store: daili_profile.ProfileStore
-            match load_profiles_checked(home.clone()) {
-                .Loaded { store: s } => store = s,
+            let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+                .Loaded { store: s } => s,
                 .Broken { message } => return route_internal(message),
             }
             let .Some(entry) = daili_profile.find_profile(store, id) else {
@@ -1514,14 +1896,12 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
         if !object_has_only(pn, ["id", "token"], false) {
             return route_invalid_params("patch_profiles_config accepts only id")
         }
-        let id: u64
-        match param_u64(root.clone(), "id") {
-            .Value { value } => id = value,
+        let id: u64 = match param_u64(root.clone(), "id") {
+            .Value { value } => value,
             _ => return route_invalid_params("missing or invalid profile id"),
         }
-        let store: daili_profile.ProfileStore
-        match load_profiles_checked(home.clone()) {
-            .Loaded { store: s } => store = s,
+        let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+            .Loaded { store: s } => s,
             .Broken { message } => return route_internal(message),
         }
         let ok = try {
@@ -1544,15 +1924,14 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
         if !object_has_only(pn, ["name", "kind", "type", "url", "file_path", "token"], false) {
             return route_invalid_params("unknown or malformed create_profile field")
         }
-        let name: str
-        match param_str(root.clone(), "name") {
+        let name: str = match param_str(root.clone(), "name") {
             .Absent => return route_invalid_params("missing profile name"),
             .Invalid => return route_invalid_params("invalid profile name"),
             .Value { value } => {
                 if value.trim().is_empty() {
                     return route_invalid_params("missing profile name")
                 }
-                name = value
+                value
             }
         }
         let kind_raw = "local".clone()
@@ -1605,9 +1984,8 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
                 clean_file_path = clean
             }
         }
-        let store: daili_profile.ProfileStore
-        match load_profiles_checked(home.clone()) {
-            .Loaded { store: s } => store = s,
+        let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+            .Loaded { store: s } => s,
             .Broken { message } => return route_internal(message),
         }
         let mut_store = store.clone()
@@ -1625,5 +2003,1095 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
         return route_ok("{\"id\":${id},\"store\":${std.json.encode(mut_store)}}")
     } else {
         dispatch_profiles_mutations(home, m, root)
+    }
+}
+
+priv fn dispatch_profiles_mutations(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
+    if m == "import_profile" {
+        let .Some(pn) = root.get("params") else {
+            return route_invalid_params("missing import_profile params")
+        }
+        if !object_has_only(pn, ["name", "file_path", "content", "kind", "type", "activate", "token"], false) {
+            return route_invalid_params("unknown or malformed import_profile field")
+        }
+        let name: str = match param_str(root.clone(), "name") {
+            .Absent => return route_invalid_params("missing profile name"),
+            .Invalid => return route_invalid_params("invalid profile name"),
+            .Value { value } => {
+                if value.trim().is_empty() {
+                    return route_invalid_params("missing profile name")
+                }
+                value.trim()
+            }
+        }
+        let file_path: str = match param_str(root.clone(), "file_path") {
+            .Absent => return route_invalid_params("missing profile file_path"),
+            .Invalid => return route_invalid_params("invalid profile file_path"),
+            .Value { value } => {
+                if value.trim().is_empty() {
+                    return route_invalid_params("missing profile file_path")
+                }
+                value
+            }
+        }
+        let clean_path = daili_sysinfo_paths.validate_relative_path(file_path.clone()) catch {
+            _ => return route_invalid_params("unsafe profile file_path"),
+        }
+        let kind_raw = "local".clone()
+        let has_kind = false
+        match param_str(root.clone(), "kind") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid profile kind"),
+            .Value { value } => {
+                kind_raw = value
+                has_kind = true
+            }
+        }
+        match param_str(root.clone(), "type") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid profile type"),
+            .Value { value } => {
+                if !has_kind {
+                    kind_raw = value
+                }
+            }
+        }
+        let .Some(kind) = parse_profile_kind(kind_raw) else {
+            return route_invalid_params("invalid profile kind")
+        }
+        match kind {
+            .Remote => return route_invalid_params("import_profile does not accept remote kind"),
+            _ => {}
+        }
+        let content: str = match param_str(root.clone(), "content") {
+            .Absent => return route_invalid_params("missing profile content"),
+            .Invalid => return route_invalid_params("invalid profile content"),
+            .Value { value } => value,
+        }
+        if !profile_yaml_valid(content.clone()) {
+            return route_invalid_params("invalid or forbidden profile YAML")
+        }
+        let activate = false
+        match param_bool(root.clone(), "activate") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid activate flag"),
+            .Value { value } => activate = value,
+        }
+        let prev_file = read_home_file(home.clone(), clean_path.clone(), false, 16_777_216u64)
+        match write_home_file(home.clone(), clean_path.clone(), false, content.clone()) {
+            .Ok => {}
+            .InvalidPath => return route_invalid_params("unsafe profile file_path"),
+            .IoFailed => return route_internal("cannot write imported profile file"),
+        }
+        let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+            .Loaded { store: s } => s,
+            .Broken { message } => {
+                if !restore_home_text(home.clone(), clean_path.clone(), prev_file) {
+                    return route_internal("${message}; profile file rollback failed")
+                }
+                return route_internal(message)
+            }
+        }
+        let mut_store = store.clone()
+        let created: Option<u64> = try {
+            .Some(daili_profile.add_profile(mut mut_store, name.clone(), kind, "".clone(), clean_path.clone(), 0u64)?)
+        } catch {
+            daili_profile.ProfileError.EmptyName => .None,
+            daili_profile.ProfileError.EmptyLocation => .None,
+            daili_profile.ProfileError.EmptyPath => .None,
+            daili_profile.ProfileError.NotFound => .None,
+            daili_profile.ProfileError.InvalidStore => .None,
+            daili_types.ConfigError.EmptyName => .None,
+            daili_types.ConfigError.EmptyServer => .None,
+            daili_types.ConfigError.InvalidPort => .None,
+            daili_types.ConfigError.AllowInsecureForbidden => .None,
+            daili_types.ConfigError.InvalidCertPin => .None,
+            daili_types.ConfigError.EmptyPattern => .None,
+            daili_types.ConfigError.EmptyConfig => .None,
+        }
+        let .Some(id) = created else {
+            if !restore_home_text(home.clone(), clean_path.clone(), prev_file) {
+                return route_internal("invalid profile definition and profile file rollback failed")
+            }
+            return route_invalid_params("invalid profile definition")
+        }
+        if activate {
+            let activated = try {
+                daili_profile.set_active_profile(mut mut_store, id)?
+                true
+            } catch {
+                daili_profile.ProfileError.NotFound => false,
+                daili_profile.ProfileError.EmptyName => false,
+                daili_profile.ProfileError.EmptyLocation => false,
+                daili_profile.ProfileError.EmptyPath => false,
+                daili_profile.ProfileError.InvalidStore => false,
+            }
+            if !activated {
+                if !restore_home_text(home.clone(), clean_path.clone(), prev_file) {
+                    return route_internal("cannot activate imported profile and profile file rollback failed")
+                }
+                return route_internal("cannot activate imported profile")
+            }
+        }
+        if !save_profiles_checked(home.clone(), mut_store.clone()) {
+            if !restore_home_text(home.clone(), clean_path.clone(), prev_file) {
+                return route_internal("cannot persist profiles.json and profile file rollback failed")
+            }
+            return route_internal("cannot persist profiles.json")
+        }
+        return route_ok("{\"id\":${id},\"file_path\":${bridge_json_string(clean_path)},\"store\":${std.json.encode(mut_store)}}")
+    }
+    if m == "delete_profile" {
+        let .Some(pn) = root.get("params") else {
+            return route_invalid_params("missing delete_profile params")
+        }
+        if !object_has_only(pn, ["id", "remove_file", "token"], false) {
+            return route_invalid_params("unknown or malformed delete_profile field")
+        }
+        let id: u64 = match param_u64(root.clone(), "id") {
+            .Value { value } => value,
+            _ => return route_invalid_params("missing or invalid profile id"),
+        }
+        let remove_file = false
+        match param_bool(root.clone(), "remove_file") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid remove_file flag"),
+            .Value { value } => remove_file = value,
+        }
+        let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+            .Loaded { store: s } => s,
+            .Broken { message } => return route_internal(message),
+        }
+        let mut_store = store.clone()
+        let removed_opt: Option<daili_profile.ProfileEntry> = try {
+            .Some(daili_profile.remove_profile(mut mut_store, id)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(removed) = removed_opt else {
+            return route_invalid_params("profile ${id} not found")
+        }
+        if !save_profiles_checked(home.clone(), mut_store.clone()) {
+            return route_internal("cannot persist profiles.json")
+        }
+        let file_removed = false
+        if remove_file && !removed.file_path.trim().is_empty() {
+            file_removed = remove_home_file(home.clone(), removed.file_path.clone())
+        }
+        return route_ok("{\"deleted\":${id},\"file_removed\":${bjson(file_removed)},\"store\":${std.json.encode(mut_store)}}")
+    }
+    if m == "read_profile_file" {
+        let .Some(pn) = root.get("params") else {
+            return route_invalid_params("missing read_profile_file params")
+        }
+        if !object_has_only(pn, ["id", "file_path", "token"], false) {
+            return route_invalid_params("unknown or malformed read_profile_file field")
+        }
+        let id_opt: Option<u64> = match param_u64(root.clone(), "id") {
+            .Absent => .None,
+            .Invalid => return route_invalid_params("invalid profile id"),
+            .Value { value } => .Some(value),
+        }
+        let path_opt: Option<str> = match param_str(root.clone(), "file_path") {
+            .Absent => .None,
+            .Invalid => return route_invalid_params("invalid profile file_path"),
+            .Value { value } => .Some(value),
+        }
+        if id_opt is .Some(_) && path_opt is .Some(_) {
+            return route_invalid_params("provide either id or file_path, not both")
+        }
+        let rel = ""
+        if id_opt is .Some(id) {
+            let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+                .Loaded { store: s } => s,
+                .Broken { message } => return route_internal(message),
+            }
+            let .Some(entry) = daili_profile.find_profile(store, id) else {
+                return route_invalid_params("profile ${id} not found")
+            }
+            if entry.file_path.trim().is_empty() {
+                return route_invalid_params("profile ${id} has no local file")
+            }
+            rel = entry.file_path
+        } else if path_opt is .Some(raw_p) {
+            if raw_p.trim().is_empty() {
+                return route_invalid_params("missing profile file_path")
+            }
+            rel = raw_p
+        } else {
+            return route_invalid_params("missing profile id or file_path")
+        }
+        match read_home_file(home.clone(), rel.clone(), false, 16_777_216u64) {
+            .Ok { text } => return route_ok("{\"file_path\":${bridge_json_string(rel)},\"content\":${bridge_json_string(text)}}"),
+            .Missing => return route_invalid_params("profile file not found"),
+            .InvalidPath => return route_invalid_params("invalid profile file_path"),
+            .IoFailed => return route_internal("cannot read profile file"),
+            .Malformed => return route_internal("profile file is not valid UTF-8"),
+        }
+    }
+    route_method_not_found(m)
+}
+
+priv fn dispatch_proxy_chain_update(home: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
+    let chain_name: str = match param_str(root.clone(), "name") {
+        .Value { value } => {
+            if value.trim().is_empty() {
+                "daili-chain".clone()
+            } else {
+                value.trim().clone()
+            }
+        }
+        .Absent => "daili-chain".clone(),
+        .Invalid => return route_invalid_params("invalid chain name"),
+    }
+    let .Some(params_obj) = root.get("params") else {
+        return route_invalid_params("missing params object")
+    }
+    if !params_obj.is_object() {
+        return route_invalid_params("params must be an object")
+    }
+    let arr_opt: Option<std.json.DocNode> = match params_obj.get("nodes") {
+        .Some(v) => .Some(v),
+        .None => match params_obj.get("chain") {
+            .Some(v2) => .Some(v2),
+            .None => .None,
+        },
+    }
+    let .Some(arr_node) = arr_opt else {
+        return route_invalid_params("missing nodes or chain array")
+    }
+    if !arr_node.is_array() {
+        return route_invalid_params("nodes must be a JSON array of strings")
+    }
+    let nodes_json = "["
+    let node_count: u64 = 0u64
+    let it = arr_node.elems()
+    let more = true
+    while more {
+        match it.next(arr_node.clone()) {
+            .Some(el) => {
+                let .Some(raw_node) = el.as_str() else {
+                    return route_invalid_params("chain node entry must be a string")
+                }
+                let trimmed = raw_node.trim().clone()
+                if trimmed.is_empty() {
+                    return route_invalid_params("chain node entry must not be empty")
+                }
+                if node_count > 0u64 {
+                    nodes_json = "${nodes_json},"
+                }
+                nodes_json = "${nodes_json}${bridge_json_string(trimmed)}"
+                node_count += 1u64
+            }
+            .None => more = false,
+        }
+    }
+    nodes_json = "${nodes_json}]"
+    let cfg_path: str = match param_str(root.clone(), "config_path") {
+        .Value { value } => value.trim().clone(),
+        .Absent => "".clone(),
+        .Invalid => return route_invalid_params("invalid config_path"),
+    }
+    let payload = "{\"name\":${bridge_json_string(chain_name.clone())},\"nodes\":${nodes_json},\"count\":${node_count}}"
+    match write_home_file(home.clone(), "proxy_chain.json", false, "${payload}\n") {
+        .Ok => {}
+        .InvalidPath => return route_internal("invalid proxy_chain.json path"),
+        .IoFailed => return route_internal("cannot persist proxy_chain.json"),
+    }
+    if !cfg_path.is_empty() {
+        match load_controller_config(home, root, default_port, default_secret) {
+            .Ready { config } => {
+                let client = daili_proxy_view.mihomo_client(config.port, config.secret)
+                let resp: daili_proxy_view.ApiResponse = try {
+                    daili_proxy_view.reload_config(client, cfg_path)?
+                } catch {
+                    e => return proxy_api_failure("update_proxy_chain_config_in_runtime", e),
+                }
+                if !daili_proxy_view.api_response_ok(resp.clone()) {
+                    return proxy_status_failure("update_proxy_chain_config_in_runtime", resp.status)
+                }
+                return route_ok("{\"name\":${bridge_json_string(chain_name)},\"nodes\":${nodes_json},\"count\":${node_count},\"persisted\":true,\"reloaded\":true}")
+            }
+            .Unavailable { reason: _ } => {}
+            .Invalid { reason } => return route_internal("update_proxy_chain_config_in_runtime: ${reason}"),
+        }
+    }
+    route_ok("{\"name\":${bridge_json_string(chain_name)},\"nodes\":${nodes_json},\"count\":${node_count},\"persisted\":true,\"reloaded\":false}")
+}
+
+priv fn dispatch_proxy(home: str, m: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
+    if m == "update_proxy_chain_config_in_runtime" {
+        let res = dispatch_proxy_chain_update(home, root, default_port, default_secret)
+        return match res {
+            .Ok { result_json } => route_ok(result_json),
+            .Err { code, message } => RouteResult.Err { code: code, message: message },
+        }
+    }
+    let cfg: ControllerConfig = match load_controller_config(home.clone(), root.clone(), default_port, default_secret) {
+        .Ready { config } => config,
+        .Unavailable { reason } => return route_unavailable(m, reason),
+        .Invalid { reason } => return route_internal("${m}: ${reason}"),
+    }
+    let client = daili_proxy_view.mihomo_client(cfg.port, cfg.secret)
+    if m == "get_proxies" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.fetch_proxies_json(client)?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        let .Some(obj) = validated_json_object(resp.body) else {
+            return route_internal("get_proxies: controller returned non-object JSON")
+        }
+        return route_ok(obj)
+    }
+    if m == "get_providers_proxies" {
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.api_request(client, "GET", "/providers/proxies", "")?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        let .Some(obj) = validated_json_object(resp.body) else {
+            return route_internal("get_providers_proxies: controller returned non-object JSON")
+        }
+        return route_ok(obj)
+    }
+    if m == "select_node_for_group" {
+        let group: str = match param_str(root.clone(), "group") {
+            .Value { value } => {
+                if value.trim().is_empty() {
+                    return route_invalid_params("missing group")
+                }
+                value
+            }
+            _ => return route_invalid_params("missing or invalid group"),
+        }
+        let target: str = match param_str(root.clone(), "target") {
+            .Value { value } => {
+                if value.trim().is_empty() {
+                    return route_invalid_params("missing target")
+                }
+                value
+            }
+            _ => match param_str(root.clone(), "name") {
+                .Value { value } => {
+                    if value.trim().is_empty() {
+                        return route_invalid_params("missing target")
+                    }
+                    value
+                }
+                _ => return route_invalid_params("missing or invalid target"),
+            },
+        }
+        let resp: daili_proxy_view.ApiResponse = try {
+            daili_proxy_view.select_proxy(client, group.clone(), target.clone())?
+        } catch {
+            e => return proxy_api_failure(m, e),
+        }
+        if !daili_proxy_view.api_response_ok(resp.clone()) {
+            return proxy_status_failure(m, resp.status)
+        }
+        return route_ok("{\"selected\":true,\"group\":${bridge_json_string(group)},\"target\":${bridge_json_string(target)}}")
+    }
+    if m == "clash_api_get_proxy_delay" || m == "proxy_delay_test" {
+        let selector = ""
+        let use_group = false
+        match param_str(root.clone(), "group") {
+            .Value { value } => {
+                if !value.trim().is_empty() {
+                    selector = value
+                    use_group = true
+                }
+            }
+            .Invalid => return route_invalid_params("invalid group"),
+            .Absent => {}
+        }
+        if !use_group {
+            match param_str(root.clone(), "name") {
+                .Value { value } => {
+                    if value.trim().is_empty() {
+                        return route_invalid_params("missing proxy name")
+                    }
+                    selector = value
+                }
+                _ => return route_invalid_params("missing or invalid proxy name"),
+            }
+        }
+        let url = "http://www.gstatic.com/generate_204".clone()
+        match param_str(root.clone(), "url") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid url"),
+            .Value { value } => {
+                if !valid_remote_url(value.clone()) {
+                    return route_invalid_params("invalid url")
+                }
+                url = value
+            }
+        }
+        let timeout_ms: u64 = 5000u64
+        match param_u64(root.clone(), "timeout_ms") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid timeout_ms"),
+            .Value { value } => {
+                if value == 0u64 || value > 60_000u64 {
+                    return route_invalid_params("timeout_ms must be in 1..=60000")
+                }
+                timeout_ms = value
+            }
+        }
+        return proxy_delay_request(m, client, use_group, selector, url, timeout_ms)
+    }
+    route_method_not_found(m)
+}
+
+// ---------------------------------------------------------------------------
+// Backup domain (local backups + loopback WebDAV).
+
+priv struct StoredWebDavConfig {
+    url: str
+    username: str
+    password: str
+    retention_count: u64
+}
+
+priv fn load_webdav_config(home: str) -> Option<StoredWebDavConfig> needs { std.sys.Fs } {
+    match read_home_file(home, "webdav.json", false, 16_384u64) {
+        .Ok { text } => {
+            let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+            let root = doc.root()
+            let .Value { value: url } = object_str(root.clone(), "url") else { return .None }
+            let .Value { value: username } = object_str(root.clone(), "username") else { return .None }
+            let password = match object_str(root.clone(), "password") {
+                .Value { value } => value,
+                _ => "".clone(),
+            }
+            let retention: u64 = match object_u64(root, "retention_count") {
+                .Value { value } => value,
+                _ => 10u64,
+            }
+            .Some(StoredWebDavConfig { url: url, username: username, password: password, retention_count: retention })
+        }
+        _ => .None,
+    }
+}
+
+priv fn load_backup_index(home: str) -> daili_backup.BackupIndex needs { std.sys.Fs } {
+    match read_home_file(home, "backups/index.json", false, 1_048_576u64) {
+        .Ok { text } => daili_backup.decode_index_checked(text) catch {
+            std.json.Bad { .. } => daili_backup.BackupIndex { version: 1u64, max_keep: 20u64, items: [] },
+        },
+        _ => daili_backup.BackupIndex { version: 1u64, max_keep: 20u64, items: [] },
+    }
+}
+
+priv fn webdav_err_result(route_name: str, err: daili_webdav_backup.WebDavError) -> RouteResult {
+    route_unavailable(route_name, "webdav request failed: ${err}")
+}
+
+priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
+    if m == "save_webdav_config" {
+        let .Some(pn) = root.get("params") else {
+            return route_invalid_params("missing webdav config")
+        }
+        if !object_has_only(pn, ["url", "username", "password", "retention_count", "token"], false) {
+            return route_invalid_params("unknown or malformed webdav config field")
+        }
+        let .Value { value: url } = param_str(root.clone(), "url") else {
+            return route_invalid_params("missing or invalid webdav url")
+        }
+        if !daili_webdav_backup.is_valid_webdav_url(url.clone()) {
+            return route_invalid_params("invalid webdav url")
+        }
+        let username = match param_str(root.clone(), "username") {
+            .Absent => "".clone(),
+            .Invalid => return route_invalid_params("invalid webdav username"),
+            .Value { value } => value,
+        }
+        let password = match param_str(root.clone(), "password") {
+            .Absent => "".clone(),
+            .Invalid => return route_invalid_params("invalid webdav password"),
+            .Value { value } => value,
+        }
+        let retention: u64 = match param_u64(root.clone(), "retention_count") {
+            .Absent => 10u64,
+            .Invalid => return route_invalid_params("invalid retention_count"),
+            .Value { value } => value,
+        }
+        let payload = "{\"url\":${bridge_json_string(url.clone())},\"username\":${bridge_json_string(username.clone())},\"password\":${bridge_json_string(password)},\"retention_count\":${retention}}"
+        match write_home_file(home, "webdav.json", false, payload) {
+            .Ok => return route_ok("{\"saved\":true,\"url\":${bridge_json_string(url)},\"username\":${bridge_json_string(username)},\"retention_count\":${retention}}"),
+            .InvalidPath => return route_internal("invalid webdav.json path"),
+            .IoFailed => return route_internal("cannot persist webdav.json"),
+        }
+    }
+    if m == "create_local_backup" {
+        if !params_optional_object(root.clone(), ["name", "token"]) {
+            return route_invalid_params("create_local_backup accepts only name")
+        }
+        let name = match param_str(root.clone(), "name") {
+            .Absent => "backup-latest.zip".clone(),
+            .Invalid => return route_invalid_params("invalid backup name"),
+            .Value { value } => value,
+        }
+        if !safe_backup_filename(name.clone()) {
+            return route_invalid_params("unsafe backup filename")
+        }
+        let settings_yaml = match read_home_file(home.clone(), "settings.yaml", false, 65_536u64) {
+            .Ok { text } => text,
+            _ => "".clone(),
+        }
+        let profiles_json = match read_home_file(home.clone(), "profiles.json", false, 16_777_216u64) {
+            .Ok { text } => text,
+            _ => "".clone(),
+        }
+        let archive = daili_backup.build_clash_backup_zip("settings.yaml", settings_yaml, profiles_json)
+        let bytes_len = archive.len()
+        match write_home_bytes(home.clone(), "backups/${name}", archive) {
+            .Ok => {}
+            .InvalidPath => return route_invalid_params("unsafe backup filename"),
+            .IoFailed => return route_internal("cannot write local backup"),
+        }
+        let idx = load_backup_index(home.clone())
+        let version = daili_backup.latest_version(idx.items.clone()) + 1u64
+        let next_idx = daili_backup.add_snapshot(idx, daili_backup.SnapshotMeta {
+            id: name.clone(),
+            created_unix: 0u64,
+            bytes: bytes_len,
+            config_version: version,
+            note: "local backup".clone(),
+        })
+        match write_home_file(home, "backups/index.json", false, daili_backup.encode_index(next_idx)) {
+            .Ok => {}
+            .InvalidPath => return route_internal("invalid backups/index.json path"),
+            .IoFailed => return route_internal("cannot persist backups/index.json"),
+        }
+        return route_ok("{\"name\":${bridge_json_string(name.clone())},\"path\":${bridge_json_string("backups/${name}")},\"bytes\":${bytes_len}}")
+    }
+    if m == "list_local_backup" {
+        if !params_optional_object(root.clone(), ["token"]) {
+            return route_invalid_params("list_local_backup takes no parameters")
+        }
+        let idx = load_backup_index(home)
+        let out: Vec<LocalBackupEntry> = []
+        let i: u64 = 0
+        while i < idx.items.len() {
+            let item = idx.items[i].clone()
+            out.push(LocalBackupEntry { name: item.id, bytes: item.bytes })
+            i += 1
+        }
+        return route_ok(local_backups_json(out))
+    }
+    let .Some(cfg) = load_webdav_config(home.clone()) else {
+        return route_unavailable(m, "webdav config not set")
+    }
+    let opts = daili_webdav_backup.default_webdav_options()
+    if m == "create_webdav_backup" {
+        let name = match param_str(root.clone(), "name") {
+            .Absent => "backup-latest.zip".clone(),
+            .Invalid => return route_invalid_params("invalid backup name"),
+            .Value { value } => value,
+        }
+        if !safe_backup_filename(name.clone()) {
+            return route_invalid_params("unsafe backup filename")
+        }
+        let settings_yaml = match read_home_file(home.clone(), "settings.yaml", false, 65_536u64) {
+            .Ok { text } => text,
+            _ => "".clone(),
+        }
+        let profiles_json = match read_home_file(home.clone(), "profiles.json", false, 16_777_216u64) {
+            .Ok { text } => text,
+            _ => "".clone(),
+        }
+        let archive = daili_backup.build_clash_backup_zip("settings.yaml", settings_yaml, profiles_json)
+        let resp = daili_webdav_backup.webdav_put_loopback(cfg.url, cfg.username, cfg.password, name.clone(), archive, opts) catch {
+            e => return webdav_err_result(m, e),
+        }
+        return route_ok("{\"uploaded\":true,\"name\":${bridge_json_string(name)},\"status\":${resp.status}}")
+    }
+    if m == "list_webdav_backup" {
+        let items = daili_webdav_backup.webdav_propfind_loopback(cfg.url, cfg.username, cfg.password, opts) catch {
+            e => return webdav_err_result(m, e),
+        }
+        let arr = "["
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 {
+                arr = "${arr},"
+            }
+            arr = "${arr}{\"name\":${bridge_json_string(items[i].name.clone())},\"bytes\":${items[i].size}}"
+            i += 1
+        }
+        arr = "${arr}]"
+        return route_ok("{\"backups\":${arr}}")
+    }
+    if m == "delete_webdav_backup" {
+        let .Value { value: name } = param_str(root, "name") else {
+            return route_invalid_params("missing or invalid backup name")
+        }
+        if !safe_backup_filename(name.clone()) {
+            return route_invalid_params("unsafe backup filename")
+        }
+        let ok = daili_webdav_backup.webdav_delete_loopback(cfg.url, cfg.username, cfg.password, name.clone(), opts)
+        if !ok {
+            return route_unavailable(m, "webdav delete failed")
+        }
+        return route_ok("{\"deleted\":true,\"name\":${bridge_json_string(name)}}")
+    }
+    if m == "restore_webdav_backup" {
+        let .Value { value: name } = param_str(root, "name") else {
+            return route_invalid_params("missing or invalid backup name")
+        }
+        if !safe_backup_filename(name.clone()) {
+            return route_invalid_params("unsafe backup filename")
+        }
+        let data = daili_webdav_backup.webdav_get_loopback(cfg.url, cfg.username, cfg.password, name.clone(), opts) catch {
+            e => return webdav_err_result(m, e),
+        }
+        let .Some(pair) = daili_backup.read_settings_backup(data.view_of()) else {
+            return route_internal("restore_webdav_backup: invalid backup archive")
+        }
+        let settings_text = pair.0
+        let profiles_text = pair.1
+        let prev_settings: HomeRead = if !settings_text.is_empty() {
+            read_home_file(home.clone(), "settings.yaml", false, 65_536u64)
+        } else {
+            HomeRead.Missing
+        }
+        if !settings_text.is_empty() {
+            match write_home_file(home.clone(), "settings.yaml", false, settings_text) {
+                .Ok => {}
+                .InvalidPath => return route_internal("invalid settings.yaml path"),
+                .IoFailed => return route_internal("cannot restore settings.yaml"),
+            }
+        }
+        if !profiles_text.is_empty() {
+            match write_home_file(home.clone(), "profiles.json", false, profiles_text) {
+                .Ok => {}
+                .InvalidPath => {
+                    if !settings_text.is_empty() && !restore_home_text(home.clone(), "settings.yaml", prev_settings) {
+                        return route_internal("invalid profiles.json path and settings.yaml rollback failed")
+                    }
+                    return route_internal("invalid profiles.json path")
+                }
+                .IoFailed => {
+                    if !settings_text.is_empty() && !restore_home_text(home.clone(), "settings.yaml", prev_settings) {
+                        return route_internal("cannot restore profiles.json and settings.yaml rollback failed")
+                    }
+                    return route_internal("cannot restore profiles.json")
+                }
+            }
+        }
+        return route_ok("{\"restored\":true,\"name\":${bridge_json_string(name)}}")
+    }
+    route_method_not_found(m)
+}
+
+// ---------------------------------------------------------------------------
+// Logging / diagnostics domain.
+
+priv fn dispatch_logging(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Clock } {
+    if m == "get_app_dir" {
+        if !params_optional_object(root, ["token"]) {
+            return route_invalid_params("get_app_dir takes no parameters")
+        }
+        return route_ok("{\"app_dir\":${bridge_json_string(home)}}")
+    }
+    if m == "get_clash_logs" || m == "get_runtime_logs" {
+        if !params_optional_object(root, ["token"]) {
+            return route_invalid_params("${m} takes no parameters")
+        }
+        let rel = if m == "get_clash_logs" { "logs/clash.log" } else { "logs/runtime.log" }
+        match read_home_file(home, rel, false, 1_048_576u64) {
+            .Ok { text } => return route_ok("{\"file\":${bridge_json_string(rel)},\"content\":${bridge_json_string(text)}}"),
+            .Missing => return route_ok("{\"file\":${bridge_json_string(rel)},\"content\":\"\"}"),
+            .InvalidPath => return route_internal("invalid log path"),
+            .IoFailed => return route_internal("cannot read log file"),
+            .Malformed => return route_internal("log file is not valid UTF-8"),
+        }
+    }
+    if m == "clear_logs" {
+        if !params_optional_object(root, ["token"]) {
+            return route_invalid_params("clear_logs takes no parameters")
+        }
+        match write_home_file(home.clone(), "logs/clash.log", false, "".clone()) {
+            .Ok => {}
+            .InvalidPath => return route_internal("invalid clash.log path"),
+            .IoFailed => return route_internal("cannot clear logs/clash.log"),
+        }
+        match write_home_file(home, "logs/runtime.log", false, "".clone()) {
+            .Ok => {}
+            .InvalidPath => return route_internal("invalid runtime.log path"),
+            .IoFailed => return route_internal("cannot clear logs/runtime.log"),
+        }
+        return route_ok("{\"cleared\":true}")
+    }
+    if m == "export_diagnostic_info" {
+        if !params_optional_object(root, ["token"]) {
+            return route_invalid_params("export_diagnostic_info takes no parameters")
+        }
+        let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+        let routes_info = routes_list_json()
+        return route_ok("{\"timestamp\":${bridge_json_string(ts)},\"app_dir\":${bridge_json_string(home)},\"routes\":${routes_info}}")
+    }
+    route_method_not_found(m)
+}
+
+// ---------------------------------------------------------------------------
+// Media unlock domain.
+
+priv fn dispatch_media(m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Net } {
+    if !params_optional_object(root, ["token"]) {
+        return route_invalid_params("${m} takes no parameters")
+    }
+    if m == "get_unlock_items" {
+        return route_ok(unlock_items_json(daili_media_unlock.all_default_items()))
+    }
+    let opts = daili_media_unlock.default_probe_options()
+    if m == "check_media_unlock" {
+        let items = daili_media_unlock.probe_batch_real(daili_media_unlock.all_probe_specs(), opts)
+        return route_ok(unlock_items_json(items))
+    }
+    if m == "check_youtube_unlock" {
+        let items = daili_media_unlock.probe_batch_real([daili_media_unlock.probe_spec(.YouTube)], opts)
+        return route_ok(unlock_items_json(items))
+    }
+    if m == "check_netflix_unlock" {
+        let items = daili_media_unlock.probe_batch_real([daili_media_unlock.probe_spec(.Netflix)], opts)
+        return route_ok(unlock_items_json(items))
+    }
+    if m == "check_disney_unlock" {
+        let items = daili_media_unlock.probe_batch_real([daili_media_unlock.probe_spec(.DisneyPlus)], opts)
+        return route_ok(unlock_items_json(items))
+    }
+    route_method_not_found(m)
+}
+
+// ---------------------------------------------------------------------------
+// UI / notice domain.
+
+priv enum DismissNoticeUpdate {
+    Updated { json: str },
+    NotFound,
+    Malformed,
+}
+
+priv fn remove_notice_by_id(text: str, target_id: str) -> DismissNoticeUpdate {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Malformed }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Malformed
+    }
+    let .Some(notices_node) = root.get("notices") else {
+        return .Malformed
+    }
+    match notices_node.kind() {
+        .Array => {}
+        _ => return .Malformed,
+    }
+    let arr = std.bytes.Bytes.new()
+    arr.push_byte(91)
+    let first_el = true
+    let found = false
+    let eit = notices_node.elems()
+    let ecur = eit
+    let emore = true
+    while emore {
+        let nxt = ecur.next(notices_node.clone())
+        match nxt {
+            .Some(el) => {
+                let is_match = if el.is_object() {
+                    match object_str(el.clone(), "id") {
+                        .Value { value: item_id } => item_id == target_id,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+                if is_match {
+                    found = true
+                } else {
+                    if !first_el {
+                        arr.push_byte(44)
+                    }
+                    arr.push_str(el.encode())
+                    first_el = false
+                }
+            }
+            .None => {
+                emore = false
+            }
+        }
+    }
+    arr.push_byte(93)
+    if !found {
+        return .NotFound
+    }
+    let arr_text = arr.to_str() catch { std.Malformed { .. } => return .Malformed }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123)
+    let first_key = true
+    let it = root.fields()
+    let cur = it
+    let more = true
+    while more {
+        let nxt = cur.next(root.clone())
+        match nxt {
+            .Some(field) => {
+                if !first_key {
+                    out.push_byte(44)
+                }
+                let key = field.key_str()
+                std.json.push_str(mut out, key.clone())
+                out.push_byte(58)
+                if key == "notices" {
+                    out.push_str(arr_text.clone())
+                } else {
+                    out.push_str(field.value.encode())
+                }
+                first_key = false
+            }
+            .None => {
+                more = false
+            }
+        }
+    }
+    out.push_byte(125)
+    let updated = out.to_str() catch { std.Malformed { .. } => return .Malformed }
+    .Updated { json: updated }
+}
+
+priv fn dispatch_ui(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Clock } {
+    if m == "get_system_info" {
+        if !params_optional_object(root, ["token"]) {
+            return route_invalid_params("get_system_info takes no parameters")
+        }
+        let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+        return route_ok("{\"app_dir\":${bridge_json_string(home)},\"timestamp\":${bridge_json_string(ts)},\"routes_count\":${all_core_routes().len()}}")
+    }
+    if m == "get_pending_notices" {
+        if !params_optional_object(root, ["token"]) {
+            return route_invalid_params("get_pending_notices takes no parameters")
+        }
+        match read_home_file(home, "notices.json", false, 65_536u64) {
+            .Ok { text } => return route_ok(text),
+            .Missing => return route_ok("{\"notices\":[]}"),
+            _ => return route_internal("cannot read notices.json"),
+        }
+    }
+    if m == "dismiss_notice" {
+        let .Value { value: id } = param_str(root, "id") else {
+            return route_invalid_params("missing or invalid notice id")
+        }
+        if id.trim().is_empty() || has_control_bytes(id.clone()) {
+            return route_invalid_params("missing or invalid notice id")
+        }
+        let notices_text = match read_home_file(home.clone(), "notices.json", false, 65_536u64) {
+            .Ok { text } => text,
+            .Missing => return route_invalid_params("notice ${id} not found"),
+            .InvalidPath => return route_internal("invalid notices.json path"),
+            .IoFailed => return route_internal("cannot read notices.json"),
+            .Malformed => return route_internal("notices.json is not valid UTF-8"),
+        }
+        let updated = match remove_notice_by_id(notices_text, id.clone()) {
+            .Updated { json } => json,
+            .NotFound => return route_invalid_params("notice ${id} not found"),
+            .Malformed => return route_internal("notices.json is invalid"),
+        }
+        match write_home_file(home, "notices.json", false, updated) {
+            .Ok => return route_ok("{\"dismissed\":true,\"id\":${bridge_json_string(id)}}"),
+            .InvalidPath => return route_internal("invalid notices.json path"),
+            .IoFailed => return route_internal("cannot persist notices.json"),
+        }
+    }
+    if m == "copy_clash_env" {
+        let settings: daili_config_store.VergeSettings = match load_settings_checked(home) {
+            .Loaded { settings: s, raw_state: _ } => s,
+            .Broken { message } => return route_internal(message),
+        }
+        let env_cmd = "export http_proxy=http://127.0.0.1:${settings.mixed_port} https_proxy=http://127.0.0.1:${settings.mixed_port} all_proxy=socks5://127.0.0.1:${settings.mixed_port}"
+        return route_ok("{\"env\":${bridge_json_string(env_cmd)}}")
+    }
+    if m == "update_ui_stage" {
+        let .Value { value: stage } = param_str(root, "stage") else {
+            return route_invalid_params("missing or invalid stage")
+        }
+        let clean_stage = stage.trim()
+        if clean_stage.is_empty() || has_control_bytes(stage.clone()) {
+            return route_invalid_params("invalid stage")
+        }
+        let base_st = daili_feat_actions.default_state("".clone())
+        let lower_stage = trim_lower(clean_stage.clone())
+        let next_st = if lower_stage == "lightweight" {
+            daili_feat_actions.enter_lightweight(base_st)
+        } else if lower_stage == "quitting" || lower_stage == "quit" {
+            daili_feat_actions.begin_quit(base_st)
+        } else {
+            daili_feat_actions.exit_lightweight(daili_feat_actions.enter_lightweight(base_st))
+        }
+        match write_home_file(home, "ui_stage", false, "${clean_stage}\n") {
+            .Ok => return route_ok("{\"stage\":${bridge_json_string(clean_stage)},\"app_mode\":\"${feat_app_mode_name(next_st.mode)}\"}"),
+            .InvalidPath => return route_internal("invalid ui_stage path"),
+            .IoFailed => return route_internal("cannot persist ui_stage"),
+        }
+    }
+    route_method_not_found(m)
+}
+
+// ---------------------------------------------------------------------------
+// Core lifecycle & system/updater domains.
+
+priv fn dispatch_core(m: str, root: std.json.DocNode) -> RouteResult {
+    if m == "change_clash_core" {
+        let .Value { value: core } = param_str(root, "core") else {
+            return route_invalid_params("missing or invalid core name")
+        }
+        if !daili_core_lifecycle.is_allowed_binary(core.clone()) {
+            return route_invalid_params("disallowed core binary: ${core}")
+        }
+        return route_unavailable(m, "managed core daemon shell is not attached to JSON-RPC bridge")
+    }
+    if m == "stop_core" || m == "restart_core" {
+        let next_st = daili_feat_actions.begin_quit(daili_feat_actions.default_state("".clone()))
+        return route_unavailable(m, "managed core daemon shell is not attached to JSON-RPC bridge (mode=${feat_app_mode_name(next_st.mode)})")
+    }
+    route_unavailable(m, "managed core daemon shell is not attached to JSON-RPC bridge")
+}
+
+priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
+    if m == "get_sys_proxy" {
+        let settings: daili_config_store.VergeSettings = match load_settings_checked(home.clone()) {
+            .Loaded { settings: s, raw_state: _ } => s,
+            .Broken { message } => return route_internal(message),
+        }
+        let mode: str = match load_mode_checked(home) {
+            .Loaded { mode: v, raw_state: _ } => v,
+            .Broken { message } => return route_internal(message),
+        }
+        let st = build_feat_state(settings.clone(), mode, "".clone())
+        let plan = daili_feat_actions.plan_sysproxy_action(st.sys_proxy, settings.mixed_port) catch {
+            daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port }),
+            daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu: mtu }),
+            daili_feat_actions.ActionPlanError.InvalidAutostartPath => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidAutostartPath),
+            daili_feat_actions.ActionPlanError.InvalidHotkeyId { id } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: id }),
+            daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: vk }),
+        }
+        return route_ok("{\"enable\":${bjson(st.sys_proxy)},\"port\":${settings.mixed_port},\"mode\":\"${st.clash_mode}\",\"plan\":${action_plan_json(plan)}}")
+    }
+    if m == "get_auto_proxy" {
+        let settings: daili_config_store.VergeSettings = match load_settings_checked(home) {
+            .Loaded { settings: s, raw_state: _ } => s,
+            .Broken { message } => return route_internal(message),
+        }
+        match param_str(root, "exe_path") {
+            .Absent => return route_ok("{\"enable\":${bjson(settings.enable_proxy_guard)},\"duration_sec\":${settings.proxy_guard_duration_sec}}"),
+            .Invalid => return route_invalid_params("invalid exe_path"),
+            .Value { value: exe_path } => {
+                let plan = daili_feat_actions.plan_autostart_action(settings.auto_launch, exe_path) catch {
+                    daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port }),
+                    daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidTunMtu { mtu: mtu }),
+                    daili_feat_actions.ActionPlanError.InvalidAutostartPath => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidAutostartPath),
+                    daili_feat_actions.ActionPlanError.InvalidHotkeyId { id } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidHotkeyId { id: id }),
+                    daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk } => return action_plan_error_result(m, daili_feat_actions.ActionPlanError.InvalidHotkeyVk { vk: vk }),
+                }
+                return route_ok("{\"enable\":${bjson(settings.enable_proxy_guard)},\"duration_sec\":${settings.proxy_guard_duration_sec},\"autostart_plan\":${action_plan_json(plan)}}")
+            }
+        }
+    }
+    if m == "open_web_url" || m == "open_devtools" || m == "check_update" || m == "invoke_uwp_tool" {
+        let _ = root
+        return route_unavailable(m, "OS shell integration is not attached to JSON-RPC bridge")
+    }
+    route_method_not_found(m)
+}
+
+// ---------------------------------------------------------------------------
+// Top-level route & line dispatchers.
+
+pub fn route_dispatch(home: str, method: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    route_dispatch_with_controller(home, method, root, 0u16, "".clone())
+}
+
+pub fn route_dispatch_with_controller(home: str, method: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> RouteResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    match classify_command(method.clone()) {
+        .Config => dispatch_config(home, method, root),
+        .Profile => dispatch_profiles(home, method, root),
+        .Proxy => dispatch_proxy(home, method, root, default_port, default_secret),
+        .Backup => dispatch_backup(home, method, root),
+        .Logging => dispatch_logging(home, method, root),
+        .MediaUnlock => dispatch_media(method, root),
+        .UiNotice => dispatch_ui(home, method, root),
+        .CoreService => dispatch_core(method, root),
+        .SystemUpdater => dispatch_system(home, method, root),
+        .Unknown => route_method_not_found(method),
+    }
+}
+
+priv fn extract_auth_token(root: std.json.DocNode) -> Option<str> {
+    match object_str(root.clone(), "token") {
+        .Value { value } => return .Some(value),
+        .Invalid => return .None,
+        .Absent => {}
+    }
+    match param_str(root, "token") {
+        .Value { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn dispatch_line(home: str, expected_token: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    dispatch_line_with_controller(home, expected_token, line, 0u16, "".clone())
+}
+
+pub fn dispatch_line_with_controller(home: str, expected_token: str, line: str, default_port: u16, default_secret: str) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let doc = std.json.Doc.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Some(rpc_err("null", daili_types.ipc_error_number(.ParseError), "invalid JSON")),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Some(rpc_err("null", daili_types.ipc_error_number(.InvalidRequest), "request must be a JSON object"))
+    }
+    let id_json = match root.get("id") {
+        .Some(id_node) => id_node.encode(),
+        .None => return .None,
+    }
+    match object_str(root.clone(), "jsonrpc") {
+        .Value { value } => {
+            if value != "2.0" {
+                return .Some(rpc_err(id_json, daili_types.ipc_error_number(.InvalidRequest), "jsonrpc version must be 2.0"))
+            }
+        }
+        _ => return .Some(rpc_err(id_json, daili_types.ipc_error_number(.InvalidRequest), "missing or invalid jsonrpc field")),
+    }
+    let method = match object_str(root.clone(), "method") {
+        .Value { value } => {
+            if value.trim().is_empty() {
+                return .Some(rpc_err(id_json, daili_types.ipc_error_number(.InvalidRequest), "empty method"))
+            }
+            value
+        }
+        _ => return .Some(rpc_err(id_json, daili_types.ipc_error_number(.InvalidRequest), "missing or invalid method")),
+    }
+    if !expected_token.is_empty() {
+        match extract_auth_token(root.clone()) {
+            .Some(tok) => {
+                if tok != expected_token {
+                    return .Some(rpc_err(id_json, daili_types.ipc_error_number(.NotAllowed), "unauthorized"))
+                }
+            }
+            .None => return .Some(rpc_err(id_json, daili_types.ipc_error_number(.NotAllowed), "missing token")),
+        }
+    }
+    match route_dispatch_with_controller(home, method, root, default_port, default_secret) {
+        .Ok { result_json } => .Some(rpc_ok(id_json, result_json)),
+        .Err { code, message } => .Some(rpc_err(id_json, code, message)),
     }
 }

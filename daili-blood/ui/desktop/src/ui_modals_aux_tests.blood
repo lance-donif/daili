@@ -1,0 +1,181 @@
+namespace daili_desktop
+
+// Tests for `ui_modals_aux.blood` covering all 7 auxiliary modal state models,
+// HotkeyRecorderModal priority ESC-exit-listening, ConfirmDangerModal cancel/confirm
+// and `restart_core` unavailable annotation, and headless `ui.Scene` rendering.
+
+test "aux backup modals validate webdav submission and local backup scopes" {
+    let caps = default_ui_capabilities()
+    let st = default_aux_modal_host(caps)
+
+    // WebDAV cannot submit without endpoint, username, and password.
+    assert !webdav_can_submit(st.webdav.clone())
+    let _ = aux_modal_update(mut st, .WebdavRunBackup, ui.Cmds.new<AuxModalMsg>())
+    assert match st.webdav.status {
+        .Error { code, detail } => code == 400i64 && detail.contains("required"),
+        _ => false,
+    }
+
+    st.webdav.endpoint_url = "https://dav.example.com/daili"
+    st.webdav.username = "alice"
+    st.webdav.has_password = true
+    assert webdav_can_submit(st.webdav.clone())
+    let _ = aux_modal_update(mut st, .WebdavToggleAutoBackup, ui.Cmds.new<AuxModalMsg>())
+    assert st.webdav.auto_backup_enabled
+    let _ = aux_modal_update(mut st, .WebdavRunBackup, ui.Cmds.new<AuxModalMsg>())
+    assert match st.webdav.status {
+        .Ready { summary } => summary.contains("queued"),
+        _ => false,
+    }
+
+    // LocalBackupModal starts with 3 scopes; toggling all off prevents snapshot creation.
+    assert local_backup_scope_count(st.local_backup.clone()) == 3u64
+    let _ = aux_modal_update(mut st, .LocalToggleProfiles, ui.Cmds.new<AuxModalMsg>())
+    let _ = aux_modal_update(mut st, .LocalToggleSettings, ui.Cmds.new<AuxModalMsg>())
+    let _ = aux_modal_update(mut st, .LocalToggleRules, ui.Cmds.new<AuxModalMsg>())
+    assert local_backup_scope_count(st.local_backup.clone()) == 0u64
+    let _ = aux_modal_update(mut st, .LocalCreateSnapshot, ui.Cmds.new<AuxModalMsg>())
+    assert match st.local_backup.status {
+        .Error { code, detail } => code == 400i64 && detail.contains("scope"),
+        _ => false,
+    }
+
+    let _ = aux_modal_update(mut st, .LocalToggleProfiles, ui.Cmds.new<AuxModalMsg>())
+    assert local_backup_scope_count(st.local_backup.clone()) == 1u64
+    let _ = aux_modal_update(mut st, .LocalCreateSnapshot, ui.Cmds.new<AuxModalMsg>())
+    assert match st.local_backup.status {
+        .Ready { summary } => summary.contains("1 scopes"),
+        _ => false,
+    }
+}
+
+test "hotkey recorder modal exits listening first on escape before closing" {
+    let caps = default_ui_capabilities()
+    let st = default_aux_modal_host(caps)
+
+    let _ = aux_modal_update(mut st, .Open { kind: .HotkeyRecorder }, ui.Cmds.new<AuxModalMsg>())
+    assert st.active == .HotkeyRecorder
+    assert st.hotkey.listening
+
+    // First ESC stops listening and keeps the modal open.
+    let _ = aux_modal_update(mut st, .PressEscape, ui.Cmds.new<AuxModalMsg>())
+    assert st.last_escape == .StoppedHotkeyListening
+    assert st.active == .HotkeyRecorder
+    assert !st.hotkey.listening
+
+    // Second ESC closes the modal.
+    let _ = aux_modal_update(mut st, .PressEscape, ui.Cmds.new<AuxModalMsg>())
+    assert st.last_escape == .PoppedModal
+    assert st.active == .None
+
+    // Reopen, capture combo, and save.
+    let _ = aux_modal_update(mut st, .Open { kind: .HotkeyRecorder }, ui.Cmds.new<AuxModalMsg>())
+    assert hotkey_recorder_capture(mut st.hotkey, "Ctrl+Alt+D")
+    assert !st.hotkey.listening
+    assert hotkey_recorder_save(mut st.hotkey)
+    assert st.hotkey.saved
+    assert st.hotkey.current_combo == "Ctrl+Alt+D"
+}
+
+test "theme layout, connection detail, and about diagnostics state models" {
+    let caps = default_ui_capabilities()
+    let st = default_aux_modal_host(caps)
+
+    // ThemeLayoutMiscModal clamps font scale and tracks dirty state.
+    assert st.theme_layout.font_scale_pct == 100u64
+    assert clamp_font_scale_pct(50u64) == 75u64
+    assert clamp_font_scale_pct(220u64) == 150u64
+    let _ = aux_modal_update(mut st, .ThemeToggleMode, ui.Cmds.new<AuxModalMsg>())
+    assert st.theme_layout.theme_mode == .Light
+    assert st.theme_mode == .Light
+    assert st.theme_layout.dirty
+    let _ = aux_modal_update(mut st, .ThemeBumpFontUp, ui.Cmds.new<AuxModalMsg>())
+    assert st.theme_layout.font_scale_pct == 110u64
+
+    // ConnectionDetailModal reflects unavailable IPC honestly by default.
+    assert !st.conn_detail.available
+    assert st.conn_detail.unavailable_reason.contains("connections")
+    assert connection_chain_summary(st.conn_detail.clone()) == "None"
+    st.conn_detail.chains.push("PROXY")
+    st.conn_detail.chains.push("SG-01")
+    assert connection_chain_summary(st.conn_detail.clone()) == "PROXY -> SG-01"
+
+    // AboutDiagnosticsModal checks capabilities.
+    let _ = aux_modal_update(mut st, .AboutRefreshDiagnostics, ui.Cmds.new<AuxModalMsg>())
+    assert st.about_diag.last_check_summary.contains("/7 capabilities ready")
+}
+
+test "confirm danger modal handles cancel, confirm, and restart_core unavailable annotation" {
+    let caps = default_ui_capabilities()
+    assert !caps.core_lifecycle_ipc_ready
+
+    // Default `restart_core` is unavailable when core_lifecycle_ipc_ready is false.
+    let restart_unavail = default_confirm_danger_modal(.RestartCore, caps)
+    assert !restart_unavail.available
+    assert restart_unavail.unavailable_reason.contains("restart_core")
+    assert confirm_danger_accept(mut restart_unavail) == .BlockedUnavailable
+    assert restart_unavail.last_outcome == .BlockedUnavailable
+    assert confirm_danger_cancel(mut restart_unavail) == .Cancelled
+    assert restart_unavail.last_outcome == .Cancelled
+
+    // Enabled `core_lifecycle_ipc_ready` allows confirmation.
+    let ready_caps = UiCapabilities {
+        windows_shell_available: caps.windows_shell_available,
+        core_lifecycle_ipc_ready: true,
+        proxy_delay_ipc_ready: caps.proxy_delay_ipc_ready,
+        proxy_chain_ipc_ready: caps.proxy_chain_ipc_ready,
+        connections_ipc_ready: true,
+        rules_ipc_ready: caps.rules_ipc_ready,
+        traffic_ipc_ready: caps.traffic_ipc_ready,
+    }
+    let restart_ok = default_confirm_danger_modal(.RestartCore, ready_caps)
+    assert restart_ok.available
+    assert confirm_danger_accept(mut restart_ok) == .Confirmed
+    assert restart_ok.last_outcome == .Confirmed
+}
+
+test "headless ui.Scene renders all 7 auxiliary modals and enforces confirm danger guards" {
+    let caps = default_ui_capabilities()
+    let st = default_aux_modal_host(caps)
+    let scene = ui.Scene.open<AuxModalMsg>(128, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+
+    let kinds: Vec<AuxModalKind> = [
+        .WebdavBackup,
+        .LocalBackup,
+        .HotkeyRecorder,
+        .ThemeLayoutMisc,
+        .ConnectionDetail,
+        .AboutDiagnostics,
+        .ConfirmDanger,
+    ]
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        let _ = aux_modal_update(mut st, .Open { kind: kinds[i] }, ui.Cmds.new<AuxModalMsg>())
+        let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, aux_modal_draw)
+        i += 1u64
+    }
+
+    // Now on ConfirmDanger (`restart_core` unavailable): confirm must NOT close or confirm.
+    assert st.active == .ConfirmDanger
+    let _ = aux_modal_update(mut st, .DangerConfirm, ui.Cmds.new<AuxModalMsg>())
+    assert st.active == .ConfirmDanger
+    assert st.confirm_danger.last_outcome == .BlockedUnavailable
+
+    // Render ConfirmDanger again with the blocked banner visible, then cancel cleanly.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, aux_modal_draw)
+    let _ = aux_modal_update(mut st, .DangerCancel, ui.Cmds.new<AuxModalMsg>())
+    assert st.active == .None
+    assert st.confirm_danger.last_outcome == .Cancelled
+
+    // HotkeyRecorder in ui.Scene: first Escape exits listening, second closes.
+    let _ = aux_modal_update(mut st, .Open { kind: .HotkeyRecorder }, ui.Cmds.new<AuxModalMsg>())
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, aux_modal_draw)
+    let _ = aux_modal_update(mut st, .PressEscape, ui.Cmds.new<AuxModalMsg>())
+    assert st.active == .HotkeyRecorder
+    assert !st.hotkey.listening
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, aux_modal_draw)
+    let _ = aux_modal_update(mut st, .PressEscape, ui.Cmds.new<AuxModalMsg>())
+    assert st.active == .None
+}

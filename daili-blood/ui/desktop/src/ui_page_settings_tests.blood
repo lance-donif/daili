@@ -1,0 +1,116 @@
+namespace daili_desktop
+
+// Tests for `ui_page_settings.blood` covering toggles, log-level rotation,
+// Mixed port stepping & validation hints, IPC timeout validation hints, and headless `ui.Scene`.
+
+test "settings page toggles all six boolean switches" {
+    let s = new_settings_slice()
+    assert !s.allow_lan
+    assert !s.ipv6
+    assert s.unified_delay
+    assert s.tcp_concurrent
+    assert !s.autostart
+    assert !s.silent_start
+
+    assert apply_settings_page_msg(mut s, .ToggleAllowLan) == ""
+    assert apply_settings_page_msg(mut s, .ToggleIpv6) == ""
+    assert apply_settings_page_msg(mut s, .ToggleUnifiedDelay) == ""
+    assert apply_settings_page_msg(mut s, .ToggleTcpConcurrent) == ""
+    assert apply_settings_page_msg(mut s, .ToggleAutostart) == ""
+    assert apply_settings_page_msg(mut s, .ToggleSilentStart) == ""
+
+    assert s.allow_lan
+    assert s.ipv6
+    assert !s.unified_delay
+    assert !s.tcp_concurrent
+    assert s.autostart
+    assert s.silent_start
+}
+
+test "settings page cycles log level across all valid levels" {
+    let s = new_settings_slice()
+    assert s.log_level == "info"
+
+    assert apply_settings_page_msg(mut s, .CycleLogLevel) == ""
+    assert s.log_level == "warning"
+
+    assert apply_settings_page_msg(mut s, .CycleLogLevel) == ""
+    assert s.log_level == "error"
+
+    assert apply_settings_page_msg(mut s, .CycleLogLevel) == ""
+    assert s.log_level == "silent"
+
+    assert apply_settings_page_msg(mut s, .CycleLogLevel) == ""
+    assert s.log_level == "debug"
+
+    assert apply_settings_page_msg(mut s, .CycleLogLevel) == ""
+    assert s.log_level == "info"
+}
+
+test "settings page validates mixed port stepping and ipc timeout bounds" {
+    let s = new_settings_slice()
+    assert s.mixed_port == 7897u16
+    assert s.ipc_timeout_ms == 5000u64
+
+    // Valid Mixed port step up and down
+    assert apply_settings_page_msg(mut s, .StepMixedPort { delta: 3i64 }) == ""
+    assert s.mixed_port == 7900u16
+    assert apply_settings_page_msg(mut s, .StepMixedPort { delta: -1i64 }) == ""
+    assert s.mixed_port == 7899u16
+
+    // Invalid Mixed port 0 and out-of-range step
+    let port_err = apply_settings_page_msg(mut s, .SetMixedPort { port: 0u16 })
+    assert port_err.contains("1") && port_err.contains("65535")
+    assert s.mixed_port == 7899u16
+    assert validate_mixed_port_hint(0u16).len() > 0u64
+    assert validate_mixed_port_hint(7897u16) == ""
+
+    assert apply_settings_page_msg(mut s, .SetMixedPort { port: 65535u16 }) == ""
+    let over_err = apply_settings_page_msg(mut s, .StepMixedPort { delta: 1i64 })
+    assert over_err.contains("65535")
+    assert s.mixed_port == 65535u16
+
+    // IPC timeout valid and out-of-bounds hints
+    assert apply_settings_page_msg(mut s, .StepIpcTimeout { delta_ms: 500i64 }) == ""
+    assert s.ipc_timeout_ms == 5500u64
+    let low_err = apply_settings_page_msg(mut s, .SetIpcTimeoutMs { timeout_ms: 499u64 })
+    assert low_err.contains("500") && low_err.contains("60000")
+    assert s.ipc_timeout_ms == 5500u64
+    assert validate_ipc_timeout_hint(60001u64).len() > 0u64
+    assert validate_ipc_timeout_hint(5000u64) == ""
+
+    assert apply_settings_page_msg(mut s, .SetIpcTimeoutMs { timeout_ms: MIN_IPC_TIMEOUT_MS }) == ""
+    let under_step_err = apply_settings_page_msg(mut s, .StepIpcTimeout { delta_ms: -500i64 })
+    assert under_step_err.contains("500")
+    assert s.ipc_timeout_ms == MIN_IPC_TIMEOUT_MS
+}
+
+test "headless ui.Scene renders settings page and dispatches toggles, log level, port, and timeout" {
+    let s = new_settings_slice()
+    let scene = ui.Scene.open<SettingsPageUiMsg>(128, 960.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(s.clone(), mut sh, ui.OutlineText {}, draw_settings_page_root)
+
+    let allow_lan_btn = ui.key("settings_page").child("network_card").child("row_allow_lan").child("ctrl").child("btn")
+    scene.input_with(mut s, .Activate { id: allow_lan_btn }, draw_settings_page_root, settings_page_update)
+    assert s.allow_lan
+
+    let silent_btn = ui.key("settings_page").child("startup_card").child("row_silent_start").child("ctrl").child("btn")
+    scene.input_with(mut s, .Activate { id: silent_btn }, draw_settings_page_root, settings_page_update)
+    assert s.silent_start
+
+    let log_btn = ui.key("settings_page").child("startup_card").child("row_log_level").child("ctrl").child("btn_cycle")
+    scene.input_with(mut s, .Activate { id: log_btn }, draw_settings_page_root, settings_page_update)
+    assert s.log_level == "warning"
+
+    let port_inc = ui.key("settings_page").child("ports_card").child("mixed_port_box").child("row_mixed_port").child("ctrl").child("btn_inc")
+    scene.input_with(mut s, .Activate { id: port_inc }, draw_settings_page_root, settings_page_update)
+    assert s.mixed_port == 7898u16
+
+    let timeout_inc = ui.key("settings_page").child("ports_card").child("ipc_timeout_box").child("row_ipc_timeout").child("ctrl").child("btn_inc")
+    scene.input_with(mut s, .Activate { id: timeout_inc }, draw_settings_page_root, settings_page_update)
+    assert s.ipc_timeout_ms == 5500u64
+
+    let _ = scene.step_with(s.clone(), mut sh, ui.OutlineText {}, draw_settings_page_root)
+}

@@ -37,20 +37,136 @@ fn json_escape(s: str) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// ipc-serve / ipc-call
+// ipc-serve / ipc-call (wired to daili_proxy_ipc.loopback_ipc)
 
-fn random_token() -> str needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(16u64) catch { std.os.Errno { .. } => [] }
-    if bytes.len() == 16u64 {
-        std.enc.hex_str(bytes)
-    } else {
-        "daili-${std.perf.now_ns()}".clone()
+struct RequestMeta {
+    valid_json: bool,
+    id_json: str,
+    token: str,
+}
+
+fn json_string_field(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? "".clone(),
+        .None => "".clone(),
     }
 }
 
-pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net } {
+fn extract_request_meta(line: str) -> RequestMeta {
+    let doc = std.json.Doc.parse(line) catch {
+        std.json.Bad { .. } => return RequestMeta { valid_json: false, id_json: "null", token: "".clone() },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return RequestMeta { valid_json: false, id_json: "null", token: "".clone() }
+    }
+    let id_json = match root.get("id") {
+        .Some(id_node) => id_node.encode(),
+        .None => "null".clone(),
+    }
+    let top_tok = json_string_field(root.clone(), "token")
+    let tok = if !top_tok.is_empty() {
+        top_tok
+    } else {
+        match root.get("params") {
+            .Some(params_node) => if params_node.is_object() {
+                json_string_field(params_node, "token")
+            } else {
+                "".clone()
+            },
+            .None => "".clone(),
+        }
+    }
+    RequestMeta { valid_json: true, id_json: id_json, token: tok }
+}
+
+fn send_frame_checked(conn: std.os.Fd, payload: str, label: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    daili_proxy_ipc.send_frame(conn, payload) catch {
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.SendFailed)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.ParseError => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.ParseError)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.InvalidRequest)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.Unauthorized)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.InvalidPort)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.FrameTooLarge)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.InvalidUtf8)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.Timeout => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.Timeout)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.BindFailed)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.LocalPortFailed)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.AcceptFailed)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.ConnectFailed)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.RecvFailed)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.EmptyResponse)}")
+            return false
+        },
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => {
+            std.sys.Stdio.eprintln("${label}: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}")
+            return false
+        },
+    }
+    true
+}
+
+fn load_ipc_controller_port() -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("DAILI_CONTROLLER_PORT") else {
+        return 0u16
+    }
+    let .Some(port_u) = parse_u64_arg(raw) else {
+        return 0u16
+    }
+    daili_proxy_ipc.validate_port(port_u, false) catch {
+        _ => 0u16,
+    }
+}
+
+pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let port_req: u64 = 0u64
     let token = ""
+    let mihomo_flag = ""
+    let config_flag = ""
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -72,102 +188,228 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
         } else if a.starts_with("--token=") {
             token = a[8..a.len()].clone()
             i += 1
+        } else if a == "--mihomo" && i + 1 < args.len() {
+            mihomo_flag = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--mihomo=") {
+            mihomo_flag = a[9..a.len()].clone()
+            i += 1
+        } else if a == "--config" && i + 1 < args.len() {
+            config_flag = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--config=") {
+            config_flag = a[9..a.len()].clone()
+            i += 1
         } else {
-            return cli_err("usage: daili-cli ipc-serve [--port N] [--token T]", 2)
+            return cli_err("usage: daili-cli ipc-serve [--port N] [--token T] [--mihomo BIN] [--config YAML]", 2)
         }
     }
-    if port_req > 65535u64 {
-        return cli_err("ipc-serve: port out of range", 2)
+    let port_u16 = daili_proxy_ipc.validate_port(port_req, true) catch {
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidPort)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.ParseError => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ParseError)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidRequest)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Unauthorized)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.FrameTooLarge)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidUtf8)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.Timeout => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Timeout)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.BindFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.LocalPortFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.AcceptFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ConnectFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.SendFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.RecvFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.EmptyResponse)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 2),
     }
-    let tok: str = if token.is_empty() { random_token() } else { token }
+    let ctrl_port = load_ipc_controller_port()
+    let ctrl_secret = std.sys.Env.var("DAILI_CONTROLLER_SECRET") ?? ""
+    let mihomo_bin = if !mihomo_flag.is_empty() { mihomo_flag } else { std.sys.Env.var("DAILI_MIHOMO_BIN") ?? "" }
+    let config_path = if !config_flag.is_empty() { config_flag } else { std.sys.Env.var("DAILI_CONFIG_PATH") ?? "" }
     let home = daili_runtime.home()
-    std.sys.Fs.make_dir_all(home.clone()) catch {
-        std.sys.IoError { .. } => return cli_err("ipc-serve: cannot create data directory", 1),
+    let svc_port: u16 = if ctrl_port > 0u16 { ctrl_port } else { 9090u16 }
+    let svc = daili_runtime.default_runtime_services(home.clone(), mihomo_bin.clone(), svc_port, ctrl_secret.clone())
+    let init_reply = daili_runtime.init_runtime_services(mut svc)
+    if !init_reply.ok {
+        return cli_err("ipc-serve: ${init_reply.text}", 1)
     }
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port_req.to_u16())
-    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32, v6_only: .None }
-    let listener = std.sys.Net.listen(addr, opts) catch {
-        std.sys.IoError { .. } => return cli_err("ipc-serve: cannot bind 127.0.0.1:${port_req}", 1),
+    let spawned_core: Option<std.sys.IoChild> = if !mihomo_bin.is_empty() && !config_path.is_empty() {
+        let child = daili_runtime.start_core_sidecar(mut svc, config_path.clone()) catch {
+            daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => return cli_err("ipc-serve: core launch failed: empty binary path", 1),
+            daili_core_lifecycle.CoreLaunchError.DisallowedBinary => return cli_err("ipc-serve: core launch failed: disallowed binary", 1),
+            daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => return cli_err("ipc-serve: core launch failed: invalid config path", 1),
+            daili_core_lifecycle.CoreLaunchError.SpawnFailed => return cli_err("ipc-serve: core launch failed: spawn failed", 1),
+            daili_core_lifecycle.CoreLaunchError.WaitFailed => return cli_err("ipc-serve: core launch failed: wait failed", 1),
+        }
+        .Some(child)
+    } else {
+        .None
     }
-    let port_u16 = std.sys.Net.local_port(listener) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Net.close_quiet(listener)
-            return cli_err("ipc-serve: cannot read bound port", 1)
-        },
+    defer {
+        match spawned_core {
+            .Some(ch) => {
+                let stop_reply = daili_runtime.stop_core_sidecar(mut svc, move ch)
+                if !stop_reply.ok {
+                    std.sys.Stdio.eprintln("ipc-serve: core stop warning: ${stop_reply.text}")
+                }
+            }
+            .None => {}
+        }
     }
-    let actual: u64 = port_u16.to_u64()
-    let banner = "{\"port\":${actual},\"host\":\"127.0.0.1\",\"token\":${json_escape(tok.clone())}}\n"
+    let cfg = daili_proxy_ipc.default_loopback_config(port_u16, token)
+    let listener = daili_proxy_ipc.bind_loopback(cfg.clone()) catch {
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => return cli_err("ipc-serve: cannot bind 127.0.0.1:${port_req}", 1),
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.LocalPortFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.ParseError => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ParseError)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidRequest)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Unauthorized)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidPort)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.FrameTooLarge)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidUtf8)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.Timeout => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Timeout)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.AcceptFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ConnectFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.SendFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.RecvFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.EmptyResponse)}", 1),
+    }
+    let tok = listener.token.clone()
+    let banner = daili_proxy_ipc.format_banner(daili_proxy_ipc.LoopbackBanner {
+        port: listener.port,
+        host: daili_proxy_ipc.LOOPBACK_HOST.clone(),
+        token: tok.clone(),
+    })
     std.sys.Stdio.write_out(banner) catch {
         std.sys.IoError { .. } => {
-            std.sys.Net.close_quiet(listener)
+            daili_proxy_ipc.close_listener(move listener)
             return cli_err("ipc-serve: stdout closed", 1)
         },
     }
     // Serve exactly one client connection; exits when the client closes its side.
-    let conn_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.accept(listener)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
+    let conn = daili_proxy_ipc.accept_once(listener) catch {
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: accept failed", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.ParseError => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ParseError)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidRequest)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Unauthorized)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidPort)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.FrameTooLarge)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidUtf8)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.Timeout => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Timeout)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.BindFailed)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.LocalPortFailed)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ConnectFailed)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.SendFailed)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.RecvFailed)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.EmptyResponse)}", 1)
+        },
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => {
+            daili_proxy_ipc.close_listener(move listener)
+            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 1)
+        },
     }
-    std.sys.Net.close_quiet(listener)
-    let .Some(conn) = conn_opt else {
-        return cli_err("ipc-serve: accept failed", 1)
-    }
+    daili_proxy_ipc.close_listener(move listener)
     defer { std.sys.Net.close_quiet(conn) }
-    let acc = std.bytes.Bytes.new()
-    let scan_from: u64 = 0
+    let frame_state = daili_proxy_ipc.new_frame_state(cfg.max_line_bytes)
     let open = true
     while open {
-        let got = std.sys.Net.recv_upto(conn, mut acc, 65_536u64) catch {
-            std.sys.IoError { .. } => 0u64
-        }
-        let full = acc.to_str() catch { std.Malformed { .. } => return cli_err("ipc-serve: non-utf8 request", 1) }
-        let scan = scan_from
-        let more_lines = true
-        while more_lines && scan < full.len() {
-            let hit: Option<u64> = try { .Some(full.find_from("\n", scan)?) } catch { NotFound => .None }
-            match hit {
-                .Some(nl) => {
-                    let raw_line = full[scan..nl]
-                    let line = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == 13 {
-                        raw_line[0..(raw_line.len() - 1)]
-                    } else {
-                        raw_line
-                    }
-                    send_response(conn, home.clone(), tok.clone(), line)
-                    scan = nl + 1
-                }
-                .None => {
-                    more_lines = false
+        match daili_proxy_ipc.recv_next_frame(conn, mut frame_state, cfg.clone()) {
+            daili_proxy_ipc.FrameOutcome.Line { text } => {
+                if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone()) {
+                    return cli_err("ipc-serve: write failed", 1)
                 }
             }
-        }
-        scan_from = scan
-        if got == 0u64 {
-            // peer closed: process a trailing unterminated line if any
-            if scan_from < full.len() {
-                let tail = full[scan_from..full.len()]
-                send_response(conn, home.clone(), tok.clone(), tail)
+            daili_proxy_ipc.FrameOutcome.NeedMore => {
+                open = false
             }
-            open = false
+            daili_proxy_ipc.FrameOutcome.Error { info } => {
+                let err_wire = daili_proxy_ipc.format_error_jsonrpc("null", info.clone())
+                let sent = send_frame_checked(conn, err_wire, "ipc-serve")
+                if !sent {
+                    return cli_err("ipc-serve: ${info.message} (write failed)", 1)
+                }
+                return cli_err("ipc-serve: ${info.message}", 1)
+            }
         }
     }
     cli_ok("".clone())
 }
 
-fn send_response(conn: std.os.Fd, home: str, tok: str, line: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+fn send_response(conn: std.os.Fd, home: str, tok: str, line: str, ctrl_port: u16, ctrl_secret: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
-        return
+        return true
     }
-    let resp_opt = daili_ipc_router.dispatch_line(home, tok, trimmed)
-    if resp_opt is .Some(resp) {
-        let out = "${resp}\n"
-        std.sys.Net.send(conn, out) catch {
-            std.sys.IoError { .. } => {
-                let _ = std.sys.Stdio.eprintln("ipc-serve: write failed")
-            },
+    match daili_proxy_ipc.validate_json_object_line(trimmed.clone()) {
+        .Some(info) => {
+            let err_wire = daili_proxy_ipc.format_error_jsonrpc("null", info)
+            return send_frame_checked(conn, err_wire, "ipc-serve")
         }
+        .None => {},
+    }
+    let meta = extract_request_meta(trimmed.clone())
+    if !meta.valid_json {
+        let info = daili_proxy_ipc.make_error(daili_proxy_ipc.LoopbackIpcError.ParseError, "invalid JSON payload")
+        let err_wire = daili_proxy_ipc.format_error_jsonrpc(meta.id_json, info)
+        return send_frame_checked(conn, err_wire, "ipc-serve")
+    }
+    match daili_proxy_ipc.verify_token(tok.clone(), meta.token) {
+        .Some(info) => {
+            let err_wire = daili_proxy_ipc.format_error_jsonrpc(meta.id_json, info)
+            return send_frame_checked(conn, err_wire, "ipc-serve")
+        }
+        .None => {},
+    }
+    let resp_opt = daili_ipc_router.dispatch_line_with_controller(home, tok, trimmed, ctrl_port, ctrl_secret)
+    match resp_opt {
+        .Some(resp) => send_frame_checked(conn, resp, "ipc-serve"),
+        .None => true,
     }
 }
 
@@ -178,50 +420,47 @@ pub fn run_ipc_call(args: [str]) -> CliResult needs { std.sys.Net, std.sys.Fs, s
     let .Some(port_u) = parse_u64_arg(args[1].clone()) else {
         return cli_err("ipc-call: invalid port", 2)
     }
-    if port_u == 0u64 || port_u > 65535u64 {
-        return cli_err("ipc-call: port out of range", 2)
+    let port_u16 = daili_proxy_ipc.validate_port(port_u, false) catch {
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => return cli_err("ipc-call: port out of range", 2),
+        daili_proxy_ipc.LoopbackIpcError.ParseError => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.ParseError)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.InvalidRequest)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.Unauthorized)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.FrameTooLarge)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.InvalidUtf8)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.Timeout => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.Timeout)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.BindFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.LocalPortFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.AcceptFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.ConnectFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.SendFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.RecvFailed)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.EmptyResponse)}", 2),
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 2),
     }
     let token = args[2].clone()
     let method = args[3].clone()
     let params_json: str = if args.len() == 5 { args[4].clone() } else { "".clone() }
-    let params_part = if params_json.is_empty() { "".clone() } else { ",\"params\":${params_json}" }
-    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${json_escape(method)},\"token\":${json_escape(token)}${params_part}}\n"
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port_u.to_u16())
-    let timeout = std.sys.poll_timespec(.Some(5_000_000_000u64))
-    let conn = std.sys.Net.connect(addr, timeout) catch {
-        std.sys.IoError { .. } => return cli_err("ipc-call: cannot connect to 127.0.0.1:${port_u}", 1),
+    let cfg = daili_proxy_ipc.default_loopback_config(port_u16, token)
+    let resp = daili_proxy_ipc.call_loopback(cfg, 1u64, method, params_json) catch {
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => return cli_err("ipc-call: cannot connect to 127.0.0.1:${port_u}", 1),
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => return cli_err("ipc-call: send failed", 1),
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => return cli_err("ipc-call: empty response", 1),
+        daili_proxy_ipc.LoopbackIpcError.Timeout => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.Timeout)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.FrameTooLarge)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.InvalidUtf8)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.RecvFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.InvalidPort)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.ParseError => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.ParseError)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.InvalidRequest)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.Unauthorized)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.BindFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.LocalPortFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.AcceptFailed)}", 1),
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => return cli_err("ipc-call: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 1),
     }
-    std.sys.Net.send(conn, req) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Net.close_quiet(conn)
-            return cli_err("ipc-call: send failed", 1)
-        },
-    }
-    let acc = std.bytes.Bytes.new()
-    let have_line = false
-    let tries: u64 = 0
-    while !have_line && tries < 2048u64 {
-        let got = std.sys.Net.recv_upto(conn, mut acc, 65_536u64) catch {
-            std.sys.IoError { .. } => 0u64
-        }
-        if got == 0u64 {
-            have_line = true
-        } else {
-            let text = acc.to_str() catch { std.Malformed { .. } => "" }
-            let hit: Option<u64> = try { .Some(text.find("\n")?) } catch { NotFound => .None }
-            if hit is .Some(_) {
-                have_line = true
-            }
-        }
-        tries += 1
-    }
-    std.sys.Net.close_quiet(conn)
-    let text = acc.to_str() catch { std.Malformed { .. } => "" }
-    let trimmed = text.trim()
-    if trimmed.is_empty() {
-        return cli_err("ipc-call: empty response", 1)
-    }
-    cli_ok("${trimmed}\n")
+    cli_ok("${resp}\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -311,10 +550,18 @@ pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.C
     if script_src.trim().is_empty() {
         // No script: canonical YAML round-trip of the profile.
         let reparsed = daili_config_render.json_to_config_value(json_in.clone()) catch {
-            _ => daili_config_render.ConfigValue.Null,
+            daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: round-trip failed (empty config)", 1),
+            daili_config_render.RenderError.InvalidYaml => return cli_err("profile-build: round-trip failed (invalid YAML)", 1),
+            daili_config_render.RenderError.NotAMapping => return cli_err("profile-build: round-trip failed (not a mapping)", 1),
+            daili_config_render.RenderError.UnsupportedKey => return cli_err("profile-build: round-trip failed (unsupported key)", 1),
+            daili_config_render.RenderError.AliasDepth => return cli_err("profile-build: round-trip failed (alias depth exceeded)", 1),
         }
         let emitted = daili_config_render.emit_yaml_value(reparsed) catch {
-            _ => profile_text.clone(),
+            daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: YAML emit failed (empty config)", 1),
+            daili_config_render.RenderError.InvalidYaml => return cli_err("profile-build: YAML emit failed (invalid YAML)", 1),
+            daili_config_render.RenderError.NotAMapping => return cli_err("profile-build: YAML emit failed (not a mapping)", 1),
+            daili_config_render.RenderError.UnsupportedKey => return cli_err("profile-build: YAML emit failed (unsupported key)", 1),
+            daili_config_render.RenderError.AliasDepth => return cli_err("profile-build: YAML emit failed (alias depth exceeded)", 1),
         }
         final_yaml = emitted
     } else if !daili_enhance_engine.is_safe_script_source(script_src.clone()) {
@@ -329,20 +576,21 @@ pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.C
             warn = "profile-build: script failed (${res.error_kind}: ${res.error_message}); wrote original profile\n"
         } else {
             let parsed_out = daili_config_render.json_to_config_value(res.config_json.clone()) catch {
-                _ => daili_config_render.ConfigValue.Null,
+                daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: script output JSON decode failed (empty config)", 1),
+                daili_config_render.RenderError.InvalidYaml => return cli_err("profile-build: script output JSON decode failed (invalid YAML)", 1),
+                daili_config_render.RenderError.NotAMapping => return cli_err("profile-build: script output JSON decode failed (not a mapping)", 1),
+                daili_config_render.RenderError.UnsupportedKey => return cli_err("profile-build: script output JSON decode failed (unsupported key)", 1),
+                daili_config_render.RenderError.AliasDepth => return cli_err("profile-build: script output JSON decode failed (alias depth exceeded)", 1),
             }
             if is_config_map(parsed_out.clone()) {
                 let emitted = daili_config_render.emit_yaml_value(parsed_out) catch {
-                    _ => {
-                        final_yaml = profile_text.clone()
-                        used_fallback = true
-                        warn = "profile-build: script output is not valid YAML; wrote original profile\n"
-                        "".clone()
-                    },
+                    daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: script output YAML emit failed (empty config)", 1),
+                    daili_config_render.RenderError.InvalidYaml => return cli_err("profile-build: script output YAML emit failed (invalid YAML)", 1),
+                    daili_config_render.RenderError.NotAMapping => return cli_err("profile-build: script output YAML emit failed (not a mapping)", 1),
+                    daili_config_render.RenderError.UnsupportedKey => return cli_err("profile-build: script output YAML emit failed (unsupported key)", 1),
+                    daili_config_render.RenderError.AliasDepth => return cli_err("profile-build: script output YAML emit failed (alias depth exceeded)", 1),
                 }
-                if !used_fallback {
-                    final_yaml = emitted
-                }
+                final_yaml = emitted
             } else {
                 final_yaml = profile_text.clone()
                 used_fallback = true
@@ -358,14 +606,12 @@ pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.C
         }
     }
     // Validate the final text is YAML before writing.
-    let valid = try {
-        let _ = daili_config_render.parse_yaml_value(final_yaml.clone())?
-        true
-    } catch {
-        _ => false,
-    }
-    if !valid {
-        final_yaml = profile_text.clone()
+    daili_config_render.parse_yaml_value(final_yaml.clone()) catch {
+        daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: final YAML validation failed (empty config)", 1),
+        daili_config_render.RenderError.InvalidYaml => return cli_err("profile-build: final YAML validation failed (invalid YAML)", 1),
+        daili_config_render.RenderError.NotAMapping => return cli_err("profile-build: final YAML validation failed (not a mapping)", 1),
+        daili_config_render.RenderError.UnsupportedKey => return cli_err("profile-build: final YAML validation failed (unsupported key)", 1),
+        daili_config_render.RenderError.AliasDepth => return cli_err("profile-build: final YAML validation failed (alias depth exceeded)", 1),
     }
     if !final_yaml.ends_with("\n") {
         final_yaml = "${final_yaml}\n"
@@ -381,11 +627,976 @@ pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.C
     }
 }
 
-pub fn is_extra_command(name: str) -> bool {
-    name == "ipc-serve" || name == "ipc-call" || name == "sub-fetch" || name == "profile-build"
+// ---------------------------------------------------------------------------
+// runtime-service (wired to daili_runtime.service composition root)
+
+fn reply_to_cli(reply: daili_runtime.Reply) -> CliResult {
+    if reply.ok {
+        cli_ok("${reply.text}\n")
+    } else {
+        cli_err("runtime-service: ${reply.text}", 1)
+    }
 }
 
-pub fn run_extra_command(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net } {
+fn load_controller_port() -> Option<u16> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("DAILI_CONTROLLER_PORT") ?? "9090"
+    let .Some(port_u) = parse_u64_arg(raw) else {
+        return .None
+    }
+    try {
+        .Some(daili_proxy_ipc.validate_port(port_u, false)?)
+    } catch {
+        daili_proxy_ipc.LoopbackIpcError.InvalidPort => .None,
+        daili_proxy_ipc.LoopbackIpcError.ParseError => .None,
+        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => .None,
+        daili_proxy_ipc.LoopbackIpcError.Unauthorized => .None,
+        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => .None,
+        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => .None,
+        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => .None,
+        daili_proxy_ipc.LoopbackIpcError.Timeout => .None,
+        daili_proxy_ipc.LoopbackIpcError.BindFailed => .None,
+        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => .None,
+        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => .None,
+        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => .None,
+        daili_proxy_ipc.LoopbackIpcError.SendFailed => .None,
+        daili_proxy_ipc.LoopbackIpcError.RecvFailed => .None,
+        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => .None,
+        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => .None,
+    }
+}
+
+fn parse_bool_flag(raw: str) -> Option<bool> {
+    if raw == "1" || raw == "true" {
+        .Some(true)
+    } else if raw == "0" || raw == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+fn parse_bundle_mode(raw: str) -> Option<daili_runtime_bundle.BundleMode> {
+    if raw == "rule" {
+        .Some(daili_runtime_bundle.BundleMode.Rule)
+    } else if raw == "global" {
+        .Some(daili_runtime_bundle.BundleMode.Global)
+    } else if raw == "direct" {
+        .Some(daili_runtime_bundle.BundleMode.Direct)
+    } else if raw == "script" {
+        .Some(daili_runtime_bundle.BundleMode.Script)
+    } else {
+        .None
+    }
+}
+
+fn parse_blocked_ports(csv: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if csv.trim().is_empty() {
+        return .Some(out)
+    }
+    let parts = csv.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            let .Some(p) = parse_u64_arg(item) else {
+                return .None
+            }
+            if !daili_runtime_bundle.is_valid_port_range(p) {
+                return .None
+            }
+            out.push(p)
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+fn parse_bundle_manifest_args(args: [str], start_idx: u64) -> Option<daili_runtime_bundle.BundleManifest> {
+    if args.len() < start_idx + 6 {
+        return .None
+    }
+    let .Some(mode) = parse_bundle_mode(args[start_idx + 2].clone()) else {
+        return .None
+    }
+    let .Some(mixed_port) = parse_u64_arg(args[start_idx + 3].clone()) else {
+        return .None
+    }
+    let .Some(controller_port) = parse_u64_arg(args[start_idx + 4].clone()) else {
+        return .None
+    }
+    let tun_enabled = if args.len() > start_idx + 6 {
+        let .Some(v) = parse_bool_flag(args[start_idx + 6].clone()) else {
+            return .None
+        }
+        v
+    } else {
+        false
+    }
+    let ipv6_enabled = if args.len() > start_idx + 7 {
+        let .Some(v) = parse_bool_flag(args[start_idx + 7].clone()) else {
+            return .None
+        }
+        v
+    } else {
+        false
+    }
+    .Some(daili_runtime_bundle.BundleManifest {
+        id: args[start_idx].clone(),
+        core_version: args[start_idx + 1].clone(),
+        mode: mode,
+        mixed_port: mixed_port,
+        controller_port: controller_port,
+        tun_enabled: tun_enabled,
+        ipv6_enabled: ipv6_enabled,
+        checksum_hex: args[start_idx + 5].clone(),
+    })
+}
+
+fn parse_log_level_arg(raw: str) -> Option<daili_logging.LogLevel> {
+    if raw == "trace" {
+        .Some(daili_logging.LogLevel.Trace)
+    } else if raw == "debug" {
+        .Some(daili_logging.LogLevel.Debug)
+    } else if raw == "info" {
+        .Some(daili_logging.LogLevel.Info)
+    } else if raw == "warn" {
+        .Some(daili_logging.LogLevel.Warn)
+    } else if raw == "error" {
+        .Some(daili_logging.LogLevel.Error)
+    } else if raw == "off" {
+        .Some(daili_logging.LogLevel.Off)
+    } else {
+        .None
+    }
+}
+
+fn format_sink_summary(svc: daili_runtime.RuntimeServices, level: daili_logging.LogLevel) -> str {
+    let cfg = daili_runtime.make_log_sink_config(svc.clone())
+    let ring = daili_runtime.make_log_ring(svc, 16u64)
+    let ring_cap = ring.cap()
+    ring.close()
+    let spec = daili_logging.make_filter_spec(level)
+    let matched = spec.matches(daili_logging.to_std_level(level), "daili.cli")
+    let matched_str = if matched { "yes" } else { "no" }
+    "path=${cfg.path} max_bytes=${cfg.max_bytes} keep=${cfg.keep} ring_cap=${ring_cap} filter_match=${matched_str}"
+}
+
+fn parse_ipv4_octets(raw: str) -> Option<Vec<u8>> {
+    let parts = raw.trim().split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 4 {
+        let .Some(v) = parse_u64_arg(parts[i].clone()) else {
+            return .None
+        }
+        if v > 255u64 {
+            return .None
+        }
+        out.push(v.to_u8())
+        i += 1
+    }
+    .Some(out)
+}
+
+fn parse_cidr_action(raw: str) -> Option<daili_dns_policy.CidrRouteAction> {
+    if raw == "direct" {
+        .Some(daili_dns_policy.CidrRouteAction.Direct)
+    } else if raw == "proxy" {
+        .Some(daili_dns_policy.CidrRouteAction.Proxy)
+    } else if raw == "reject" {
+        .Some(daili_dns_policy.CidrRouteAction.Reject)
+    } else if raw == "bypass" {
+        .Some(daili_dns_policy.CidrRouteAction.FakeIpBypass)
+    } else {
+        .None
+    }
+}
+
+fn cidr_action_label(act: daili_dns_policy.CidrRouteAction) -> str {
+    match act {
+        daili_dns_policy.CidrRouteAction.Direct => "DIRECT",
+        daili_dns_policy.CidrRouteAction.Proxy => "PROXY",
+        daili_dns_policy.CidrRouteAction.Reject => "REJECT",
+        daili_dns_policy.CidrRouteAction.FakeIpBypass => "FAKEIP_BYPASS",
+    }
+}
+
+fn trie_error_message(err: trie.Error) -> str {
+    match err {
+        trie.Error.InvalidPrefixLen { len, max } => "invalid prefix length ${len} (max ${max})",
+        trie.Error.NonZeroHostBits => "non-zero host bits in CIDR prefix",
+        trie.Error.MalformedCidr { at } => "malformed CIDR syntax at offset ${at}",
+    }
+}
+
+fn add_cidr_rule_checked(mut t: daili_dns_policy.CidrPolicyTable, cidr: str, act: daili_dns_policy.CidrRouteAction) -> Option<str> {
+    if cidr.contains(":") {
+        daili_dns_policy.add_v6_rule(mut t, cidr, act) catch {
+            trie.Error.InvalidPrefixLen { len, max } => return .Some(trie_error_message(trie.Error.InvalidPrefixLen { len: len, max: max })),
+            trie.Error.NonZeroHostBits => return .Some(trie_error_message(trie.Error.NonZeroHostBits)),
+            trie.Error.MalformedCidr { at } => return .Some(trie_error_message(trie.Error.MalformedCidr { at: at })),
+        }
+    } else {
+        daili_dns_policy.add_v4_rule(mut t, cidr, act) catch {
+            trie.Error.InvalidPrefixLen { len, max } => return .Some(trie_error_message(trie.Error.InvalidPrefixLen { len: len, max: max })),
+            trie.Error.NonZeroHostBits => return .Some(trie_error_message(trie.Error.NonZeroHostBits)),
+            trie.Error.MalformedCidr { at } => return .Some(trie_error_message(trie.Error.MalformedCidr { at: at })),
+        }
+    }
+    .None
+}
+
+fn handle_cidr_match(args: [str], start_idx: u64) -> CliResult {
+    if args.len() < start_idx + 1 {
+        return cli_err("usage: daili-cli runtime-service cidr-match <ipv4> [cidr=direct|proxy|reject|bypass ...]", 2)
+    }
+    let .Some(octets) = parse_ipv4_octets(args[start_idx].clone()) else {
+        return cli_err("runtime-service: invalid ipv4 address", 2)
+    }
+    let table = daili_dns_policy.new_cidr_table()
+    if args.len() == start_idx + 1 {
+        match add_cidr_rule_checked(mut table, "0.0.0.0/0", daili_dns_policy.CidrRouteAction.Proxy) {
+            .Some(msg) => return cli_err("runtime-service: ${msg}", 1),
+            .None => {},
+        }
+        match add_cidr_rule_checked(mut table, "10.0.0.0/8", daili_dns_policy.CidrRouteAction.Direct) {
+            .Some(msg) => return cli_err("runtime-service: ${msg}", 1),
+            .None => {},
+        }
+        match add_cidr_rule_checked(mut table, "127.0.0.0/8", daili_dns_policy.CidrRouteAction.Direct) {
+            .Some(msg) => return cli_err("runtime-service: ${msg}", 1),
+            .None => {},
+        }
+        match add_cidr_rule_checked(mut table, "192.168.0.0/16", daili_dns_policy.CidrRouteAction.Direct) {
+            .Some(msg) => return cli_err("runtime-service: ${msg}", 1),
+            .None => {},
+        }
+        match add_cidr_rule_checked(mut table, "::1/128", daili_dns_policy.CidrRouteAction.Direct) {
+            .Some(msg) => return cli_err("runtime-service: ${msg}", 1),
+            .None => {},
+        }
+    } else {
+        let i: u64 = start_idx + 1
+        while i < args.len() {
+            let parts = args[i].split("=")
+            if parts.len() != 2 {
+                return cli_err("runtime-service: invalid cidr rule '${args[i]}' (expected cidr=action)", 2)
+            }
+            let .Some(act) = parse_cidr_action(parts[1].clone()) else {
+                return cli_err("runtime-service: invalid cidr action '${parts[1]}' (expected direct|proxy|reject|bypass)", 2)
+            }
+            match add_cidr_rule_checked(mut table, parts[0].clone(), act) {
+                .Some(msg) => return cli_err("runtime-service: ${msg}", 2),
+                .None => {},
+            }
+            i += 1
+        }
+    }
+    match daili_dns_policy.match_v4(table, octets[0], octets[1], octets[2], octets[3]) {
+        .Some(act) => cli_ok("${cidr_action_label(act)}\n"),
+        .None => cli_ok("NONE\n"),
+    }
+}
+
+fn parse_task_status(raw: str) -> Option<daili_task.TaskStatus> {
+    if raw == "pending" {
+        .Some(daili_task.TaskStatus.Pending)
+    } else if raw == "running" {
+        .Some(daili_task.TaskStatus.Running)
+    } else if raw == "succeeded" {
+        .Some(daili_task.TaskStatus.Succeeded)
+    } else if raw == "failed" {
+        .Some(daili_task.TaskStatus.Failed)
+    } else if raw == "cancelled" {
+        .Some(daili_task.TaskStatus.Cancelled)
+    } else {
+        .None
+    }
+}
+
+fn task_status_label(st: daili_task.TaskStatus) -> str {
+    match st {
+        daili_task.TaskStatus.Pending => "pending",
+        daili_task.TaskStatus.Running => "running",
+        daili_task.TaskStatus.Succeeded => "succeeded",
+        daili_task.TaskStatus.Failed => "failed",
+        daili_task.TaskStatus.Cancelled => "cancelled",
+    }
+}
+
+fn handle_task_step(args: [str]) -> CliResult {
+    if args.len() < 9 || args.len() > 10 {
+        return cli_err("usage: daili-cli runtime-service task-step <key> <pending|running|succeeded|failed|cancelled> <attempts> <max_attempts> <next_run_unix> <now_unix> <start|ok|fail|cancel> [backoff_sec]", 2)
+    }
+    let key = args[2].clone()
+    let .Some(status) = parse_task_status(args[3].clone()) else {
+        return cli_err("runtime-service: invalid task status", 2)
+    }
+    let .Some(attempts) = parse_u64_arg(args[4].clone()) else {
+        return cli_err("runtime-service: invalid attempts", 2)
+    }
+    let .Some(max_attempts) = parse_u64_arg(args[5].clone()) else {
+        return cli_err("runtime-service: invalid max_attempts", 2)
+    }
+    let .Some(next_run_unix) = parse_u64_arg(args[6].clone()) else {
+        return cli_err("runtime-service: invalid next_run_unix", 2)
+    }
+    let .Some(now_unix) = parse_u64_arg(args[7].clone()) else {
+        return cli_err("runtime-service: invalid now_unix", 2)
+    }
+    let event = args[8].clone()
+    let backoff_sec = if args.len() == 10 {
+        let .Some(b) = parse_u64_arg(args[9].clone()) else {
+            return cli_err("runtime-service: invalid backoff_sec", 2)
+        }
+        b
+    } else {
+        0u64
+    }
+    let rec = daili_task.TaskRecord {
+        id: 1u64,
+        key: key.clone(),
+        status: status,
+        attempts: attempts,
+        max_attempts: max_attempts,
+        next_run_unix: next_run_unix,
+    }
+    let deduped = daili_task.dedupe_pending_keys([rec.clone()])
+    let startable = daili_task.can_start(rec.clone(), now_unix)
+    let next_rec = if event == "start" {
+        daili_task.transition_start(rec.clone())
+    } else if event == "ok" {
+        daili_task.transition_complete(rec.clone(), true, now_unix, backoff_sec)
+    } else if event == "fail" {
+        daili_task.transition_complete(rec.clone(), false, now_unix, backoff_sec)
+    } else if event == "cancel" {
+        daili_task.transition_cancel(rec.clone())
+    } else {
+        return cli_err("runtime-service: invalid task event '${event}' (expected start|ok|fail|cancel)", 2)
+    }
+    let prev_lbl = task_status_label(rec.status)
+    let next_lbl = task_status_label(next_rec.status)
+    let term_str = if daili_task.is_terminal(next_rec.status) { "true" } else { "false" }
+    let start_str = if startable { "true" } else { "false" }
+    cli_ok("key=${next_rec.key} prev=${prev_lbl} next=${next_lbl} attempts=${next_rec.attempts} max_attempts=${next_rec.max_attempts} next_run_unix=${next_rec.next_run_unix} can_start=${start_str} terminal=${term_str} deduped=${deduped.len()}\n")
+}
+
+fn timer_state_label(st: daili_task.TimerState) -> str {
+    match st {
+        daili_task.TimerState.Idle => "idle",
+        daili_task.TimerState.Armed => "armed",
+        daili_task.TimerState.Elapsed => "elapsed",
+        daili_task.TimerState.Cancelled => "cancelled",
+    }
+}
+
+fn handle_timer_check(args: [str]) -> CliResult needs { std.sys.Clock } {
+    if args.len() != 3 {
+        return cli_err("usage: daili-cli runtime-service timer-check <duration_ms>", 2)
+    }
+    let .Some(duration_ms) = parse_u64_arg(args[2].clone()) else {
+        return cli_err("runtime-service: invalid duration_ms", 2)
+    }
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let live_dl: daili_task.Deadline = daili_task.deadline_from_now(duration_ms)
+    let armed_dl: daili_task.Deadline = daili_task.arm_deadline(now_ms, duration_ms)
+    let rem_ms: u64 = daili_task.deadline_remaining_ms(armed_dl, now_ms)
+    let elapsed: bool = daili_task.is_deadline_elapsed(armed_dl, now_ms)
+    let next_state: daili_task.TimerState = daili_task.poll_timer(daili_task.TimerState.Armed, armed_dl, now_ms)
+    let state_lbl = timer_state_label(next_state)
+    let elapsed_str = if elapsed { "true" } else { "false" }
+    cli_ok("duration_ms=${duration_ms} now_ms=${now_ms} live_target_ms=${live_dl.target_ms} target_ms=${armed_dl.target_ms} remaining_ms=${rem_ms} elapsed=${elapsed_str} state=${state_lbl}\n")
+}
+
+fn parse_signal_source(raw: str) -> Option<daili_task.SignalSource> {
+    if raw == "ctrl-c" {
+        .Some(daili_task.SignalSource.CtrlC)
+    } else if raw == "sigterm" {
+        .Some(daili_task.SignalSource.SigTerm)
+    } else if raw == "shutdown" {
+        .Some(daili_task.SignalSource.ShutdownRequest)
+    } else if raw == "none" {
+        .Some(daili_task.SignalSource.None)
+    } else {
+        .None
+    }
+}
+
+fn signal_source_label(sig: daili_task.SignalSource) -> str {
+    match sig {
+        daili_task.SignalSource.CtrlC => "ctrl-c",
+        daili_task.SignalSource.SigTerm => "sigterm",
+        daili_task.SignalSource.ShutdownRequest => "shutdown",
+        daili_task.SignalSource.None => "none",
+    }
+}
+
+fn handle_signal_check(args: [str]) -> CliResult {
+    if args.len() != 3 {
+        return cli_err("usage: daili-cli runtime-service signal-check <ctrl-c|sigterm|shutdown|none>", 2)
+    }
+    let .Some(sig_src) = parse_signal_source(args[2].clone()) else {
+        return cli_err("runtime-service: invalid signal source (expected ctrl-c|sigterm|shutdown|none)", 2)
+    }
+    let sig_init: daili_task.SignalHookState = daili_task.new_signal_hook_state()
+    let sig_installed: daili_task.SignalHookState = daili_task.install_signal_handler(sig_init)
+    let sig_recorded: daili_task.SignalHookState = daili_task.record_os_signal(sig_installed, sig_src)
+    let (consumed, sig_after) = daili_task.poll_signal_handler(sig_recorded)
+    let installed_str = if sig_recorded.installed { "true" } else { "false" }
+    let before_lbl = signal_source_label(sig_recorded.pending)
+    let consumed_lbl = signal_source_label(consumed)
+    let after_lbl = signal_source_label(sig_after.pending)
+    cli_ok("installed=${installed_str} before_pending=${before_lbl} before_handled=${sig_recorded.handled_count} consumed=${consumed_lbl} after_pending=${after_lbl} after_handled=${sig_after.handled_count}\n")
+}
+
+fn handle_profile_sync(args: [str]) -> CliResult {
+    if args.len() != 6 {
+        return cli_err("usage: daili-cli runtime-service profile-sync <profile_id> <interval_sec> <now_unix> <ok|fail>", 2)
+    }
+    let profile_id = args[2].clone()
+    let .Some(interval_sec) = parse_u64_arg(args[3].clone()) else {
+        return cli_err("runtime-service: invalid interval_sec", 2)
+    }
+    let .Some(now_unix) = parse_u64_arg(args[4].clone()) else {
+        return cli_err("runtime-service: invalid now_unix", 2)
+    }
+    let outcome = args[5].clone()
+    if outcome != "ok" && outcome != "fail" {
+        return cli_err("runtime-service: invalid sync outcome '${outcome}' (expected ok|fail)", 2)
+    }
+    let sched: daili_profile.ProfileSyncSchedule = daili_profile.new_sync_schedule(profile_id, interval_sec, now_unix)
+    let deadline_before: u64 = daili_profile.next_sync_deadline_unix(sched.clone())
+    let due_before: bool = daili_profile.is_sync_due(sched.clone(), now_unix)
+    let updated: daili_profile.ProfileSyncSchedule = if outcome == "ok" {
+        daili_profile.record_sync_success(sched.clone(), now_unix)
+    } else {
+        daili_profile.record_sync_failure(sched.clone(), now_unix)
+    }
+    let deadline_after: u64 = daili_profile.next_sync_deadline_unix(updated.clone())
+    let due_list = daili_profile.collect_due_profiles([updated.clone()], now_unix)
+    let enabled_str = if updated.enabled { "true" } else { "false" }
+    let due_before_str = if due_before { "true" } else { "false" }
+    cli_ok("profile_id=${updated.profile_id} enabled=${enabled_str} interval_sec=${updated.interval_sec} deadline_before=${deadline_before} due_before=${due_before_str} outcome=${outcome} consecutive_failures=${updated.consecutive_failures} next_sync_unix=${updated.next_sync_unix} deadline_after=${deadline_after} due_count=${due_list.len()}\n")
+}
+
+fn handle_sysinfo_check(args: [str]) -> CliResult {
+    if args.len() != 3 {
+        return cli_err("usage: daili-cli runtime-service sysinfo-check <hostname>", 2)
+    }
+    let hostname = args[2].clone()
+    let valid_host: bool = daili_sysinfo_paths.is_valid_hostname(hostname.clone())
+    let valid_str = if valid_host { "true" } else { "false" }
+    let snap: daili_sysinfo_paths.SystemInfoSnapshot = daili_sysinfo_paths.query_os_sysinfo_contract(daili_sysinfo_paths.OsKind.Unknown) catch {
+        daili_sysinfo_paths.SysinfoError.UnsupportedOs => return cli_err("runtime-service: sysinfo-check hostname=${hostname} valid_hostname=${valid_str} error=unsupported_os", 1),
+        daili_sysinfo_paths.SysinfoError.BufferTooSmall => return cli_err("runtime-service: sysinfo-check hostname=${hostname} valid_hostname=${valid_str} error=buffer_too_small", 1),
+        daili_sysinfo_paths.SysinfoError.InvalidArgument => return cli_err("runtime-service: sysinfo-check hostname=${hostname} valid_hostname=${valid_str} error=invalid_argument", 1),
+    }
+    let summary = daili_sysinfo_paths.format_sysinfo_summary(snap)
+    cli_ok("hostname=${hostname} valid_hostname=${valid_str} ${summary}\n")
+}
+
+fn tls12_error_label(err: daili_tls12.Tls12Error) -> str {
+    match err {
+        daili_tls12.Tls12Error.TruncatedRecord => "truncated_record",
+        daili_tls12.Tls12Error.RecordTooLarge => "record_too_large",
+        daili_tls12.Tls12Error.UnsupportedVersion => "unsupported_version",
+        daili_tls12.Tls12Error.UnknownContentType => "unknown_content_type",
+        daili_tls12.Tls12Error.TruncatedHandshake => "truncated_handshake",
+        daili_tls12.Tls12Error.InvalidHandshakeLength => "invalid_handshake_length",
+        daili_tls12.Tls12Error.UnknownHandshakeType => "unknown_handshake_type",
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => "unsupported_cipher_suite",
+        daili_tls12.Tls12Error.CryptoNotImplemented => "crypto_not_implemented",
+    }
+}
+
+fn handle_tls12_check(args: [str]) -> CliResult {
+    if args.len() != 3 {
+        return cli_err("usage: daili-cli runtime-service tls12-check <sni_host>", 2)
+    }
+    let sni_host = args[2].clone()
+    let random32: Vec<u8> = []
+    let ri: u64 = 0u64
+    while ri < 32u64 {
+        random32.push(ri.to_u8())
+        ri += 1u64
+    }
+    let ct_byte: u8 = daili_tls12.content_type_to_u8(daili_tls12.ContentType.Handshake)
+    let ct_decoded: daili_tls12.ContentType = daili_tls12.content_type_from_u8(ct_byte) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let ht_byte: u8 = daili_tls12.handshake_type_to_u8(daili_tls12.HandshakeType.ClientHello)
+    let ht_decoded: daili_tls12.HandshakeType = daili_tls12.handshake_type_from_u8(ht_byte) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let offered_suite: u16 = daili_tls12.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    let suite_allowed: bool = daili_tls12.is_allowed_aead_suite(offered_suite)
+    let negotiated_suite: u16 = daili_tls12.negotiate_cipher_suite(offered_suite) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let hello_body: Vec<u8> = daili_tls12.build_client_hello_body(random32, sni_host.clone()) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let hs_msg = daili_tls12.HandshakeMessage {
+        msg_type: daili_tls12.HandshakeType.ClientHello,
+        body: hello_body.clone(),
+    }
+    let hs_wire: Vec<u8> = daili_tls12.encode_handshake(hs_msg) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let rec = daili_tls12.TlsRecord {
+        content_type: ct_decoded,
+        version_major: daili_tls12.TLS12_VERSION_MAJOR,
+        version_minor: daili_tls12.TLS12_VERSION_MINOR,
+        payload: hs_wire.clone(),
+    }
+    let rec_wire: Vec<u8> = daili_tls12.encode_record(rec) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let (rec_dec, rec_consumed) = daili_tls12.decode_record(rec_wire.clone()) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let (hs_dec, hs_consumed) = daili_tls12.decode_handshake(rec_dec.payload.clone()) catch {
+        daili_tls12.Tls12Error.TruncatedRecord => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedRecord)}", 1),
+        daili_tls12.Tls12Error.RecordTooLarge => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.RecordTooLarge)}", 1),
+        daili_tls12.Tls12Error.UnsupportedVersion => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedVersion)}", 1),
+        daili_tls12.Tls12Error.UnknownContentType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownContentType)}", 1),
+        daili_tls12.Tls12Error.TruncatedHandshake => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.TruncatedHandshake)}", 1),
+        daili_tls12.Tls12Error.InvalidHandshakeLength => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.InvalidHandshakeLength)}", 1),
+        daili_tls12.Tls12Error.UnknownHandshakeType => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnknownHandshakeType)}", 1),
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.UnsupportedCipherSuite)}", 1),
+        daili_tls12.Tls12Error.CryptoNotImplemented => return cli_err("runtime-service: tls12-check sni_host=${sni_host} error=${tls12_error_label(.CryptoNotImplemented)}", 1),
+    }
+    let roundtrip_ok: bool = rec_dec.content_type == daili_tls12.ContentType.Handshake &&
+        rec_dec.version_major == daili_tls12.TLS12_VERSION_MAJOR &&
+        rec_dec.version_minor == daili_tls12.TLS12_VERSION_MINOR &&
+        rec_consumed == rec_wire.len() &&
+        hs_dec.msg_type == ht_decoded &&
+        hs_consumed == hs_wire.len() &&
+        hs_dec.body.len() == hello_body.len()
+    if !roundtrip_ok {
+        return cli_err("runtime-service: tls12-check sni_host=${sni_host} roundtrip_ok=false error=codec_mismatch", 1)
+    }
+    let crypto_error = "none"
+    let crypto_ready: bool = daili_tls12.verify_handshake_crypto_ready() catch {
+        daili_tls12.Tls12Error.TruncatedRecord => {
+            crypto_error = tls12_error_label(.TruncatedRecord)
+            false
+        },
+        daili_tls12.Tls12Error.RecordTooLarge => {
+            crypto_error = tls12_error_label(.RecordTooLarge)
+            false
+        },
+        daili_tls12.Tls12Error.UnsupportedVersion => {
+            crypto_error = tls12_error_label(.UnsupportedVersion)
+            false
+        },
+        daili_tls12.Tls12Error.UnknownContentType => {
+            crypto_error = tls12_error_label(.UnknownContentType)
+            false
+        },
+        daili_tls12.Tls12Error.TruncatedHandshake => {
+            crypto_error = tls12_error_label(.TruncatedHandshake)
+            false
+        },
+        daili_tls12.Tls12Error.InvalidHandshakeLength => {
+            crypto_error = tls12_error_label(.InvalidHandshakeLength)
+            false
+        },
+        daili_tls12.Tls12Error.UnknownHandshakeType => {
+            crypto_error = tls12_error_label(.UnknownHandshakeType)
+            false
+        },
+        daili_tls12.Tls12Error.UnsupportedCipherSuite => {
+            crypto_error = tls12_error_label(.UnsupportedCipherSuite)
+            false
+        },
+        daili_tls12.Tls12Error.CryptoNotImplemented => {
+            crypto_error = tls12_error_label(.CryptoNotImplemented)
+            false
+        },
+    }
+    let abc: Vec<u8> = [0x61u8, 0x62u8, 0x63u8]
+    let abc_sha256: Vec<u8> = daili_tls12.sha256(abc.clone())
+    let abc_sha256_expected: Vec<u8> = [
+        0xbau8, 0x78u8, 0x16u8, 0xbfu8, 0x8fu8, 0x01u8, 0xcfu8, 0xeau8,
+        0x41u8, 0x41u8, 0x40u8, 0xdeu8, 0x5du8, 0xaeu8, 0x22u8, 0x23u8,
+        0xb0u8, 0x03u8, 0x61u8, 0xa3u8, 0x96u8, 0x17u8, 0x7au8, 0x9cu8,
+        0xb4u8, 0x10u8, 0xffu8, 0x61u8, 0xf2u8, 0x00u8, 0x15u8, 0xadu8,
+    ]
+    let abc_hmac: Vec<u8> = daili_tls12.hmac_sha256(abc.clone(), abc.clone())
+    let abc_phash: Vec<u8> = daili_tls12.p_hash_sha256(abc.clone(), abc.clone(), 32u64)
+    let abc_prf: Vec<u8> = daili_tls12.prf_sha256(abc.clone(), "test label", abc.clone(), 32u64)
+    let master_secret: Vec<u8> = daili_tls12.derive_master_secret(abc.clone(), abc.clone(), abc.clone())
+    let key_block: Vec<u8> = daili_tls12.derive_key_block(master_secret.clone(), abc.clone(), abc.clone(), 40u64)
+    let prf_ok: bool = daili_tls12.ct_eq(abc_sha256.clone(), abc_sha256_expected) &&
+        !daili_tls12.ct_eq(abc_sha256, abc_hmac.clone()) &&
+        abc_hmac.len() == daili_tls12.SHA256_DIGEST_SIZE &&
+        abc_phash.len() == 32u64 &&
+        abc_prf.len() == 32u64 &&
+        master_secret.len() == daili_tls12.TLS12_MASTER_SECRET_LEN &&
+        key_block.len() == 40u64
+    let aead_key: Vec<u8> = []
+    let ki: u64 = 0u64
+    while ki < daili_tls12.CHACHA20_KEY_SIZE {
+        aead_key.push(ki.to_u8())
+        ki += 1u64
+    }
+    let aead_nonce: Vec<u8> = []
+    let ni: u64 = 0u64
+    while ni < daili_tls12.CHACHA20_NONCE_SIZE {
+        aead_nonce.push((ni + 1u64).to_u8())
+        ni += 1u64
+    }
+    let aead_aad: Vec<u8> = [0x41u8, 0x41u8, 0x44u8]
+    let aead_pt: Vec<u8> = [0x74u8, 0x6cu8, 0x73u8, 0x31u8, 0x32u8]
+    let aead_calls_ok: bool = true
+    let aead_block: Vec<u8> = daili_tls12.chacha20_block(aead_key.clone(), 0u32, aead_nonce.clone()) catch {
+        daili_tls12.AeadError.InvalidKeyLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidNonceLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidTagLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.AuthFailed => {
+            aead_calls_ok = false
+            []
+        },
+    }
+    let aead_ct_raw: Vec<u8> = daili_tls12.chacha20_xor(aead_key.clone(), 1u32, aead_nonce.clone(), aead_pt.clone()) catch {
+        daili_tls12.AeadError.InvalidKeyLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidNonceLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidTagLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.AuthFailed => {
+            aead_calls_ok = false
+            []
+        },
+    }
+    let aead_pt_raw: Vec<u8> = daili_tls12.chacha20_xor(aead_key.clone(), 1u32, aead_nonce.clone(), aead_ct_raw.clone()) catch {
+        daili_tls12.AeadError.InvalidKeyLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidNonceLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidTagLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.AuthFailed => {
+            aead_calls_ok = false
+            []
+        },
+    }
+    let aead_mac: Vec<u8> = daili_tls12.poly1305_mac(aead_key.clone(), aead_pt.clone()) catch {
+        daili_tls12.AeadError.InvalidKeyLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidNonceLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidTagLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.AuthFailed => {
+            aead_calls_ok = false
+            []
+        },
+    }
+    let empty_u8: Vec<u8> = []
+    let (aead_ct, aead_tag) = daili_tls12.aead_chacha20_poly1305_seal(aead_key.clone(), aead_nonce.clone(), aead_aad.clone(), aead_pt.clone()) catch {
+        daili_tls12.AeadError.InvalidKeyLength => {
+            aead_calls_ok = false
+            (empty_u8.clone(), empty_u8.clone())
+        },
+        daili_tls12.AeadError.InvalidNonceLength => {
+            aead_calls_ok = false
+            (empty_u8.clone(), empty_u8.clone())
+        },
+        daili_tls12.AeadError.InvalidTagLength => {
+            aead_calls_ok = false
+            (empty_u8.clone(), empty_u8.clone())
+        },
+        daili_tls12.AeadError.AuthFailed => {
+            aead_calls_ok = false
+            (empty_u8.clone(), empty_u8.clone())
+        },
+    }
+    let aead_opened: Vec<u8> = daili_tls12.aead_chacha20_poly1305_open(aead_key.clone(), aead_nonce.clone(), aead_aad.clone(), aead_ct.clone(), aead_tag.clone()) catch {
+        daili_tls12.AeadError.InvalidKeyLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidNonceLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.InvalidTagLength => {
+            aead_calls_ok = false
+            []
+        },
+        daili_tls12.AeadError.AuthFailed => {
+            aead_calls_ok = false
+            []
+        },
+    }
+    let bad_tag: Vec<u8> = aead_tag.clone()
+    let aead_tamper_rejected: bool = if bad_tag.len() == daili_tls12.POLY1305_TAG_SIZE {
+        bad_tag[0u64] = bad_tag[0u64] ^ 0x01u8
+        let tamper_auth_failed: bool = false
+        let tamper_res: Vec<u8> = daili_tls12.aead_chacha20_poly1305_open(aead_key, aead_nonce, aead_aad, aead_ct.clone(), bad_tag) catch {
+            daili_tls12.AeadError.InvalidKeyLength => [],
+            daili_tls12.AeadError.InvalidNonceLength => [],
+            daili_tls12.AeadError.InvalidTagLength => [],
+            daili_tls12.AeadError.AuthFailed => {
+                tamper_auth_failed = true
+                []
+            },
+        }
+        tamper_auth_failed && tamper_res.is_empty()
+    } else {
+        false
+    }
+    let aead_ok: bool = aead_calls_ok &&
+        aead_block.len() == daili_tls12.CHACHA20_BLOCK_SIZE &&
+        daili_tls12.ct_eq(aead_pt_raw, aead_pt.clone()) &&
+        !daili_tls12.ct_eq(aead_ct_raw, aead_pt.clone()) &&
+        aead_mac.len() == daili_tls12.POLY1305_TAG_SIZE &&
+        aead_ct.len() == aead_pt.len() &&
+        aead_tag.len() == daili_tls12.POLY1305_TAG_SIZE &&
+        daili_tls12.ct_eq(aead_opened, aead_pt) &&
+        aead_tamper_rejected
+    let aead_ok_str = if aead_ok { "true" } else { "false" }
+    let prf_ok_str = if prf_ok { "true" } else { "false" }
+    let suite_allowed_str = if suite_allowed { "true" } else { "false" }
+    let crypto_ready_str = if crypto_ready { "true" } else { "false" }
+    cli_ok("sni_host=${sni_host} ct=${ct_byte} ht=${ht_byte} suite=${negotiated_suite} suite_allowed=${suite_allowed_str} hello_body_len=${hello_body.len()} hs_wire_len=${hs_wire.len()} rec_wire_len=${rec_wire.len()} rec_consumed=${rec_consumed} hs_consumed=${hs_consumed} roundtrip_ok=true prf_ok=${prf_ok_str} crypto_ready=${crypto_ready_str} error=${crypto_error} aead_ok=${aead_ok_str}\n")
+}
+
+pub fn run_runtime_service(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    if args.len() < 2 {
+        return cli_err("usage: daili-cli runtime-service <init|status|proxies|select|reload|backup|probe-media|prepare-bundle|bundle-status|core-status|cidr-match|log-sink|task-step|timer-check|signal-check|profile-sync|sysinfo-check|tls12-check> [args...]", 2)
+    }
+    let .Some(port) = load_controller_port() else {
+        return cli_err("runtime-service: invalid DAILI_CONTROLLER_PORT (expected 1..65535)", 2)
+    }
+    let home = daili_runtime.home()
+    let secret = std.sys.Env.var("DAILI_CONTROLLER_SECRET") ?? ""
+    let core_bin = std.sys.Env.var("DAILI_CORE_BINARY") ?? ""
+    let svc = daili_runtime.default_runtime_services(home, core_bin, port, secret)
+    let action = args[1].clone()
+    if action == "init" {
+        if args.len() != 2 {
+            return cli_err("usage: daili-cli runtime-service init", 2)
+        }
+        reply_to_cli(daili_runtime.init_runtime_services(mut svc))
+    } else if action == "status" {
+        if args.len() != 2 {
+            return cli_err("usage: daili-cli runtime-service status", 2)
+        }
+        reply_to_cli(daili_runtime.controller_status(svc))
+    } else if action == "proxies" {
+        if args.len() != 2 {
+            return cli_err("usage: daili-cli runtime-service proxies", 2)
+        }
+        reply_to_cli(daili_runtime.controller_proxies(svc))
+    } else if action == "select" {
+        if args.len() != 4 {
+            return cli_err("usage: daili-cli runtime-service select <group> <target>", 2)
+        }
+        reply_to_cli(daili_runtime.controller_select_proxy(svc, args[2].clone(), args[3].clone()))
+    } else if action == "reload" {
+        if args.len() != 3 {
+            return cli_err("usage: daili-cli runtime-service reload <config_path>", 2)
+        }
+        reply_to_cli(daili_runtime.controller_reload_config(svc, args[2].clone()))
+    } else if action == "backup" {
+        if args.len() < 7 || args.len() > 8 {
+            return cli_err("usage: daili-cli runtime-service backup <archive.zip> <config_name> <index.json> <created_unix> <config_version> [note]", 2)
+        }
+        let .Some(created_unix) = parse_u64_arg(args[5].clone()) else {
+            return cli_err("runtime-service: invalid created_unix", 2)
+        }
+        let .Some(config_version) = parse_u64_arg(args[6].clone()) else {
+            return cli_err("runtime-service: invalid config_version", 2)
+        }
+        let note = if args.len() == 8 { args[7].clone() } else { "".clone() }
+        reply_to_cli(daili_runtime.create_local_backup(
+            svc,
+            args[2].clone(),
+            args[3].clone(),
+            args[4].clone(),
+            created_unix,
+            config_version,
+            note,
+        ))
+    } else if action == "probe-media" {
+        if args.len() != 2 {
+            return cli_err("usage: daili-cli runtime-service probe-media", 2)
+        }
+        reply_to_cli(daili_runtime.probe_all_media_unlock(svc))
+    } else if action == "prepare-bundle" {
+        if args.len() < 8 || args.len() > 11 {
+            return cli_err("usage: daili-cli runtime-service prepare-bundle <id> <core_version> <rule|global|direct|script> <mixed_port> <controller_port> <checksum_hex> [tun:0|1] [ipv6:0|1] [blocked_ports_csv]", 2)
+        }
+        let .Some(manifest) = parse_bundle_manifest_args(args, 2u64) else {
+            return cli_err("runtime-service: invalid bundle manifest arguments", 2)
+        }
+        let blocked = if args.len() == 11 {
+            let .Some(list) = parse_blocked_ports(args[10].clone()) else {
+                return cli_err("runtime-service: invalid blocked_ports_csv", 2)
+            }
+            list
+        } else {
+            []
+        }
+        let prep = daili_runtime.prepare_runtime_bundle(mut svc, manifest, blocked)
+        if !prep.ok {
+            return cli_err("runtime-service: ${prep.text}", 1)
+        }
+        let status = daili_runtime.runtime_bundle_status(svc.clone())
+        if !status.ok {
+            return cli_err("runtime-service: ${status.text}", 1)
+        }
+        let sink_info = format_sink_summary(svc, daili_logging.LogLevel.Info)
+        cli_ok("${status.text} sink={${sink_info}}\n")
+    } else if action == "bundle-status" {
+        if args.len() == 2 {
+            return reply_to_cli(daili_runtime.runtime_bundle_status(svc))
+        }
+        if args.len() < 8 || args.len() > 10 {
+            return cli_err("usage: daili-cli runtime-service bundle-status [id core_version mode mixed_port controller_port checksum_hex [tun:0|1] [ipv6:0|1]]", 2)
+        }
+        let .Some(manifest) = parse_bundle_manifest_args(args, 2u64) else {
+            return cli_err("runtime-service: invalid bundle manifest arguments", 2)
+        }
+        reply_to_cli(daili_runtime.validate_runtime_bundle_manifest(svc, manifest))
+    } else if action == "core-status" {
+        if args.len() != 2 {
+            return cli_err("usage: daili-cli runtime-service core-status", 2)
+        }
+        let core_reply = daili_runtime.check_core_binary_allowed(svc.clone())
+        let bundle_reply = daili_runtime.runtime_bundle_status(svc.clone())
+        let sink_info = format_sink_summary(svc, daili_logging.LogLevel.Info)
+        let core_state = if core_reply.ok { "ok" } else { "error" }
+        let bundle_state = if bundle_reply.ok { bundle_reply.text } else { "none" }
+        cli_ok("core=${core_state} core_detail=${core_reply.text} bundle=${bundle_state} sink={${sink_info}}\n")
+    } else if action == "cidr-match" {
+        handle_cidr_match(args, 2u64)
+    } else if action == "log-sink" {
+        if args.len() > 3 {
+            return cli_err("usage: daili-cli runtime-service log-sink [trace|debug|info|warn|error|off]", 2)
+        }
+        let level = if args.len() == 3 {
+            let .Some(lvl) = parse_log_level_arg(args[2].clone()) else {
+                return cli_err("runtime-service: invalid log level", 2)
+            }
+            lvl
+        } else {
+            svc.log_level
+        }
+        cli_ok("${format_sink_summary(svc, level)}\n")
+    } else if action == "task-step" {
+        handle_task_step(args)
+    } else if action == "timer-check" {
+        handle_timer_check(args)
+    } else if action == "signal-check" {
+        handle_signal_check(args)
+    } else if action == "profile-sync" {
+        handle_profile_sync(args)
+    } else if action == "sysinfo-check" {
+        handle_sysinfo_check(args)
+    } else if action == "tls12-check" {
+        handle_tls12_check(args)
+    } else {
+        cli_err("runtime-service: unknown action '${action}'", 2)
+    }
+}
+
+pub fn is_extra_command(name: str) -> bool {
+    name == "ipc-serve" || name == "ipc-call" || name == "sub-fetch" || name == "profile-build" || name == "runtime-service"
+}
+
+pub fn run_extra_command(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let cmd = args[0].clone()
     if cmd == "ipc-serve" {
         run_ipc_serve(args)
@@ -402,6 +1613,8 @@ pub fn run_extra_command(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.E
         run_sub_fetch(args)
     } else if cmd == "profile-build" {
         run_profile_build(args)
+    } else if cmd == "runtime-service" {
+        run_runtime_service(args)
     } else {
         cli_err("unknown command '${cmd}'", 2)
     }

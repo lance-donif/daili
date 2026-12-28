@@ -1,0 +1,193 @@
+namespace daili_desktop
+
+// Strong-assertion unit tests for `ui_shell.blood` and IPC request id / size limit upgrades.
+
+test "shell navigates across all 8 DesktopPage variants" {
+    let st = default_app_shell_state()
+    let pages = all_pages()
+    assert pages.len() == 8u64
+
+    let i: u64 = 0u64
+    while i < pages.len() {
+        let p = pages[i]
+        let _ = apply_shell_msg(mut st, .Navigate { page: p })
+        assert st.active_page == p
+        assert page_name(st.active_page) == page_id(p)
+        i += 1u64
+    }
+    assert st.active_page == .Settings
+}
+
+test "nested modal stack preserves underlying draft on push and pop" {
+    let stack = empty_modal_stack()
+    let id1 = push_modal(mut stack, .ProfileEditor, "Edit Config", "mixed-port: 7897", true, false)
+    let id2 = push_modal(mut stack, .DeleteConfirm, "Confirm Delete", "", false, false)
+    assert id1 == 1u64
+    assert id2 == 2u64
+    assert modal_depth(stack.clone()) == 2u64
+
+    let popped = pop_modal(mut stack)
+    assert match popped {
+        .Some(f) => f.id == 2u64 && f.kind == .DeleteConfirm,
+        .None => false,
+    }
+    assert modal_depth(stack.clone()) == 1u64
+
+    let top = top_modal(stack)
+    assert match top {
+        .Some(f) => f.id == 1u64 && f.kind == .ProfileEditor && f.draft == "mixed-port: 7897" && f.dirty,
+        .None => false,
+    }
+}
+
+test "escape exits hotkey listening before popping recorder modal" {
+    let stack = empty_modal_stack()
+    let _ = push_modal(mut stack, .HotkeyRecorder, "Toggle Proxy", "Ctrl+Alt+D", false, true)
+    let first = consume_escape(mut stack)
+    assert first == .StoppedHotkeyListening
+    assert modal_depth(stack.clone()) == 1u64
+    assert match top_modal(stack.clone()) {
+        .Some(f) => f.kind == .HotkeyRecorder && !f.listening,
+        .None => false,
+    }
+
+    let second = consume_escape(mut stack)
+    assert second == .PoppedModal
+    assert modal_depth(stack) == 0u64
+}
+
+test "escape on dirty profile editor pushes discard confirm and keeps draft" {
+    let stack = empty_modal_stack()
+    let _ = push_modal(mut stack, .ProfileEditor, "YAML Editor", "mode: global", true, false)
+    let outcome = consume_escape(mut stack)
+    assert outcome == .PromptedDiscardConfirm
+    assert modal_depth(stack.clone()) == 2u64
+    assert match top_modal(stack.clone()) {
+        .Some(f) => f.kind == .DiscardConfirm,
+        .None => false,
+    }
+
+    // Popping the confirm dialog reveals the intact dirty editor draft.
+    let back = consume_escape(mut stack)
+    assert back == .PoppedModal
+    assert modal_depth(stack.clone()) == 1u64
+    assert match top_modal(stack) {
+        .Some(f) => f.kind == .ProfileEditor && f.draft == "mode: global" && f.dirty,
+        .None => false,
+    }
+}
+
+test "escape on plain dialog pops directly and empty stack is ignored" {
+    let st = default_app_shell_state()
+    assert apply_shell_msg(mut st, .PressEscape) == .Ignored
+    let _ = apply_shell_msg(mut st, .PushModal {
+        kind: .GenericDialog,
+        title: "About",
+        draft: "",
+        dirty: false,
+        listening: false,
+    })
+    assert modal_depth(st.modal_stack.clone()) == 1u64
+    assert apply_shell_msg(mut st, .PressEscape) == .PoppedModal
+    assert modal_depth(st.modal_stack.clone()) == 0u64
+}
+
+test "shell and ipc request id counters increment monotonically" {
+    let st = default_app_shell_state()
+    assert alloc_shell_req_id(mut st) == 1u64
+    assert alloc_shell_req_id(mut st) == 2u64
+    let _ = apply_shell_msg(mut st, .BeginRequest)
+    assert st.next_req_id == 4u64
+    assert st.request_state is .Loading
+
+    let counter = new_rpc_id_counter(10u64)
+    let r1 = next_rpc_id(mut counter)
+    let r2 = next_rpc_id(mut counter)
+    assert r1 == 10u64
+    assert r2 == 11u64
+    let req = build_rpc_request_with_id(r2, "get_proxies", "tok-11", "")
+    assert req.contains("\"id\":11")
+    assert req.contains("\"method\":\"get_proxies\"")
+}
+
+test "UiCapabilities honestly gates unavailable IPC pages" {
+    let caps = UiCapabilities {
+        windows_shell_available: false,
+        core_lifecycle_ipc_ready: false,
+        proxy_delay_ipc_ready: false,
+        proxy_chain_ipc_ready: false,
+        connections_ipc_ready: false,
+        rules_ipc_ready: false,
+        traffic_ipc_ready: false,
+    }
+    assert page_is_available(caps, .Home)
+    assert page_is_available(caps, .Proxies)
+    assert !page_is_available(caps, .Connections)
+    assert !page_is_available(caps, .Rules)
+    assert !page_is_available(caps, .Tests)
+
+    let st = default_app_shell_state()
+    let _ = apply_shell_msg(mut st, .SetCapabilities { caps: caps })
+    let _ = apply_shell_msg(mut st, .Navigate { page: .Connections })
+    assert match st.request_state {
+        .Unavailable { reason } => reason.contains("connections"),
+        _ => false,
+    }
+}
+
+test "request state transitions cover ready, error, timeout, cancelled, and unavailable" {
+    let st = default_app_shell_state()
+    assert st.request_state is .Idle
+
+    let _ = apply_shell_msg(mut st, .BeginRequest)
+    assert st.request_state is .Loading
+
+    let _ = apply_shell_msg(mut st, .CompleteRequest { summary: "ok 3 nodes" })
+    assert match st.request_state {
+        .Ready { summary } => summary == "ok 3 nodes",
+        _ => false,
+    }
+
+    let _ = apply_shell_msg(mut st, .FailRequest { code: -32601i64, detail: "method not found" })
+    assert match st.request_state {
+        .Error { code, detail } => code == -32601i64 && detail == "method not found",
+        _ => false,
+    }
+
+    let _ = apply_shell_msg(mut st, .TimeoutRequest)
+    assert st.request_state is .Timeout
+
+    let _ = apply_shell_msg(mut st, .CancelRequest)
+    assert st.request_state is .Cancelled
+
+    let _ = apply_shell_msg(mut st, .MarkUnavailable { reason: "not implemented" })
+    assert match st.request_state {
+        .Unavailable { reason } => reason == "not implemented",
+        _ => false,
+    }
+}
+
+test "app mode, theme, locale updates and response byte limit guard" {
+    let st = default_app_shell_state()
+    let _ = apply_shell_msg(mut st, .SetAppMode { mode: .Lightweight })
+    assert st.app_mode == .Lightweight
+    let _ = apply_shell_msg(mut st, .SetAppMode { mode: .Quitting })
+    assert st.app_mode == .Quitting
+    let _ = apply_shell_msg(mut st, .SetTheme { theme: .Dark })
+    assert st.theme == .Dark
+    let _ = apply_shell_msg(mut st, .SetLocale { locale: "en_US" })
+    assert st.locale == "en"
+
+    // Build an oversized response payload (> IPC_MAX_FRAME_BYTES) and verify rejection.
+    let buf = std.bytes.Bytes.new()
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64 bytes
+    let i: u64 = 0u64
+    while i < 1025u64 {
+        buf.push_str(chunk)
+        i += 1u64
+    }
+    let big = buf.to_str() catch { std.Malformed { .. } => "" }
+    assert big.len() > IPC_MAX_FRAME_BYTES
+    let res = parse_rpc_response(big)
+    assert res is .Err { err: .ResponseTooLarge { .. } }
+}

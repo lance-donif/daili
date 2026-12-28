@@ -1,0 +1,600 @@
+namespace daili_platform_win32
+
+// Win32 native window fallback using only symbols already declared in
+// `platform/win32/package.blood` (user32 + gdi32). Used when `ui` / `ui.app`
+// / `ui.desktop` are absent from `package.lock`.
+
+// Window styles (winuser.h)
+pub const WS_OVERLAPPED: u32 = 0x00000000u32
+pub const WS_CAPTION: u32 = 0x00C00000u32
+pub const WS_SYSMENU: u32 = 0x00080000u32
+pub const WS_THICKFRAME: u32 = 0x00040000u32
+pub const WS_MINIMIZEBOX: u32 = 0x00020000u32
+pub const WS_MAXIMIZEBOX: u32 = 0x00010000u32
+pub const WS_OVERLAPPEDWINDOW: u32 =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+pub const WS_VISIBLE: u32 = 0x10000000u32
+
+// Window class styles (winuser.h)
+pub const CS_VREDRAW: u32 = 0x0001u32
+pub const CS_HREDRAW: u32 = 0x0002u32
+
+// Window messages (winuser.h); WM_DESTROY, WM_CLOSE, WM_QUIT live in platform_hooks.blood
+pub const WM_SIZE: u32 = 0x0005u32
+pub const WM_PAINT: u32 = 0x000Fu32
+
+// Standard icon / cursor resource IDs (winuser.h)
+pub const IDI_APPLICATION: u64 = 32512u64
+pub const IDC_ARROW: u64 = 32512u64
+
+// ShowWindow commands
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOW: i32 = 5i32
+
+// CW_USEDEFAULT
+pub const CW_USEDEFAULT: i32 = -2147483648i32
+
+// Default DrawText flags and GDI constants
+pub const DT_LEFT: u32 = 0x0000u32
+pub const DT_WORDBREAK: u32 = 0x0010u32
+pub const DT_SINGLELINE: u32 = 0x0020u32
+pub const DT_NOCLIP: u32 = 0x0100u32
+pub const DT_END_ELLIPSIS: u32 = 0x8000u32
+pub const TRANSPARENT_BK: i32 = 1i32
+pub const FW_NORMAL: i32 = 400i32
+pub const FW_SEMIBOLD: i32 = 600i32
+pub const DEFAULT_CHARSET: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum Win32WindowError {
+    UnsupportedOs
+    InvalidUtf8
+    InvalidName
+    InvalidWndProc
+    ClassRegisterFailed
+    WindowCreateFailed
+    PaintFailed
+    MessageLoopFailed
+}
+
+@derive(Copy, Eq, Show)
+pub struct GdiPaintTheme {
+    pub bg_color: u32
+    pub fg_color: u32
+    pub accent_color: u32
+    pub muted_color: u32
+}
+
+pub fn rgb_colorref(r: u8, g: u8, b: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32)
+}
+
+pub fn default_paint_theme(dark: bool) -> GdiPaintTheme {
+    if dark {
+        GdiPaintTheme {
+            bg_color: rgb_colorref(24u8, 24u8, 27u8),
+            fg_color: rgb_colorref(244u8, 244u8, 245u8),
+            accent_color: rgb_colorref(59u8, 130u8, 246u8),
+            muted_color: rgb_colorref(161u8, 161u8, 170u8),
+        }
+    } else {
+        GdiPaintTheme {
+            bg_color: rgb_colorref(255u8, 255u8, 255u8),
+            fg_color: rgb_colorref(24u8, 24u8, 27u8),
+            accent_color: rgb_colorref(37u8, 99u8, 235u8),
+            muted_color: rgb_colorref(113u8, 113u8, 122u8),
+        }
+    }
+}
+
+// Windows x64 LLP64 structs
+@repr(C) @derive(Copy)
+pub struct WinRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinPaintStruct {
+    pub hdc: u64
+    pub f_erase: i32
+    pub rc_paint: WinRect
+    pub f_restore: i32
+    pub f_inc_update: i32
+    pub rgb_reserved: [u8; 32]
+}
+
+@repr(C) @derive(Copy)
+pub struct WinClassExW {
+    pub cb_size: u32
+    pub style: u32
+    pub lpfn_wnd_proc: u64
+    pub cb_cls_extra: i32
+    pub cb_wnd_extra: i32
+    pub h_instance: u64
+    pub h_icon: u64
+    pub h_cursor: u64
+    pub hbr_background: u64
+    pub lpsz_menu_name: u64
+    pub lpsz_class_name: u64
+    pub h_icon_sm: u64
+}
+
+@derive(Eq, Show)
+pub struct WindowSpec {
+    pub class_name: str
+    pub title: str
+    pub width: i32
+    pub height: i32
+    pub style: u32
+}
+
+pub fn empty_win_rect() -> WinRect {
+    WinRect {
+        left: 0i32,
+        top: 0i32,
+        right: 0i32,
+        bottom: 0i32,
+    }
+}
+
+pub fn inset_rect(r: WinRect, pad_x: i32, pad_y: i32) -> WinRect {
+    let left = r.left + pad_x
+    let top = r.top + pad_y
+    let right = if r.right - pad_x > left { r.right - pad_x } else { left }
+    let bottom = if r.bottom - pad_y > top { r.bottom - pad_y } else { top }
+    WinRect {
+        left: left,
+        top: top,
+        right: right,
+        bottom: bottom,
+    }
+}
+
+pub fn empty_paint_struct() -> WinPaintStruct {
+    WinPaintStruct {
+        hdc: 0u64,
+        f_erase: 0i32,
+        rc_paint: empty_win_rect(),
+        f_restore: 0i32,
+        f_inc_update: 0i32,
+        rgb_reserved: [0u8; 32],
+    }
+}
+
+pub fn default_window_spec(title: str) -> WindowSpec {
+    WindowSpec {
+        class_name: "DailiNativeWindowClass",
+        title: title.clone(),
+        width: 960i32,
+        height: 640i32,
+        style: WS_OVERLAPPEDWINDOW,
+    }
+}
+
+pub fn clamp_window_dim(value: i32, min_v: i32, max_v: i32) -> i32 {
+    if value < min_v {
+        return min_v
+    }
+    if value > max_v {
+        return max_v
+    }
+    value
+}
+
+pub fn normalize_window_spec(spec: WindowSpec) -> WindowSpec {
+    WindowSpec {
+        class_name: if spec.class_name.trim().is_empty() { "DailiNativeWindowClass" } else { spec.class_name.clone() },
+        title: if spec.title.trim().is_empty() { "Daili Desktop" } else { spec.title.clone() },
+        width: clamp_window_dim(spec.width, 320i32, 3840i32),
+        height: clamp_window_dim(spec.height, 240i32, 2160i32),
+        style: if spec.style == 0u32 { WS_OVERLAPPEDWINDOW } else { spec.style },
+    }
+}
+
+pub fn empty_window_class_ex() -> WinClassExW {
+    WinClassExW {
+        cb_size: std.mem.size_of<WinClassExW>().to_u32(),
+        style: 0u32,
+        lpfn_wnd_proc: 0u64,
+        cb_cls_extra: 0i32,
+        cb_wnd_extra: 0i32,
+        h_instance: 0u64,
+        h_icon: 0u64,
+        h_cursor: 0u64,
+        hbr_background: 0u64,
+        lpsz_menu_name: 0u64,
+        lpsz_class_name: 0u64,
+        h_icon_sm: 0u64,
+    }
+}
+
+priv fn map_encode_error(err: Win32Error) -> Win32WindowError {
+    match err {
+        Win32Error.UnsupportedOs => Win32WindowError.UnsupportedOs
+        Win32Error.InvalidUtf8 => Win32WindowError.InvalidUtf8
+        Win32Error.InvalidName => Win32WindowError.InvalidName
+        Win32Error.InvalidPort { .. } => Win32WindowError.InvalidName
+        Win32Error.RegistryFailed { .. } => Win32WindowError.InvalidName
+        Win32Error.WinInetFailed => Win32WindowError.InvalidName
+        Win32Error.TrayFailed => Win32WindowError.InvalidName
+        Win32Error.HotKeyFailed => Win32WindowError.InvalidName
+        Win32Error.ServiceFailed { .. } => Win32WindowError.InvalidName
+        Win32Error.ElevationFailed { .. } => Win32WindowError.InvalidName
+        Win32Error.TokenFailed { .. } => Win32WindowError.InvalidName
+        Win32Error.AlreadyRunning => Win32WindowError.InvalidName
+        Win32Error.MutexFailed { .. } => Win32WindowError.InvalidName
+    }
+}
+
+// Foreign service boundaries restricted to symbols already declared in package.blood.
+extern service Win32Window {
+    fn register_class_ex_w(lpwcx: WinClassExW) -> u16 = "RegisterClassExW"
+    fn unregister_class_w(@ptr class_name: [u16], h_instance: u64) -> i32 = "UnregisterClassW"
+    fn def_window_proc_w(hwnd: u64, msg: u32, w_param: u64, l_param: i64) -> i64 = "DefWindowProcW"
+    fn load_icon_w(h_instance: u64, lp_icon_name: u64) -> u64 = "LoadIconW"
+    fn load_cursor_w(h_instance: u64, lp_cursor_name: u64) -> u64 = "LoadCursorW"
+    fn get_client_rect(hwnd: u64, mut lp_rect: WinRect) -> i32 = "GetClientRect"
+    fn create_window_ex(
+        ex_style: u32,
+        @ptr class_name: [u16],
+        @ptr window_name: [u16],
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn show_window(hwnd: u64, cmd_show: i32) -> i32 = "ShowWindow"
+    fn update_window(hwnd: u64) -> i32 = "UpdateWindow"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn post_quit_message(exit_code: i32) = "PostQuitMessage"
+    fn invalidate_rect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn set_timer(hwnd: u64, id_event: u64, elapse_ms: u32, timer_func: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id_event: u64) -> i32 = "KillTimer"
+}
+
+extern service Win32Gdi {
+    fn begin_paint(hwnd: u64, mut lp_paint: WinPaintStruct) -> u64 = "BeginPaint"
+    fn end_paint(hwnd: u64, lp_paint: WinPaintStruct) -> i32 = "EndPaint"
+    fn fill_rect(hdc: u64, lp_rect: WinRect, hbr: u64) -> i32 = "FillRect"
+    fn draw_text_w(
+        hdc: u64,
+        @ptr lpch_text: [u16],
+        cch_text: i32,
+        mut lprc: WinRect,
+        format: u32,
+    ) -> i32 = "DrawTextW"
+    fn create_solid_brush(color: u32) -> u64 = "CreateSolidBrush"
+    fn create_font_w(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        @ptr psz_face_name: [u16],
+    ) -> u64 = "CreateFontW"
+    fn select_object(hdc: u64, h: u64) -> u64 = "SelectObject"
+    fn delete_object(ho: u64) -> i32 = "DeleteObject"
+    fn set_bk_mode(hdc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn set_text_color(hdc: u64, color: u32) -> u32 = "SetTextColor"
+}
+
+pub fn create_native_window(spec: WindowSpec) -> u64 needs { Win32Window } {
+    let norm = normalize_window_spec(spec)
+    let cls = encode_utf16_z(norm.class_name) catch {
+        Win32Error.UnsupportedOs => return 0u64,
+        Win32Error.InvalidUtf8 => return 0u64,
+        Win32Error.InvalidName => return 0u64,
+        Win32Error.InvalidPort { .. } => return 0u64,
+        Win32Error.RegistryFailed { .. } => return 0u64,
+        Win32Error.WinInetFailed => return 0u64,
+        Win32Error.TrayFailed => return 0u64,
+        Win32Error.HotKeyFailed => return 0u64,
+        Win32Error.ServiceFailed { .. } => return 0u64,
+        Win32Error.ElevationFailed { .. } => return 0u64,
+        Win32Error.TokenFailed { .. } => return 0u64,
+        Win32Error.AlreadyRunning => return 0u64,
+        Win32Error.MutexFailed { .. } => return 0u64,
+    }
+    let title = encode_utf16_z(norm.title) catch {
+        Win32Error.UnsupportedOs => return 0u64,
+        Win32Error.InvalidUtf8 => return 0u64,
+        Win32Error.InvalidName => return 0u64,
+        Win32Error.InvalidPort { .. } => return 0u64,
+        Win32Error.RegistryFailed { .. } => return 0u64,
+        Win32Error.WinInetFailed => return 0u64,
+        Win32Error.TrayFailed => return 0u64,
+        Win32Error.HotKeyFailed => return 0u64,
+        Win32Error.ServiceFailed { .. } => return 0u64,
+        Win32Error.ElevationFailed { .. } => return 0u64,
+        Win32Error.TokenFailed { .. } => return 0u64,
+        Win32Error.AlreadyRunning => return 0u64,
+        Win32Error.MutexFailed { .. } => return 0u64,
+    }
+    Win32Window.create_window_ex(
+        0u32,
+        cls,
+        title,
+        norm.style,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        norm.width,
+        norm.height,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+}
+
+pub fn show_and_update(hwnd: u64) -> bool needs { Win32Window } {
+    if hwnd == 0u64 {
+        return false
+    }
+    let _ = Win32Window.show_window(hwnd, SW_SHOWNORMAL)
+    Win32Window.update_window(hwnd) != 0i32
+}
+
+pub fn close_native_window(hwnd: u64) -> bool needs { Win32Window } {
+    if hwnd == 0u64 {
+        return false
+    }
+    Win32Window.destroy_window(hwnd) != 0i32
+}
+
+pub fn register_native_class(
+    spec: WindowSpec,
+    wnd_proc: u64,
+    h_instance: u64,
+    bg_color: u32,
+    class_name_ptr: u64,
+) -> u16 needs { Win32Window, Win32Gdi } fails { Win32WindowError } {
+    if !(std.os.target() is .Windows) {
+        fail Win32WindowError.UnsupportedOs
+    }
+    if wnd_proc == 0u64 {
+        fail Win32WindowError.InvalidWndProc
+    }
+    if class_name_ptr == 0u64 {
+        fail Win32WindowError.InvalidName
+    }
+    let norm = normalize_window_spec(spec)
+    let _ = encode_utf16_z(norm.class_name) catch {
+        err => fail map_encode_error(err),
+    }
+    let wc = empty_window_class_ex()
+    wc.style = CS_HREDRAW | CS_VREDRAW
+    wc.lpfn_wnd_proc = wnd_proc
+    wc.h_instance = h_instance
+    wc.h_icon = Win32Window.load_icon_w(0u64, IDI_APPLICATION)
+    wc.h_cursor = Win32Window.load_cursor_w(0u64, IDC_ARROW)
+    wc.hbr_background = Win32Gdi.create_solid_brush(bg_color)
+    wc.lpsz_class_name = class_name_ptr
+    let atom = Win32Window.register_class_ex_w(wc)
+    if atom == 0u16 {
+        fail Win32WindowError.ClassRegisterFailed
+    }
+    atom
+}
+
+pub fn unregister_native_class(
+    class_name: str,
+    h_instance: u64,
+) -> bool needs { Win32Window } fails { Win32WindowError } {
+    if !(std.os.target() is .Windows) {
+        fail Win32WindowError.UnsupportedOs
+    }
+    let cls_w = encode_utf16_z(class_name) catch {
+        err => fail map_encode_error(err),
+    }
+    Win32Window.unregister_class_w(cls_w, h_instance) != 0i32
+}
+
+pub fn paint_text_frame(
+    hwnd: u64,
+    title: str,
+    body: str,
+    theme: GdiPaintTheme,
+) -> bool needs { Win32Window, Win32Gdi } fails { Win32WindowError } {
+    if !(std.os.target() is .Windows) {
+        fail Win32WindowError.UnsupportedOs
+    }
+    if hwnd == 0u64 {
+        fail Win32WindowError.PaintFailed
+    }
+    let title_w = encode_utf16_z(title) catch {
+        err => fail map_encode_error(err),
+    }
+    let body_w = encode_utf16_z(body) catch {
+        err => fail map_encode_error(err),
+    }
+    let font_face = encode_utf16_z("Segoe UI") catch {
+        err => fail map_encode_error(err),
+    }
+    let ps = empty_paint_struct()
+    let hdc = Win32Gdi.begin_paint(hwnd, mut ps)
+    if hdc == 0u64 {
+        fail Win32WindowError.PaintFailed
+    }
+    let rc = empty_win_rect()
+    let _ = Win32Window.get_client_rect(hwnd, mut rc)
+    let brush = Win32Gdi.create_solid_brush(theme.bg_color)
+    if brush != 0u64 {
+        let _ = Win32Gdi.fill_rect(hdc, rc, brush)
+        let _ = Win32Gdi.delete_object(brush)
+    }
+    let _ = Win32Gdi.set_bk_mode(hdc, TRANSPARENT_BK)
+    let font = Win32Gdi.create_font_w(
+        -18i32,
+        0i32,
+        0i32,
+        0i32,
+        FW_SEMIBOLD,
+        0u32,
+        0u32,
+        0u32,
+        DEFAULT_CHARSET,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        font_face,
+    )
+    let prev_font = if font != 0u64 { Win32Gdi.select_object(hdc, font) } else { 0u64 }
+    let _ = Win32Gdi.set_text_color(hdc, theme.accent_color)
+    let title_rc = inset_rect(rc, 24i32, 20i32)
+    title_rc.bottom = title_rc.top + 32i32
+    let _ = Win32Gdi.draw_text_w(hdc, title_w, -1i32, mut title_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS)
+
+    let _ = Win32Gdi.set_text_color(hdc, theme.fg_color)
+    let body_rc = inset_rect(rc, 24i32, 60i32)
+    let _ = Win32Gdi.draw_text_w(hdc, body_w, -1i32, mut body_rc, DT_LEFT | DT_WORDBREAK | DT_NOCLIP)
+
+    if prev_font != 0u64 {
+        let _ = Win32Gdi.select_object(hdc, prev_font)
+    }
+    if font != 0u64 {
+        let _ = Win32Gdi.delete_object(font)
+    }
+    Win32Gdi.end_paint(hwnd, ps) != 0i32
+}
+
+pub fn run_message_loop(hwnd: u64) -> i32 needs { Win32MsgLoopSys } fails { Win32WindowError } {
+    if !(std.os.target() is .Windows) {
+        fail Win32WindowError.UnsupportedOs
+    }
+    if hwnd == 0u64 {
+        fail Win32WindowError.WindowCreateFailed
+    }
+    let msg = empty_win_msg()
+    let exit_code: i32 = 0i32
+    while true {
+        let r = Win32MsgLoopSys.get_message_w(mut msg, 0u64, 0u32, 0u32)
+        if r == 0i32 {
+            exit_code = msg.w_param.to_i32()
+            break
+        }
+        if r < 0i32 {
+            fail Win32WindowError.MessageLoopFailed
+        }
+        let _ = Win32MsgLoopSys.translate_message(msg)
+        let _ = Win32MsgLoopSys.dispatch_message_w(msg)
+    }
+    exit_code
+}
+
+pub fn run_native_window_session(
+    spec: WindowSpec,
+    wnd_proc: u64,
+    class_name_ptr: u64,
+    title: str,
+    body: str,
+    theme: GdiPaintTheme,
+) -> i32 needs { Win32Window, Win32Gdi, Win32MsgLoopSys } fails { Win32WindowError } {
+    if !(std.os.target() is .Windows) {
+        fail Win32WindowError.UnsupportedOs
+    }
+    let norm = normalize_window_spec(spec)
+    let _ = register_native_class(norm.clone(), wnd_proc, 0u64, theme.bg_color, class_name_ptr)?
+    let hwnd = create_native_window(norm.clone())
+    if hwnd == 0u64 {
+        let _ = unregister_native_class(norm.class_name, 0u64) catch {
+            Win32WindowError.UnsupportedOs => false,
+            Win32WindowError.InvalidUtf8 => false,
+            Win32WindowError.InvalidName => false,
+            Win32WindowError.InvalidWndProc => false,
+            Win32WindowError.ClassRegisterFailed => false,
+            Win32WindowError.WindowCreateFailed => false,
+            Win32WindowError.PaintFailed => false,
+            Win32WindowError.MessageLoopFailed => false,
+        }
+        fail Win32WindowError.WindowCreateFailed
+    }
+    let _ = show_and_update(hwnd)
+    let _ = paint_text_frame(hwnd, title, body, theme)?
+    let code = run_message_loop(hwnd)?
+    let _ = close_native_window(hwnd)
+    let _ = unregister_native_class(norm.class_name, 0u64) catch {
+        Win32WindowError.UnsupportedOs => false,
+        Win32WindowError.InvalidUtf8 => false,
+        Win32WindowError.InvalidName => false,
+        Win32WindowError.InvalidWndProc => false,
+        Win32WindowError.ClassRegisterFailed => false,
+        Win32WindowError.WindowCreateFailed => false,
+        Win32WindowError.PaintFailed => false,
+        Win32WindowError.MessageLoopFailed => false,
+    }
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests & PBT
+
+test "window spec normalization clamps dimensions and supplies defaults" {
+    let raw = WindowSpec {
+        class_name: "   ",
+        title: "",
+        width: 100i32,
+        height: 9999i32,
+        style: 0u32,
+    }
+    let norm = normalize_window_spec(raw)
+    assert norm.class_name == "DailiNativeWindowClass"
+    assert norm.title == "Daili Desktop"
+    assert norm.width == 320i32
+    assert norm.height == 2160i32
+    assert norm.style == WS_OVERLAPPEDWINDOW
+}
+
+test "win32 window struct sizes match x64 LLP64 layout" {
+    let wc = empty_window_class_ex()
+    assert wc.cb_size == 80u32
+    assert std.mem.size_of<WinRect>() == 16u64
+    assert std.mem.size_of<WinPoint>() == 8u64
+    assert std.mem.size_of<WinMsg>() == 48u64
+    assert std.mem.size_of<WinPaintStruct>() == 72u64
+}
+
+test "pbt clamp_window_dim always stays within bounds" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw_w = random.pick(10_000u64).to_i32()
+    let clamped = clamp_window_dim(raw_w, 320i32, 3840i32)
+    assert clamped >= 320i32
+    assert clamped <= 3840i32
+}
+
+test "gdi paint theme COLORREF and inset_rect calculations" {
+    assert rgb_colorref(0x11u8, 0x22u8, 0x33u8) == 0x00332211u32
+    let light = default_paint_theme(false)
+    let dark = default_paint_theme(true)
+    assert light.bg_color == rgb_colorref(255u8, 255u8, 255u8)
+    assert dark.bg_color == rgb_colorref(24u8, 24u8, 27u8)
+    assert light.bg_color != dark.bg_color
+
+    let r = WinRect { left: 0i32, top: 0i32, right: 200i32, bottom: 100i32 }
+    let inner = inset_rect(r, 20i32, 10i32)
+    assert inner.left == 20i32
+    assert inner.top == 10i32
+    assert inner.right == 180i32
+    assert inner.bottom == 90i32
+
+    let tiny = WinRect { left: 0i32, top: 0i32, right: 10i32, bottom: 10i32 }
+    let clamped_inner = inset_rect(tiny, 20i32, 20i32)
+    assert clamped_inner.right == clamped_inner.left
+    assert clamped_inner.bottom == clamped_inner.top
+}

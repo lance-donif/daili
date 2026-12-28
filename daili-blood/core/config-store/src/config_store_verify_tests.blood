@@ -1,0 +1,380 @@
+namespace daili_config_store
+
+// Formal bounded model-checking proofs and property-based tests using official Blood `pkg/verify`.
+// Exhaustively explores reachable VergeSettings patch/merge/validation transitions via
+// `verify.spec.explore` and checks pure function laws via `verify.property(seed:, trials:)`.
+
+@derive(Copy, Eq, Show)
+pub enum ConfigModelAct {
+    PatchMixedA
+    PatchMixedB
+    PatchMixedZero
+    PatchMixedOverflow
+    PatchSocksZero
+    PatchSocksA
+    PatchSocksB
+    PatchSocksOverflow
+    PatchHttpZero
+    PatchHttpA
+    PatchHttpC
+    PatchHttpOverflow
+    PatchUnknownKind
+    ToggleGuard
+    ToggleGuardDuration
+    ToggleBlankLang
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ConfigModelState {
+    pub mixed_tag: u64
+    pub socks_tag: u64
+    pub http_tag: u64
+    pub guard_on: bool
+    pub guard_zero: bool
+    pub blank_lang: bool
+}
+
+fn mixed_tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        7897u64
+    } else {
+        7898u64
+    }
+}
+
+fn port_to_mixed_tag(p: u64) -> u64 {
+    if p == 7897u64 {
+        0u64
+    } else {
+        1u64
+    }
+}
+
+fn socks_tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        0u64
+    } else if t == 1u64 {
+        7897u64
+    } else {
+        7898u64
+    }
+}
+
+fn port_to_socks_tag(p: u64) -> u64 {
+    if p == 0u64 {
+        0u64
+    } else if p == 7897u64 {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+fn http_tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        0u64
+    } else if t == 1u64 {
+        7897u64
+    } else {
+        7899u64
+    }
+}
+
+fn port_to_http_tag(p: u64) -> u64 {
+    if p == 0u64 {
+        0u64
+    } else if p == 7897u64 {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+fn model_to_real(s: ConfigModelState) -> VergeSettings {
+    let lang = if s.blank_lang { "   " } else { "en" }
+    let guard_dur = if s.guard_zero { 0u64 } else { 30u64 }
+    VergeSettings {
+        theme: VergeTheme.System,
+        language: lang,
+        enable_tun: false,
+        enable_sys_proxy: false,
+        enable_proxy_guard: s.guard_on,
+        proxy_guard_duration_sec: guard_dur,
+        mixed_port: mixed_tag_to_port(s.mixed_tag),
+        socks_port: socks_tag_to_port(s.socks_tag),
+        http_port: http_tag_to_port(s.http_tag),
+        auto_launch: false,
+        silent_start: false,
+    }
+}
+
+fn real_to_model(st: VergeSettings, blank_lang: bool, guard_zero: bool) -> ConfigModelState {
+    ConfigModelState {
+        mixed_tag: port_to_mixed_tag(st.mixed_port),
+        socks_tag: port_to_socks_tag(st.socks_port),
+        http_tag: port_to_http_tag(st.http_port),
+        guard_on: st.enable_proxy_guard,
+        guard_zero: guard_zero,
+        blank_lang: blank_lang,
+    }
+}
+
+fn has_err_msg(errs: Vec<str>, expected: str) -> bool {
+    for err in errs {
+        if err == expected {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct ConfigStoreModel {}
+
+impl verify.Model<ConfigModelState, ConfigModelAct> for ConfigStoreModel {
+    fn init(_m: Self, mut out: Vec<ConfigModelState>) {
+        // Default VergeSettings (mixed=7897, socks=7898, http=7899, guard=false, dur=30, lang="en")
+        out.push(ConfigModelState {
+            mixed_tag: 0u64,
+            socks_tag: 2u64,
+            http_tag: 2u64,
+            guard_on: false,
+            guard_zero: false,
+            blank_lang: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: ConfigModelState, mut out: Vec<ConfigModelAct>) {
+        out.push(ConfigModelAct.PatchMixedA)
+        out.push(ConfigModelAct.PatchMixedB)
+        out.push(ConfigModelAct.PatchMixedZero)
+        out.push(ConfigModelAct.PatchMixedOverflow)
+        out.push(ConfigModelAct.PatchSocksZero)
+        out.push(ConfigModelAct.PatchSocksA)
+        out.push(ConfigModelAct.PatchSocksB)
+        out.push(ConfigModelAct.PatchSocksOverflow)
+        out.push(ConfigModelAct.PatchHttpZero)
+        out.push(ConfigModelAct.PatchHttpA)
+        out.push(ConfigModelAct.PatchHttpC)
+        out.push(ConfigModelAct.PatchHttpOverflow)
+        out.push(ConfigModelAct.PatchUnknownKind)
+        out.push(ConfigModelAct.ToggleGuard)
+        out.push(ConfigModelAct.ToggleGuardDuration)
+        out.push(ConfigModelAct.ToggleBlankLang)
+    }
+
+    fn step(_m: Self, s: ConfigModelState, a: ConfigModelAct) -> Option<ConfigModelState> {
+        let real = model_to_real(s)
+        match a {
+            ConfigModelAct.PatchMixedA => Option.Some(real_to_model(patch_port(real, "mixed", 7897u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchMixedB => Option.Some(real_to_model(patch_port(real, "mixed", 7898u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchMixedZero => Option.Some(real_to_model(patch_port(real, "mixed", 0u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchMixedOverflow => Option.Some(real_to_model(patch_port(real, "mixed", 70000u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchSocksZero => Option.Some(real_to_model(patch_port(real, "socks", 0u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchSocksA => Option.Some(real_to_model(patch_port(real, "socks", 7897u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchSocksB => Option.Some(real_to_model(patch_port(real, "socks", 7898u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchSocksOverflow => Option.Some(real_to_model(patch_port(real, "socks", 65536u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchHttpZero => Option.Some(real_to_model(patch_port(real, "http", 0u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchHttpA => Option.Some(real_to_model(patch_port(real, "http", 7897u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchHttpC => Option.Some(real_to_model(patch_port(real, "http", 7899u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchHttpOverflow => Option.Some(real_to_model(patch_port(real, "http", 70000u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.PatchUnknownKind => Option.Some(real_to_model(patch_port(real, "bogus", 9000u64), s.blank_lang, s.guard_zero)),
+            ConfigModelAct.ToggleGuard => Option.Some(ConfigModelState {
+                mixed_tag: s.mixed_tag,
+                socks_tag: s.socks_tag,
+                http_tag: s.http_tag,
+                guard_on: !s.guard_on,
+                guard_zero: s.guard_zero,
+                blank_lang: s.blank_lang,
+            }),
+            ConfigModelAct.ToggleGuardDuration => Option.Some(ConfigModelState {
+                mixed_tag: s.mixed_tag,
+                socks_tag: s.socks_tag,
+                http_tag: s.http_tag,
+                guard_on: s.guard_on,
+                guard_zero: !s.guard_zero,
+                blank_lang: s.blank_lang,
+            }),
+            ConfigModelAct.ToggleBlankLang => Option.Some(ConfigModelState {
+                mixed_tag: s.mixed_tag,
+                socks_tag: s.socks_tag,
+                http_tag: s.http_tag,
+                guard_on: s.guard_on,
+                guard_zero: s.guard_zero,
+                blank_lang: !s.blank_lang,
+            }),
+        }
+    }
+
+    fn check(_m: Self, s: ConfigModelState, mut broken: Vec<verify.FailureId>) {
+        let real = model_to_real(s)
+        let errs = validate_verge_settings(real.clone())
+        let collided = has_port_collision(real.clone())
+
+        // Invariant 1: mixed_port is always valid (1..=65535) across all patch transitions.
+        if real.mixed_port < 1u64 || real.mixed_port > 65535u64 {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("mixed_port_out_of_range")))
+        }
+        // Invariant 2: port collision detection matches validation error reporting.
+        if collided != has_err_msg(errs.clone(), "port collision detected") {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("collision_validation_mismatch")))
+        }
+        // Invariant 3: disabling both optional ports eliminates collisions.
+        if real.socks_port == 0u64 && real.http_port == 0u64 && collided {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("disabled_ports_collided")))
+        }
+        // Invariant 4: blank language is always rejected by validate_verge_settings.
+        if s.blank_lang != has_err_msg(errs.clone(), "language must not be empty") {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("blank_lang_validation_mismatch")))
+        }
+        // Invariant 5: enabled proxy guard with zero duration is always rejected.
+        let bad_guard = s.guard_on && s.guard_zero
+        if bad_guard != has_err_msg(errs.clone(), "proxy_guard_duration_sec must be >= 1") {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("proxy_guard_validation_mismatch")))
+        }
+        // Invariant 6: clean state passes validation with zero errors.
+        if !s.blank_lang && !bad_guard && !collided && errs.len() != 0u64 {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("clean_state_rejected")))
+        }
+        // Invariant 7: invalid patch_port calls are exact no-ops.
+        if patch_port(real.clone(), "mixed", 0u64) != real
+            || patch_port(real.clone(), "mixed", 70000u64) != real
+            || patch_port(real.clone(), "socks", 65536u64) != real
+            || patch_port(real.clone(), "http", 70000u64) != real
+            || patch_port(real.clone(), "bogus", 9000u64) != real
+        {
+            broken.push(verify.FailureId.invariant("config_store", verify.FailureKind.Custom("invalid_patch_mutated_state")))
+        }
+    }
+}
+
+impl verify.Named<ConfigModelAct> for ConfigStoreModel {
+    fn action_name(_m: Self, a: ConfigModelAct) -> str {
+        match a {
+            ConfigModelAct.PatchMixedA => "PatchMixedA"
+            ConfigModelAct.PatchMixedB => "PatchMixedB"
+            ConfigModelAct.PatchMixedZero => "PatchMixedZero"
+            ConfigModelAct.PatchMixedOverflow => "PatchMixedOverflow"
+            ConfigModelAct.PatchSocksZero => "PatchSocksZero"
+            ConfigModelAct.PatchSocksA => "PatchSocksA"
+            ConfigModelAct.PatchSocksB => "PatchSocksB"
+            ConfigModelAct.PatchSocksOverflow => "PatchSocksOverflow"
+            ConfigModelAct.PatchHttpZero => "PatchHttpZero"
+            ConfigModelAct.PatchHttpA => "PatchHttpA"
+            ConfigModelAct.PatchHttpC => "PatchHttpC"
+            ConfigModelAct.PatchHttpOverflow => "PatchHttpOverflow"
+            ConfigModelAct.PatchUnknownKind => "PatchUnknownKind"
+            ConfigModelAct.ToggleGuard => "ToggleGuard"
+            ConfigModelAct.ToggleGuardDuration => "ToggleGuardDuration"
+            ConfigModelAct.ToggleBlankLang => "ToggleBlankLang"
+        }
+    }
+}
+
+test "verify: ConfigStoreModel exhaustively proves patch and validation invariants" {
+    let sp = verify.spec<ConfigStoreModel, ConfigModelState, ConfigModelAct>(ConfigStoreModel {})
+    let explored = sp.explore(.{ name: "config_store_patch_validation" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: patch_port preserves validity for distinct ports and rejects out-of-range" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let raw_m = t.draw<u64>()
+        let raw_bad = t.draw<u64>()
+        let m: u64 = (raw_m % 65533u64) + 1u64
+        let bad: u64 = 65536u64 + (raw_bad % 10000u64)
+        let base = default_verge_settings()
+        let valid = patch_port(patch_port(patch_port(base.clone(), "mixed", m), "socks", m + 1u64), "http", m + 2u64)
+        let distinct_ok = !has_port_collision(valid.clone()) && validate_verge_settings(valid.clone()).len() == 0u64
+        let bad_rejected = patch_port(valid.clone(), "mixed", bad) == valid
+            && patch_port(valid.clone(), "socks", bad) == valid
+            && patch_port(valid.clone(), "http", bad) == valid
+            && patch_port(valid.clone(), "mixed", 0u64) == valid
+        distinct_ok && bad_rejected
+    }
+}
+
+test "verify: disabling colliding optional port clears collision" {
+    verify.property(seed: 2025, trials: 200) { mut t =>
+        let raw_p = t.draw<u64>()
+        let p: u64 = (raw_p % 65535u64) + 1u64
+        let base = default_verge_settings()
+        let coll = patch_port(patch_port(patch_port(base, "mixed", p), "socks", p), "http", 0u64)
+        let had_collision = has_port_collision(coll.clone()) && validate_verge_settings(coll.clone()).len() == 1u64
+        let cleared = patch_port(coll, "socks", 0u64)
+        let now_clear = !has_port_collision(cleared.clone()) && validate_verge_settings(cleared).len() == 0u64
+        had_collision && now_clear
+    }
+}
+
+test "verify: render and parse yaml roundtrip preserves valid VergeSettings" {
+    verify.property(seed: 4242, trials: 150) { mut t =>
+        let raw_m = t.draw<u64>()
+        let raw_s = t.draw<u64>()
+        let raw_h = t.draw<u64>()
+        let raw_dur = t.draw<u64>()
+        let raw_theme = t.draw<u64>()
+        let raw_flags = t.draw<u64>()
+        let theme = if raw_theme % 3u64 == 0u64 {
+            VergeTheme.System
+        } else if raw_theme % 3u64 == 1u64 {
+            VergeTheme.Light
+        } else {
+            VergeTheme.Dark
+        }
+        let s = VergeSettings {
+            theme: theme,
+            language: "en",
+            enable_tun: (raw_flags % 2u64) == 1u64,
+            enable_sys_proxy: ((raw_flags / 2u64) % 2u64) == 1u64,
+            enable_proxy_guard: ((raw_flags / 4u64) % 2u64) == 1u64,
+            proxy_guard_duration_sec: 1u64 + (raw_dur % 120u64),
+            mixed_port: 1000u64 + (raw_m % 20000u64),
+            socks_port: 22000u64 + (raw_s % 20000u64),
+            http_port: 43000u64 + (raw_h % 20000u64),
+            auto_launch: ((raw_flags / 8u64) % 2u64) == 1u64,
+            silent_start: ((raw_flags / 16u64) % 2u64) == 1u64,
+        }
+        let rendered = render_verge_settings_yaml(s.clone())
+        let yaml_ok = is_valid_yaml(rendered.clone())
+        let parsed = parse_verge_settings_yaml(rendered.clone()) catch {
+            _ => return false
+        }
+        let checked_ok = match checked_settings(rendered) {
+            Option.Some(cs) => cs == s
+            Option.None => false
+        }
+        yaml_ok && parsed == s && checked_ok
+    }
+}
+
+test "verify: checked_settings rejects port collisions and blank language" {
+    verify.property(seed: 9001, trials: 150) { mut t =>
+        let raw_p = t.draw<u64>()
+        let p: u64 = (raw_p % 65535u64) + 1u64
+        let base = default_verge_settings()
+        let coll = patch_port(patch_port(patch_port(base.clone(), "mixed", p), "socks", p), "http", 0u64)
+        let coll_rejected = match checked_settings(render_verge_settings_yaml(coll)) {
+            Option.None => true
+            Option.Some(_) => false
+        }
+        let blank = VergeSettings {
+            theme: base.theme,
+            language: "   ",
+            enable_tun: base.enable_tun,
+            enable_sys_proxy: base.enable_sys_proxy,
+            enable_proxy_guard: base.enable_proxy_guard,
+            proxy_guard_duration_sec: base.proxy_guard_duration_sec,
+            mixed_port: base.mixed_port,
+            socks_port: base.socks_port,
+            http_port: base.http_port,
+            auto_launch: base.auto_launch,
+            silent_start: base.silent_start,
+        }
+        let blank_rejected = match checked_settings(render_verge_settings_yaml(blank)) {
+            Option.None => true
+            Option.Some(_) => false
+        }
+        coll_rejected && blank_rejected
+    }
+}

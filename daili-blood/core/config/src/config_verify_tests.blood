@@ -1,0 +1,391 @@
+namespace daili_config
+
+// Formal bounded model-checking and property-based proofs for `daili_config`
+// using official Blood `pkg/verify`.
+// Exhaustively explores reachable DraftState validation/port/mode/rollback
+// transitions via `verify.spec.explore` and checks pure function properties
+// over `init_draft`, `apply_revision`, `apply_raw_json`, `rollback`, and
+// `has_forbidden_legacy_field`.
+
+@derive(Copy, Eq, Show)
+pub enum ConfigModelAct {
+    ApplyRuleValid
+    ApplyGlobalValid
+    ApplyDirectValid
+    ApplyInvalidPortZero
+    ApplyInvalidPortHigh
+    ApplyAllowInsecure
+    ApplyEmptyJson
+    Rollback
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ConfigModelState {
+    pub active_port_tag: u64
+    pub active_mode_tag: u64
+    pub has_prev: bool
+    pub prev_port_tag: u64
+    pub prev_mode_tag: u64
+    pub revisions: u64
+    pub rollbacks: u64
+}
+
+fn tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        7890u64
+    } else {
+        17890u64
+    }
+}
+
+fn port_to_tag(p: u64) -> u64 {
+    if p == 7890u64 {
+        0u64
+    } else {
+        1u64
+    }
+}
+
+fn tag_to_mode(t: u64) -> daili_types.ProxyMode {
+    if t == 0u64 {
+        daili_types.ProxyMode.Rule
+    } else if t == 1u64 {
+        daili_types.ProxyMode.Global
+    } else {
+        daili_types.ProxyMode.Direct
+    }
+}
+
+fn mode_to_tag(m: daili_types.ProxyMode) -> u64 {
+    match m {
+        daili_types.ProxyMode.Rule => 0u64
+        daili_types.ProxyMode.Global => 1u64
+        daili_types.ProxyMode.Direct => 2u64
+    }
+}
+
+fn make_cfg(ver: u64, port: u64, mode: daili_types.ProxyMode) -> daili_types.ClientConfig {
+    daili_types.ClientConfig {
+        version: ver,
+        mixed_port: port,
+        mode: mode,
+        dns_mode: daili_types.DnsMode.FakeIp,
+        nodes: [],
+        rules: [],
+    }
+}
+
+fn make_insecure_cfg(ver: u64, port: u64, mode: daili_types.ProxyMode) -> daili_types.ClientConfig {
+    daili_types.ClientConfig {
+        version: ver,
+        mixed_port: port,
+        mode: mode,
+        dns_mode: daili_types.DnsMode.FakeIp,
+        nodes: [daili_types.ProxyNode {
+            name: "bad",
+            protocol: daili_types.ProtocolKind.Vless,
+            server: "127.0.0.1",
+            port: 18443u64,
+            tls: true,
+            pinned_peer_cert_sha256: "",
+            verify_peer_cert_by_name: "localhost",
+            allow_insecure: true,
+        }],
+        rules: [],
+    }
+}
+
+fn fallback_draft() -> DraftState {
+    DraftState {
+        active: make_cfg(0u64, 0u64, daili_types.ProxyMode.Rule),
+        previous: Option.None,
+        revisions_applied: 0u64,
+        rollbacks: 0u64,
+    }
+}
+
+fn model_to_real(s: ConfigModelState) -> DraftState {
+    let active = make_cfg(
+        s.revisions,
+        tag_to_port(s.active_port_tag),
+        tag_to_mode(s.active_mode_tag),
+    )
+    let prev: Option<daili_types.ClientConfig> = if s.has_prev {
+        Option.Some(make_cfg(
+            if s.revisions > 1u64 { s.revisions - 1u64 } else { 1u64 },
+            tag_to_port(s.prev_port_tag),
+            tag_to_mode(s.prev_mode_tag),
+        ))
+    } else {
+        Option.None
+    }
+    DraftState {
+        active: active,
+        previous: prev,
+        revisions_applied: s.revisions,
+        rollbacks: s.rollbacks,
+    }
+}
+
+fn real_to_model(st: DraftState) -> ConfigModelState {
+    let has_prev = match st.previous {
+        Option.Some(_) => true
+        Option.None => false
+    }
+    let prev_port_tag = match st.previous {
+        Option.Some(prev) => port_to_tag(prev.mixed_port)
+        Option.None => 0u64
+    }
+    let prev_mode_tag = match st.previous {
+        Option.Some(prev) => mode_to_tag(prev.mode)
+        Option.None => 0u64
+    }
+    ConfigModelState {
+        active_port_tag: port_to_tag(st.active.mixed_port),
+        active_mode_tag: mode_to_tag(st.active.mode),
+        has_prev: has_prev,
+        prev_port_tag: prev_port_tag,
+        prev_mode_tag: prev_mode_tag,
+        revisions: if st.revisions_applied > 3u64 { 3u64 } else { st.revisions_applied },
+        rollbacks: if st.rollbacks > 2u64 { 2u64 } else { st.rollbacks },
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ConfigModel {}
+
+impl verify.Model<ConfigModelState, ConfigModelAct> for ConfigModel {
+    fn init(_m: Self, mut out: Vec<ConfigModelState>) {
+        let initial_cfg = make_cfg(1u64, 7890u64, daili_types.ProxyMode.Rule)
+        let st = init_draft(initial_cfg) catch {
+            _ => fallback_draft()
+        }
+        out.push(real_to_model(st))
+    }
+
+    fn actions(_m: Self, _s: ConfigModelState, mut out: Vec<ConfigModelAct>) {
+        out.push(ConfigModelAct.ApplyRuleValid)
+        out.push(ConfigModelAct.ApplyGlobalValid)
+        out.push(ConfigModelAct.ApplyDirectValid)
+        out.push(ConfigModelAct.ApplyInvalidPortZero)
+        out.push(ConfigModelAct.ApplyInvalidPortHigh)
+        out.push(ConfigModelAct.ApplyAllowInsecure)
+        out.push(ConfigModelAct.ApplyEmptyJson)
+        out.push(ConfigModelAct.Rollback)
+    }
+
+    fn step(_m: Self, s: ConfigModelState, a: ConfigModelAct) -> Option<ConfigModelState> {
+        let real = model_to_real(s)
+        let next_ver = s.revisions + 1u64
+        match a {
+            ConfigModelAct.ApplyRuleValid => {
+                if s.revisions >= 3u64 {
+                    Option.None
+                } else {
+                    apply_revision(mut real, make_cfg(next_ver, 7890u64, daili_types.ProxyMode.Rule)) catch {
+                        _ => {}
+                    }
+                    Option.Some(real_to_model(real))
+                }
+            }
+            ConfigModelAct.ApplyGlobalValid => {
+                if s.revisions >= 3u64 {
+                    Option.None
+                } else {
+                    apply_revision(mut real, make_cfg(next_ver, 17890u64, daili_types.ProxyMode.Global)) catch {
+                        _ => {}
+                    }
+                    Option.Some(real_to_model(real))
+                }
+            }
+            ConfigModelAct.ApplyDirectValid => {
+                if s.revisions >= 3u64 {
+                    Option.None
+                } else {
+                    apply_revision(mut real, make_cfg(next_ver, 7890u64, daili_types.ProxyMode.Direct)) catch {
+                        _ => {}
+                    }
+                    Option.Some(real_to_model(real))
+                }
+            }
+            ConfigModelAct.ApplyInvalidPortZero => {
+                apply_revision(mut real, make_cfg(next_ver, 0u64, daili_types.ProxyMode.Rule)) catch {
+                    _ => {}
+                }
+                Option.Some(real_to_model(real))
+            }
+            ConfigModelAct.ApplyInvalidPortHigh => {
+                apply_revision(mut real, make_cfg(next_ver, 70000u64, daili_types.ProxyMode.Global)) catch {
+                    _ => {}
+                }
+                Option.Some(real_to_model(real))
+            }
+            ConfigModelAct.ApplyAllowInsecure => {
+                apply_revision(mut real, make_insecure_cfg(next_ver, 17890u64, daili_types.ProxyMode.Direct)) catch {
+                    _ => {}
+                }
+                Option.Some(real_to_model(real))
+            }
+            ConfigModelAct.ApplyEmptyJson => {
+                apply_raw_json(mut real, "   ") catch {
+                    _ => {}
+                }
+                Option.Some(real_to_model(real))
+            }
+            ConfigModelAct.Rollback => {
+                if !s.has_prev || s.rollbacks >= 2u64 {
+                    Option.None
+                } else {
+                    let _ok = rollback(mut real)
+                    Option.Some(real_to_model(real))
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ConfigModelState, mut broken: Vec<verify.FailureId>) {
+        let real = model_to_real(s)
+        if real.active.mixed_port == 0u64 || real.active.mixed_port > 65535u64 {
+            broken.push(verify.FailureId.invariant("config", verify.FailureKind.Custom("active_port_out_of_bounds")))
+        }
+        if real.revisions_applied < 1u64 {
+            broken.push(verify.FailureId.invariant("config", verify.FailureKind.Custom("revisions_below_one")))
+        }
+        if !s.has_prev && (s.prev_port_tag != 0u64 || s.prev_mode_tag != 0u64) {
+            broken.push(verify.FailureId.invariant("config", verify.FailureKind.Custom("non_canonical_empty_prev")))
+        }
+        let mname = daili_types.mode_name(real.active.mode)
+        if mname != "rule" && mname != "global" && mname != "direct" {
+            broken.push(verify.FailureId.invariant("config", verify.FailureKind.Custom("invalid_mode_name")))
+        }
+        match real.previous {
+            Option.Some(prev) => {
+                if prev.mixed_port == 0u64 || prev.mixed_port > 65535u64 {
+                    broken.push(verify.FailureId.invariant("config", verify.FailureKind.Custom("prev_port_out_of_bounds")))
+                }
+            }
+            Option.None => {}
+        }
+    }
+}
+
+impl verify.Named<ConfigModelAct> for ConfigModel {
+    fn action_name(_m: Self, a: ConfigModelAct) -> str {
+        match a {
+            ConfigModelAct.ApplyRuleValid => "ApplyRuleValid"
+            ConfigModelAct.ApplyGlobalValid => "ApplyGlobalValid"
+            ConfigModelAct.ApplyDirectValid => "ApplyDirectValid"
+            ConfigModelAct.ApplyInvalidPortZero => "ApplyInvalidPortZero"
+            ConfigModelAct.ApplyInvalidPortHigh => "ApplyInvalidPortHigh"
+            ConfigModelAct.ApplyAllowInsecure => "ApplyAllowInsecure"
+            ConfigModelAct.ApplyEmptyJson => "ApplyEmptyJson"
+            ConfigModelAct.Rollback => "Rollback"
+        }
+    }
+}
+
+test "verify: ConfigModel exhaustively proves config validation and rollback invariants" {
+    let sp = verify.spec<ConfigModel, ConfigModelState, ConfigModelAct>(ConfigModel {})
+    let explored = sp.explore(.{ name: "config_lifecycle_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: init_draft and apply_revision enforce port bounds and preserve active state on failure" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let p1 = t.draw<u64>()
+        let p2 = t.draw<u64>()
+        let p1_valid = p1 >= 1u64 && p1 <= 65535u64
+        let p2_valid = p2 >= 1u64 && p2 <= 65535u64
+
+        let init_ok = true
+        let st = init_draft(make_cfg(1u64, p1, daili_types.ProxyMode.Rule)) catch {
+            _ => {
+                init_ok = false
+                fallback_draft()
+            }
+        }
+        if init_ok != p1_valid {
+            false
+        } else if !init_ok {
+            true
+        } else {
+            let apply_ok = true
+            apply_revision(mut st, make_cfg(2u64, p2, daili_types.ProxyMode.Global)) catch {
+                _ => {
+                    apply_ok = false
+                }
+            }
+            if apply_ok != p2_valid {
+                false
+            } else if apply_ok {
+                st.active.mixed_port == p2 && st.revisions_applied == 2u64
+            } else {
+                st.active.mixed_port == p1 && st.revisions_applied == 1u64
+            }
+        }
+    }
+}
+
+test "verify: rollback is single-step inverse of apply_revision" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let v1 = t.draw<u64>()
+        let v2 = t.draw<u64>()
+        let p1 = (t.draw<u64>() % 65535u64) + 1u64
+        let p2 = (t.draw<u64>() % 65535u64) + 1u64
+        let m1 = tag_to_mode(t.draw<u64>() % 3u64)
+        let m2 = tag_to_mode(t.draw<u64>() % 3u64)
+
+        let init_ok = true
+        let st = init_draft(make_cfg(v1, p1, m1)) catch {
+            _ => {
+                init_ok = false
+                fallback_draft()
+            }
+        }
+        if !init_ok {
+            false
+        } else {
+            let apply_ok = true
+            apply_revision(mut st, make_cfg(v2, p2, m2)) catch {
+                _ => {
+                    apply_ok = false
+                }
+            }
+            if !apply_ok {
+                false
+            } else {
+                let first_rb = rollback(mut st)
+                let restored = st.active.version == v1 && st.active.mixed_port == p1 && st.active.mode == m1
+                let second_rb = rollback(mut st)
+                first_rb && restored && st.rollbacks == 1u64 && !second_rb
+            }
+        }
+    }
+}
+
+test "verify: has_forbidden_legacy_field detects all allowInsecure variants and ignores safe configs" {
+    verify.property(seed: 9001, trials: 200) { mut t =>
+        let idx = t.draw<u64>() % 9u64
+        let bad = if idx == 0u64 {
+            "allowInsecure: true"
+        } else if idx == 1u64 {
+            "{\"allowInsecure\":true}"
+        } else if idx == 2u64 {
+            "{\"allowInsecure\": true}"
+        } else if idx == 3u64 {
+            "allowinsecure: true"
+        } else if idx == 4u64 {
+            "{\"allowinsecure\":true}"
+        } else if idx == 5u64 {
+            "{\"allowinsecure\": true}"
+        } else if idx == 6u64 {
+            "allow_insecure: true"
+        } else if idx == 7u64 {
+            "{\"allow_insecure\":true}"
+        } else {
+            "{\"allow_insecure\": true}"
+        }
+        let safe = "{\"mixed_port\": 7890, \"mode\": \"rule\", \"pinnedPeerCertSha256\": \"abc\"}"
+        has_forbidden_legacy_field(bad) && !has_forbidden_legacy_field(safe)
+    }
+}

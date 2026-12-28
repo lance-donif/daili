@@ -1,0 +1,276 @@
+namespace daili_observability
+
+// Formal bounded model-checking proofs and property-based tests using official Blood `pkg/verify`.
+// Exhaustively explores reachable observability rate-budget, log-level, and rotation state transitions
+// via `verify.spec.explore` and asserts invariants over pure functions in `src/observability.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum ObsModelAct {
+    EmitDebug
+    EmitInfo
+    EmitWarn
+    EmitError
+    RefillSmall
+    RefillFull
+    Rotate
+    RaiseMinLevel
+    LowerMinLevel
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ObsModelState {
+    pub capacity: u64
+    pub remaining: u64
+    pub min_level_tag: u64
+    pub current_bytes: u64
+    pub max_bytes: u64
+}
+
+fn level_to_tag(level: LogLevel) -> u64 {
+    match level {
+        LogLevel.Debug => 0u64
+        LogLevel.Info => 1u64
+        LogLevel.Warn => 2u64
+        LogLevel.Error => 3u64
+    }
+}
+
+fn tag_to_level(t: u64) -> LogLevel {
+    if t == 0u64 {
+        LogLevel.Debug
+    } else if t == 1u64 {
+        LogLevel.Info
+    } else if t == 2u64 {
+        LogLevel.Warn
+    } else {
+        LogLevel.Error
+    }
+}
+
+fn step_emit(s: ObsModelState, level: LogLevel, cost: u64, bytes: u64) -> Option<ObsModelState> {
+    if should_rotate(s.current_bytes, s.max_bytes) {
+        return Option.None
+    }
+    let min_lvl = tag_to_level(s.min_level_tag)
+    if !should_log(min_lvl, level) {
+        return Option.None
+    }
+    let budget = RateBudget {
+        capacity: s.capacity,
+        remaining: s.remaining,
+    }
+    if !try_consume(mut budget, cost) {
+        return Option.None
+    }
+    Option.Some(ObsModelState {
+        capacity: budget.capacity,
+        remaining: budget.remaining,
+        min_level_tag: s.min_level_tag,
+        current_bytes: s.current_bytes + bytes,
+        max_bytes: s.max_bytes,
+    })
+}
+
+@derive(Copy, Eq)
+pub struct ObservabilityModel {}
+
+impl verify.Model<ObsModelState, ObsModelAct> for ObservabilityModel {
+    fn init(_m: Self, mut out: Vec<ObsModelState>) {
+        out.push(ObsModelState {
+            capacity: 4u64,
+            remaining: 4u64,
+            min_level_tag: 1u64,
+            current_bytes: 0u64,
+            max_bytes: 4u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: ObsModelState, mut out: Vec<ObsModelAct>) {
+        out.push(ObsModelAct.EmitDebug)
+        out.push(ObsModelAct.EmitInfo)
+        out.push(ObsModelAct.EmitWarn)
+        out.push(ObsModelAct.EmitError)
+        out.push(ObsModelAct.RefillSmall)
+        out.push(ObsModelAct.RefillFull)
+        out.push(ObsModelAct.Rotate)
+        out.push(ObsModelAct.RaiseMinLevel)
+        out.push(ObsModelAct.LowerMinLevel)
+    }
+
+    fn step(_m: Self, s: ObsModelState, a: ObsModelAct) -> Option<ObsModelState> {
+        match a {
+            ObsModelAct.EmitDebug => step_emit(s, LogLevel.Debug, 1u64, 1u64),
+            ObsModelAct.EmitInfo => step_emit(s, LogLevel.Info, 1u64, 1u64),
+            ObsModelAct.EmitWarn => step_emit(s, LogLevel.Warn, 1u64, 2u64),
+            ObsModelAct.EmitError => step_emit(s, LogLevel.Error, 2u64, 2u64),
+            ObsModelAct.RefillSmall => {
+                let budget = RateBudget {
+                    capacity: s.capacity,
+                    remaining: s.remaining,
+                }
+                refill(mut budget, 2u64)
+                Option.Some(ObsModelState {
+                    capacity: budget.capacity,
+                    remaining: budget.remaining,
+                    min_level_tag: s.min_level_tag,
+                    current_bytes: s.current_bytes,
+                    max_bytes: s.max_bytes,
+                })
+            }
+            ObsModelAct.RefillFull => {
+                let budget = RateBudget {
+                    capacity: s.capacity,
+                    remaining: s.remaining,
+                }
+                refill(mut budget, 10u64)
+                Option.Some(ObsModelState {
+                    capacity: budget.capacity,
+                    remaining: budget.remaining,
+                    min_level_tag: s.min_level_tag,
+                    current_bytes: s.current_bytes,
+                    max_bytes: s.max_bytes,
+                })
+            }
+            ObsModelAct.Rotate => {
+                if should_rotate(s.current_bytes, s.max_bytes) {
+                    Option.Some(ObsModelState {
+                        capacity: s.capacity,
+                        remaining: s.remaining,
+                        min_level_tag: s.min_level_tag,
+                        current_bytes: 0u64,
+                        max_bytes: s.max_bytes,
+                    })
+                } else {
+                    Option.None
+                }
+            }
+            ObsModelAct.RaiseMinLevel => {
+                if s.min_level_tag < 3u64 {
+                    Option.Some(ObsModelState {
+                        capacity: s.capacity,
+                        remaining: s.remaining,
+                        min_level_tag: s.min_level_tag + 1u64,
+                        current_bytes: s.current_bytes,
+                        max_bytes: s.max_bytes,
+                    })
+                } else {
+                    Option.None
+                }
+            }
+            ObsModelAct.LowerMinLevel => {
+                if s.min_level_tag > 0u64 {
+                    Option.Some(ObsModelState {
+                        capacity: s.capacity,
+                        remaining: s.remaining,
+                        min_level_tag: s.min_level_tag - 1u64,
+                        current_bytes: s.current_bytes,
+                        max_bytes: s.max_bytes,
+                    })
+                } else {
+                    Option.None
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ObsModelState, mut broken: Vec<verify.FailureId>) {
+        if s.remaining > s.capacity {
+            broken.push(verify.FailureId.invariant("observability", verify.FailureKind.Custom("budget_exceeds_capacity")))
+        }
+        if s.min_level_tag > 3u64 {
+            broken.push(verify.FailureId.invariant("observability", verify.FailureKind.Custom("invalid_level_tag")))
+        }
+        let lvl = tag_to_level(s.min_level_tag)
+        if level_rank(lvl) != s.min_level_tag || level_to_tag(lvl) != s.min_level_tag {
+            broken.push(verify.FailureId.invariant("observability", verify.FailureKind.Custom("level_rank_mismatch")))
+        }
+        if !should_log(lvl, LogLevel.Error) {
+            broken.push(verify.FailureId.invariant("observability", verify.FailureKind.Custom("error_log_filtered_out")))
+        }
+        if s.current_bytes > s.max_bytes + 1u64 {
+            broken.push(verify.FailureId.invariant("observability", verify.FailureKind.Custom("bytes_exceed_rotation_bound")))
+        }
+        let expected_rotate = s.max_bytes > 0u64 && s.current_bytes >= s.max_bytes
+        if should_rotate(s.current_bytes, s.max_bytes) != expected_rotate {
+            broken.push(verify.FailureId.invariant("observability", verify.FailureKind.Custom("rotate_predicate_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<ObsModelAct> for ObservabilityModel {
+    fn action_name(_m: Self, a: ObsModelAct) -> str {
+        match a {
+            ObsModelAct.EmitDebug => "EmitDebug"
+            ObsModelAct.EmitInfo => "EmitInfo"
+            ObsModelAct.EmitWarn => "EmitWarn"
+            ObsModelAct.EmitError => "EmitError"
+            ObsModelAct.RefillSmall => "RefillSmall"
+            ObsModelAct.RefillFull => "RefillFull"
+            ObsModelAct.Rotate => "Rotate"
+            ObsModelAct.RaiseMinLevel => "RaiseMinLevel"
+            ObsModelAct.LowerMinLevel => "LowerMinLevel"
+        }
+    }
+}
+
+test "verify: ObservabilityModel exhaustively proves safety invariants" {
+    let sp = verify.spec<ObservabilityModel, ObsModelState, ObsModelAct>(ObservabilityModel {})
+    let explored = sp.explore(.{ name: "observability_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: backoff_delay_ms is zero at attempt 0, capped at max_ms, and monotonic" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let attempt = t.draw<u64>() % 32u64
+        let base_ms = (t.draw<u64>() % 1000u64) + 1u64
+        let max_ms = base_ms + (t.draw<u64>() % 100000u64)
+        let d = backoff_delay_ms(attempt, base_ms, max_ms)
+        let zero_ok = if attempt == 0u64 { d == 0u64 } else { true }
+        let capped_ok = d <= max_ms
+        let next_d = backoff_delay_ms(attempt + 1u64, base_ms, max_ms)
+        let monotonic_ok = next_d >= d
+        zero_ok && capped_ok && monotonic_ok
+    }
+}
+
+test "verify: should_log matches level_rank ordering and respects bounds" {
+    verify.property(seed: 2025, trials: 200) { mut t =>
+        let a_tag = t.draw<u64>() % 4u64
+        let b_tag = t.draw<u64>() % 4u64
+        let a = tag_to_level(a_tag)
+        let b = tag_to_level(b_tag)
+        let reflexive = should_log(a, a)
+        let order_ok = should_log(a, b) == (level_rank(b) >= level_rank(a))
+        let error_always = should_log(a, LogLevel.Error)
+        let debug_all = should_log(LogLevel.Debug, b)
+        reflexive && order_ok && error_always && debug_all
+    }
+}
+
+test "verify: rate budget consume/refill preserve capacity bounds and should_rotate is exact" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let cap = (t.draw<u64>() % 1000u64) + 1u64
+        let rem = t.draw<u64>() % (cap + 1u64)
+        let cost = t.draw<u64>() % (cap + 50u64)
+        let add = t.draw<u64>() % (cap + 500u64)
+
+        let b = RateBudget { capacity: cap, remaining: rem }
+        let ok = try_consume(mut b, cost)
+        let consume_ok = if cost <= rem {
+            ok && b.remaining == rem - cost
+        } else {
+            !ok && b.remaining == rem
+        }
+
+        let before_refill = b.remaining
+        refill(mut b, add)
+        let refill_ok = b.remaining <= cap && b.remaining >= before_refill
+
+        let cur_bytes = t.draw<u64>() % 10000u64
+        let max_bytes = t.draw<u64>() % 10000u64
+        let rot_ok = should_rotate(cur_bytes, max_bytes) == (max_bytes > 0u64 && cur_bytes >= max_bytes)
+        let rot_zero_ok = !should_rotate(cur_bytes, 0u64)
+
+        consume_ok && refill_ok && rot_ok && rot_zero_ok
+    }
+}

@@ -1,0 +1,108 @@
+namespace daili_platform_win32
+
+test "win32 job and io handle validation rejects NULL and INVALID_HANDLE_VALUE" {
+    assert !is_valid_job_handle(0u64)
+    assert !is_valid_job_handle(INVALID_HANDLE_VALUE)
+    assert is_valid_job_handle(1u64)
+    assert is_valid_job_handle(0x1234u64)
+
+    assert !is_valid_io_handle(0u64)
+    assert !is_valid_io_handle(INVALID_HANDLE_VALUE)
+    assert is_valid_io_handle(42u64)
+}
+
+test "win32 pipe name validation enforces prefix, length, and leaf constraints" {
+    assert is_valid_pipe_name(DEFAULT_PIPE_NAME)
+    assert is_valid_pipe_name("\\\\.\\pipe\\daili-ipc")
+    assert !is_valid_pipe_name("")
+    assert !is_valid_pipe_name("\\\\.\\pipe\\")
+    assert !is_valid_pipe_name("daili-core")
+    assert !is_valid_pipe_name("\\\\.\\mail\\daili-core")
+    assert !is_valid_pipe_name("\\\\.\\pipe\\sub\\name")
+    assert !is_valid_pipe_name("\\\\.\\pipe\\bad/name")
+
+    let nul_pipe = std.bytes.of_str("\\\\.\\pipe\\abc")
+    nul_pipe.push_byte(0u8)
+    nul_pipe.push_byte(120u8)
+    assert !is_valid_pipe_name(nul_pipe.to_str()?)
+}
+
+test "win32 pipe instances, buffer length, job class, token, metrics, and find_window validation" {
+    assert is_valid_pipe_instances(1u32)
+    assert is_valid_pipe_instances(PIPE_UNLIMITED_INSTANCES)
+    assert !is_valid_pipe_instances(0u32)
+    assert !is_valid_pipe_instances(256u32)
+
+    assert is_valid_io_buffer_len(1u32)
+    assert is_valid_io_buffer_len(4096u32)
+    assert is_valid_io_buffer_len(MAX_IO_BUFFER_BYTES)
+    assert !is_valid_io_buffer_len(0u32)
+    assert !is_valid_io_buffer_len(MAX_IO_BUFFER_BYTES + 1u32)
+
+    assert is_valid_job_info_class(JOB_OBJECT_EXTENDED_LIMIT_INFORMATION)
+    assert !is_valid_job_info_class(0i32)
+    assert !is_valid_job_info_class(-1i32)
+    assert !is_valid_job_info_class(99i32)
+
+    assert is_valid_token_access(TOKEN_QUERY)
+    assert !is_valid_token_access(0u32)
+    assert is_valid_token_info_class(TOKEN_ELEVATION_CLASS)
+    assert !is_valid_token_info_class(0u32)
+    assert !is_valid_token_info_class(MAX_TOKEN_INFO_CLASS + 1u32)
+
+    assert is_valid_metric_index(SM_CXSCREEN)
+    assert is_valid_metric_index(SM_CYSCREEN)
+    assert is_valid_metric_index(SM_CMONITORS)
+    assert is_valid_metric_index(SM_MAX_KNOWN_INDEX)
+    assert !is_valid_metric_index(-1i32)
+    assert !is_valid_metric_index(SM_MAX_KNOWN_INDEX + 1i32)
+
+    assert is_valid_find_window_query("DailiNativeWindowClass", "")
+    assert is_valid_find_window_query("", "Daili Desktop")
+    assert !is_valid_find_window_query("", "")
+}
+
+test "win32 WinTokenElevation x64 ABI layout" {
+    assert std.mem.size_of<WinTokenElevation>() == 4u64
+    assert std.mem.align_of<WinTokenElevation>() == 4u64
+    let te = WinTokenElevation { token_is_elevated: 0u32 }
+    assert te.token_is_elevated == 0u32
+}
+
+test "pbt pipe name validator always rejects missing prefix and invalid leaf separators" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bad = match random.pick(6) {
+        0 => ""
+        1 => "\\\\.\\pipe\\"
+        2 => "pipe\\daili"
+        3 => "\\\\.\\pipe\\a\\b"
+        4 => "\\\\.\\pipe\\a/b"
+        _ => "C:\\temp\\daili-pipe"
+    }
+    assert !is_valid_pipe_name(bad)
+}
+
+test "pbt metric index validator matches closed range 0..=SM_MAX_KNOWN_INDEX" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let idx: i32 = match random.pick(5) {
+        0 => -1i32 - random.pick(1000).to_i32()
+        1 => 0i32
+        2 => random.pick((SM_MAX_KNOWN_INDEX + 1i32).to_u64()).to_i32()
+        3 => SM_MAX_KNOWN_INDEX
+        _ => SM_MAX_KNOWN_INDEX + 1i32 + random.pick(1000).to_i32()
+    }
+    let expected = idx >= 0i32 && idx <= SM_MAX_KNOWN_INDEX
+    assert is_valid_metric_index(idx) == expected
+}
+
+test "pbt io buffer length validator enforces 1..=MAX_IO_BUFFER_BYTES" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let len: u32 = match random.pick(4) {
+        0 => 0u32
+        1 => 1u32 + random.pick(65536).to_u32()
+        2 => MAX_IO_BUFFER_BYTES
+        _ => MAX_IO_BUFFER_BYTES + 1u32 + random.pick(4096).to_u32()
+    }
+    let expected = len > 0u32 && len <= MAX_IO_BUFFER_BYTES
+    assert is_valid_io_buffer_len(len) == expected
+}

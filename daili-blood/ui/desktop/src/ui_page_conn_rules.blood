@@ -1,0 +1,341 @@
+namespace daili_desktop
+
+// Connections & Rules page views using Blood 0.0.25 `pkg/ui`.
+// Enforces honest capability gating: when IPC readiness flags are false,
+// renders an explicit Unavailable banner without fabricating placeholder rows.
+
+pub fn conn_matches_filter(c: ConnectionSummary, show_closed: bool, query: str) -> bool {
+    if !show_closed && c.closed {
+        return false
+    }
+    let q = query.lower()
+    if q == "" {
+        return true
+    }
+    c.host.lower().contains(q.clone())
+        || c.rule.lower().contains(q.clone())
+        || c.network.lower().contains(q.clone())
+}
+
+pub fn count_active_connections(slice: ConnectionsSlice) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        if !slice.items[i].closed {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn count_closed_connections(slice: ConnectionsSlice) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        if slice.items[i].closed {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn rule_matches_filter(r: RuleSummary, type_filter: str, query: str) -> bool {
+    let tf = type_filter.lower()
+    let q = query.lower()
+    let type_ok = tf == "" || r.rule_type.lower() == tf
+    let query_ok = q == ""
+        || r.payload.lower().contains(q.clone())
+        || r.proxy.lower().contains(q.clone())
+    type_ok && query_ok
+}
+
+pub fn rule_type_filter_options() -> Vec<str> {
+    [
+        "",
+        "DOMAIN",
+        "DOMAIN-SUFFIX",
+        "DOMAIN-KEYWORD",
+        "IP-CIDR",
+        "GEOIP",
+        "MATCH",
+    ]
+}
+
+pub fn rule_filter_key(rule_type: str) -> str {
+    if rule_type == "" { "filter_all" } else { "filter_${rule_type.lower()}" }
+}
+
+pub fn rule_filter_label(rule_type: str) -> str {
+    if rule_type == "" { "All" } else { rule_type.clone() }
+}
+
+pub fn draw_connections_page(
+    slice: ConnectionsSlice,
+    caps: UiCapabilities,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<ConnectionsMsg>,
+) {
+    let page_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(24.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let desc_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08))
+        border: .Some(t.accent.with_alpha(0.35))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let card_title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let row_title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+
+    v.col("connections_page", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: page_st }) { mut v =>
+        v.row("conn_header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("conn_title", "Connections", title_st)
+            if caps.connections_ipc_ready {
+                ui.kit.badge(mut v, "conn_avail", "Available", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "conn_avail", "Unavailable", .Warn, tok)
+            }
+            if caps.connections_ipc_ready && slice.paused {
+                ui.kit.badge(mut v, "conn_paused_badge", "Paused", .Warn, tok)
+            }
+            v.space()
+            if caps.connections_ipc_ready {
+                let active_n = count_active_connections(slice.clone())
+                let closed_n = count_closed_connections(slice.clone())
+                ui.kit.badge(mut v, "conn_stats_badge", "Active ${active_n} / Closed ${closed_n}", .Neutral, tok)
+            }
+        }
+
+        if !caps.connections_ipc_ready {
+            let reason = unavailable_reason_for_page(caps, .Connections)
+            let reason_text = if reason.len() > 0u64 { reason } else { "connections IPC not ready" }
+            v.col("unavailable_banner", ui.Box { w: .Fill, gap: 6.0, style: warn_card_st }) { mut v =>
+                v.row("unavail_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "unavail_tag", "Unavailable", .Danger, tok)
+                    v.text("unavail_title", "Connections IPC not ready", card_title_st)
+                }
+                v.text("unavail_reason", "Reason: ${reason_text}. No synthetic or placeholder connections are shown.", desc_st)
+            }
+            return
+        }
+
+        v.col("conn_controls", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.row("conn_control_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                let pause_lbl = if slice.paused { "Resume" } else { "Pause" }
+                let pause_kind: ui.kit.ButtonKind = if slice.paused { .Primary } else { .Secondary }
+                ui.kit.button(mut v, "btn_toggle_pause", pause_lbl, ui.kit.ButtonStyle { kind: pause_kind, size: .Sm }, tok, .SetPaused { paused: !slice.paused })
+
+                let closed_lbl = if slice.show_closed { "Hide Closed" } else { "Show Closed" }
+                ui.kit.button(mut v, "btn_toggle_closed", closed_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .SetShowClosed { show: !slice.show_closed })
+
+                ui.kit.button(mut v, "btn_close_all", "Close All", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .CloseAll)
+
+                v.space()
+                v.text("conn_totals", "Up ${slice.total_up} B | Down ${slice.total_down} B", meta_st)
+            }
+            if slice.search_query.len() > 0u64 {
+                v.text("conn_search_meta", "Filter: ${slice.search_query.clone()}", meta_st)
+            }
+        }
+
+        v.col("conn_list", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            v.text("conn_list_title", "Active & Recent Connections", card_title_st)
+            let shown: u64 = 0u64
+            let i: u64 = 0u64
+            while i < slice.items.len() {
+                let c = slice.items[i].clone()
+                if conn_matches_filter(c.clone(), slice.show_closed, slice.search_query.clone()) {
+                    let item_key = "conn_row_${i}"
+                    v.row(item_key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                        v.col("conn_info", ui.Box { gap: 2.0 }) { mut v =>
+                            v.text("host", c.host.clone(), row_title_st)
+                            v.text("meta", "${c.network} | ${c.rule} | Up ${c.up_bytes} B / Down ${c.down_bytes} B", meta_st)
+                        }
+                        if c.closed {
+                            ui.kit.badge(mut v, "state", "Closed", .Neutral, tok)
+                        } else {
+                            ui.kit.badge(mut v, "state", "Open", .Ok, tok)
+                        }
+                    }
+                    shown += 1u64
+                }
+                i += 1u64
+            }
+            if shown == 0u64 {
+                v.text("conn_empty", "No matching connections.", desc_st)
+            }
+        }
+    }
+}
+
+pub fn draw_rules_page(
+    slice: RulesSlice,
+    caps: UiCapabilities,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<RulesMsg>,
+) {
+    let page_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(24.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let desc_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08))
+        border: .Some(t.accent.with_alpha(0.35))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let card_title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let row_title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+
+    v.col("rules_page", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: page_st }) { mut v =>
+        v.row("rules_header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("rules_title", "Rules", title_st)
+            if caps.rules_ipc_ready {
+                ui.kit.badge(mut v, "rules_avail", "Available", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "rules_avail", "Unavailable", .Warn, tok)
+            }
+            v.space()
+            if caps.rules_ipc_ready {
+                let matched = count_matching_rules(slice.clone())
+                ui.kit.badge(mut v, "rules_stats_badge", "Matched ${matched} / Total ${slice.items.len()}", .Neutral, tok)
+            }
+        }
+
+        if !caps.rules_ipc_ready {
+            let reason = unavailable_reason_for_page(caps, .Rules)
+            let reason_text = if reason.len() > 0u64 { reason } else { "rules IPC not ready" }
+            v.col("unavailable_banner", ui.Box { w: .Fill, gap: 6.0, style: warn_card_st }) { mut v =>
+                v.row("unavail_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "unavail_tag", "Unavailable", .Danger, tok)
+                    v.text("unavail_title", "Rules IPC not ready", card_title_st)
+                }
+                v.text("unavail_reason", "Reason: ${reason_text}. No synthetic or placeholder rules are shown.", desc_st)
+            }
+            return
+        }
+
+        let matched_count = count_matching_rules(slice.clone())
+        v.col("rules_toolbar", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.row("rules_summary_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("rules_summary", "Total: ${slice.items.len()} | Matching: ${matched_count} | Providers: ${slice.provider_count}", meta_st)
+                let active_filter = if slice.type_filter == "" { "All" } else { slice.type_filter.clone() }
+                ui.kit.badge(mut v, "rules_filter_badge", "Type: ${active_filter}", .Accent, tok)
+            }
+
+            v.row("rules_type_filters", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                let options = rule_type_filter_options()
+                let i: u64 = 0u64
+                while i < options.len() {
+                    let opt = options[i].clone()
+                    let is_active = slice.type_filter.lower() == opt.lower()
+                    let btn_kind: ui.kit.ButtonKind = if is_active { .Primary } else { .Secondary }
+                    ui.kit.button(
+                        mut v,
+                        rule_filter_key(opt.clone()),
+                        rule_filter_label(opt.clone()),
+                        ui.kit.ButtonStyle { kind: btn_kind, size: .Sm },
+                        tok,
+                        .SetTypeFilter { rule_type: opt },
+                    )
+                    i += 1u64
+                }
+            }
+        }
+
+        v.col("rules_list", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            v.text("rules_list_title", "Routing Rules", card_title_st)
+            let shown: u64 = 0u64
+            let i: u64 = 0u64
+            while i < slice.items.len() {
+                let r = slice.items[i].clone()
+                if rule_matches_filter(r.clone(), slice.type_filter.clone(), slice.search_query.clone()) {
+                    let item_key = "rule_row_${i}"
+                    v.row(item_key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                        v.row("rule_left", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            ui.kit.badge(mut v, "rule_type", r.rule_type.clone(), .Accent, tok)
+                            v.text("rule_payload", r.payload.clone(), row_title_st)
+                        }
+                        ui.kit.badge(mut v, "rule_proxy", r.proxy.clone(), .Ok, tok)
+                    }
+                    shown += 1u64
+                }
+                i += 1u64
+            }
+            if shown == 0u64 {
+                v.text("rules_empty", "No matching rules.", desc_st)
+            }
+        }
+    }
+}

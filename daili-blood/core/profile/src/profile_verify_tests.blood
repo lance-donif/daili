@@ -1,0 +1,550 @@
+namespace daili_profile
+
+// Formal bounded model-checking proofs and property-based verification tests
+// for `core/profile` using official Blood `pkg/verify`.
+// Exhaustively explores reachable ProfileStore registry transitions via
+// `verify.spec.explore` and checks `.validate_raw_safe` / active-profile
+// invariants via `verify.property(seed:, trials:)`.
+
+@derive(Copy, Eq, Show)
+pub enum ProfileModelAct {
+    AddValid
+    AddForbidden
+    Select1
+    Select2
+    Select3
+    SelectMissing
+    Remove1
+    Remove2
+    Remove3
+    RemoveActive
+    RemoveMissing
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ProfileModelState {
+    pub count: u64
+    pub active_slot: u64
+    pub p1_active: bool
+    pub p2_active: bool
+    pub p3_active: bool
+    pub last_rejected: bool
+}
+
+fn empty_profile_entry() -> ProfileEntry {
+    ProfileEntry {
+        id: 0u64,
+        name: "",
+        kind: .Local,
+        url: "",
+        file_path: "",
+        updated_unix: 0u64,
+        active: false,
+    }
+}
+
+fn make_entry(id: u64, active: bool) -> ProfileEntry {
+    if id == 1u64 {
+        ProfileEntry {
+            id: 1u64,
+            name: "p1",
+            kind: .Remote,
+            url: "https://example.test/1.yaml",
+            file_path: "",
+            updated_unix: 100u64,
+            active: active,
+        }
+    } else if id == 2u64 {
+        ProfileEntry {
+            id: 2u64,
+            name: "p2",
+            kind: .Local,
+            url: "",
+            file_path: "profiles/2.yaml",
+            updated_unix: 200u64,
+            active: active,
+        }
+    } else {
+        ProfileEntry {
+            id: 3u64,
+            name: "p3",
+            kind: .Merge,
+            url: "",
+            file_path: "profiles/3.yaml",
+            updated_unix: 300u64,
+            active: active,
+        }
+    }
+}
+
+fn model_to_store(s: ProfileModelState) -> ProfileStore {
+    let entries: Vec<ProfileEntry> = []
+    if s.count >= 1u64 {
+        entries.push(make_entry(1u64, s.p1_active))
+    }
+    if s.count >= 2u64 {
+        entries.push(make_entry(2u64, s.p2_active))
+    }
+    if s.count >= 3u64 {
+        entries.push(make_entry(3u64, s.p3_active))
+    }
+    let active_id: Option<u64> = if s.active_slot == 0u64 {
+        .None
+    } else {
+        .Some(s.active_slot)
+    }
+    ProfileStore {
+        active_id: active_id,
+        entries: entries,
+        next_id: s.count + 1u64,
+    }
+}
+
+fn store_to_model(store: ProfileStore, last_rejected: bool) -> ProfileModelState {
+    let n = store.entries.len()
+    let active_slot = 0u64
+    let p1_active = false
+    let p2_active = false
+    let p3_active = false
+    for i in 0u64..n {
+        let e = store.entries[i].clone()
+        let slot = i + 1u64
+        if e.active {
+            if slot == 1u64 {
+                p1_active = true
+            } else if slot == 2u64 {
+                p2_active = true
+            } else if slot == 3u64 {
+                p3_active = true
+            }
+        }
+        if store.active_id is .Some(aid) {
+            if e.id == aid {
+                active_slot = slot
+            }
+        }
+    }
+    ProfileModelState {
+        count: n,
+        active_slot: active_slot,
+        p1_active: p1_active,
+        p2_active: p2_active,
+        p3_active: p3_active,
+        last_rejected: last_rejected,
+    }
+}
+
+fn count_active_flags(store: ProfileStore) -> u64 {
+    let active_count = 0u64
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].active {
+            active_count = active_count + 1u64
+        }
+    }
+    active_count
+}
+
+fn store_valid(store: ProfileStore) -> bool {
+    try {
+        validate_profile_store(store)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn raw_safe_ok(raw: str) -> bool {
+    try {
+        validate_raw_safe(raw)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn raw_safe_is_forbidden(raw: str) -> bool {
+    validate_raw_safe(raw) catch {
+        daili_types.ConfigError.AllowInsecureForbidden => return true,
+        _ => return false,
+    }
+    false
+}
+
+fn raw_safe_is_empty(raw: str) -> bool {
+    validate_raw_safe(raw) catch {
+        daili_types.ConfigError.EmptyConfig => return true,
+        _ => return false,
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct ProfileRegistryModel {}
+
+impl verify.Model<ProfileModelState, ProfileModelAct> for ProfileRegistryModel {
+    fn init(_m: Self, mut out: Vec<ProfileModelState>) {
+        out.push(store_to_model(new_store(), false))
+    }
+
+    fn actions(_m: Self, _s: ProfileModelState, mut out: Vec<ProfileModelAct>) {
+        out.push(.AddValid)
+        out.push(.AddForbidden)
+        out.push(.Select1)
+        out.push(.Select2)
+        out.push(.Select3)
+        out.push(.SelectMissing)
+        out.push(.Remove1)
+        out.push(.Remove2)
+        out.push(.Remove3)
+        out.push(.RemoveActive)
+        out.push(.RemoveMissing)
+    }
+
+    fn step(_m: Self, s: ProfileModelState, a: ProfileModelAct) -> Option<ProfileModelState> {
+        let store = model_to_store(s)
+        match a {
+            .AddValid => {
+                if s.count >= 3u64 {
+                    .None
+                } else {
+                    let ok = try {
+                        let _ = add_profile(
+                            mut store,
+                            "added",
+                            .Local,
+                            "",
+                            "profiles/added.yaml",
+                            400u64,
+                        )?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    .Some(store_to_model(store, !ok))
+                }
+            }
+            .AddForbidden => {
+                let ok = try {
+                    let _ = add_profile(
+                        mut store,
+                        "allowInsecure: true",
+                        .Local,
+                        "",
+                        "profiles/bad.yaml",
+                        400u64,
+                    )?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .Select1 => {
+                let ok = try {
+                    set_active_profile(mut store, 1u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .Select2 => {
+                let ok = try {
+                    set_active_profile(mut store, 2u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .Select3 => {
+                let ok = try {
+                    set_active_profile(mut store, 3u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .SelectMissing => {
+                let ok = try {
+                    set_active_profile(mut store, 99u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .Remove1 => {
+                let ok = try {
+                    let _ = remove_profile(mut store, 1u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .Remove2 => {
+                let ok = try {
+                    let _ = remove_profile(mut store, 2u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .Remove3 => {
+                let ok = try {
+                    let _ = remove_profile(mut store, 3u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+            .RemoveActive => {
+                if s.active_slot == 0u64 {
+                    .None
+                } else {
+                    let ok = try {
+                        let _ = remove_profile(mut store, s.active_slot)?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    .Some(store_to_model(store, !ok))
+                }
+            }
+            .RemoveMissing => {
+                let ok = try {
+                    let _ = remove_profile(mut store, 99u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                .Some(store_to_model(store, !ok))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ProfileModelState, mut broken: Vec<verify.FailureId>) {
+        let store = model_to_store(s)
+        if !store_valid(store.clone()) {
+            broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("invalid_store")))
+        }
+        if s.count == 0u64 {
+            if store.active_id.is_some() || count_active_flags(store.clone()) != 0u64 {
+                broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("empty_store_has_active")))
+            }
+        } else {
+            if store.active_id.is_none() || count_active_flags(store.clone()) != 1u64 {
+                broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("non_empty_active_invariant")))
+            }
+            if store.active_id is .Some(aid) {
+                if find_profile(store.clone(), aid) is .Some(active_entry) {
+                    if !active_entry.active {
+                        broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("active_entry_flag_mismatch")))
+                    }
+                } else {
+                    broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("dangling_active_id")))
+                }
+            }
+        }
+        if s.count > 3u64 {
+            broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("count_out_of_bounds")))
+        }
+    }
+}
+
+impl verify.Named<ProfileModelAct> for ProfileRegistryModel {
+    fn action_name(_m: Self, a: ProfileModelAct) -> str {
+        match a {
+            .AddValid => "AddValid"
+            .AddForbidden => "AddForbidden"
+            .Select1 => "Select1"
+            .Select2 => "Select2"
+            .Select3 => "Select3"
+            .SelectMissing => "SelectMissing"
+            .Remove1 => "Remove1"
+            .Remove2 => "Remove2"
+            .Remove3 => "Remove3"
+            .RemoveActive => "RemoveActive"
+            .RemoveMissing => "RemoveMissing"
+        }
+    }
+}
+
+test "verify: ProfileRegistryModel exhaustively proves store and active-profile invariants" {
+    let sp = verify.spec<ProfileRegistryModel, ProfileModelState, ProfileModelAct>(ProfileRegistryModel {})
+    let explored = sp.explore(.{ name: "profile_registry_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: validate_raw_safe forbids legacy insecure fields and empty inputs" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let variant = t.draw<u64>() % 9u64
+        let payload = if variant == 0u64 {
+            "allowInsecure: true"
+        } else if variant == 1u64 {
+            "{\"allowInsecure\":true}"
+        } else if variant == 2u64 {
+            "{\"allowInsecure\": true}"
+        } else if variant == 3u64 {
+            "allowinsecure: true"
+        } else if variant == 4u64 {
+            "{\"allowinsecure\":true}"
+        } else if variant == 5u64 {
+            "{\"allowinsecure\": true}"
+        } else if variant == 6u64 {
+            "allow_insecure: true"
+        } else if variant == 7u64 {
+            "{\"allow_insecure\":true}"
+        } else {
+            "{\"allow_insecure\": true}"
+        }
+        let n = t.draw<u64>() % 1000u64
+        let wrapped = "cfg-${n}\n${payload}\n"
+        let forbids_legacy = raw_safe_is_forbidden(wrapped) && !raw_safe_ok(payload)
+        let rejects_empty = raw_safe_is_empty("") && raw_safe_is_empty("   \n\t  ")
+        let accepts_clean = raw_safe_ok("mixed-port: ${7890u64 + n}")
+        forbids_legacy && rejects_empty && accepts_clean
+    }
+}
+
+test "verify: profile registry preserves active-profile invariant under add select remove" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let store = new_store()
+        let ok = store_valid(store.clone()) && store.active_id.is_none()
+        let steps = 1u64 + (t.draw<u64>() % 8u64)
+        for i in 0u64..steps {
+            let op = t.draw<u64>() % 4u64
+            if op == 0u64 {
+                let kind_pick = t.draw<u64>() % 4u64
+                let added_ok = if kind_pick == 0u64 {
+                    try {
+                        let _ = add_profile(
+                            mut store,
+                            "sub-${i}",
+                            .Remote,
+                            "https://example.test/${i}.yaml",
+                            "",
+                            1000u64 + i,
+                        )?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                } else {
+                    let kind: ProfileKind = if kind_pick == 1u64 {
+                        .Local
+                    } else if kind_pick == 2u64 {
+                        .Merge
+                    } else {
+                        .Script
+                    }
+                    try {
+                        let _ = add_profile(
+                            mut store,
+                            "local-${i}",
+                            kind,
+                            "",
+                            "profiles/${i}.yaml",
+                            1000u64 + i,
+                        )?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                }
+                if !added_ok {
+                    ok = false
+                }
+            } else if op == 1u64 && store.entries.len() > 0u64 {
+                let idx = t.draw<u64>() % store.entries.len()
+                let target_id = store.entries[idx].id
+                let sel_ok = try {
+                    set_active_profile(mut store, target_id)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !sel_ok || store.active_id != .Some(target_id) {
+                    ok = false
+                }
+            } else if op == 2u64 && store.entries.len() > 0u64 {
+                let target_id = match store.active_id {
+                    .Some(aid) => aid,
+                    .None => store.entries[0u64].id,
+                }
+                let prev_len = store.entries.len()
+                let removed = remove_profile(mut store, target_id) catch {
+                    _ => {
+                        ok = false
+                        empty_profile_entry()
+                    }
+                }
+                if removed.id != target_id || store.entries.len() + 1u64 != prev_len {
+                    ok = false
+                }
+            } else {
+                let bad_sel = try {
+                    set_active_profile(mut store, 999999u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                let bad_rem = try {
+                    let _ = remove_profile(mut store, 999999u64)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if bad_sel || bad_rem {
+                    ok = false
+                }
+            }
+            if !store_valid(store.clone()) {
+                ok = false
+            }
+            if store.entries.len() == 0u64 {
+                if store.active_id.is_some() || count_active_flags(store.clone()) != 0u64 {
+                    ok = false
+                }
+            } else {
+                if store.active_id.is_none() || count_active_flags(store.clone()) != 1u64 {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "verify: ProfileSyncSchedule backoff is bounded and zero interval is never due" {
+    verify.property(seed: 7777, trials: 200) { mut t =>
+        let base = 1700000000u64 + (t.draw<u64>() % 100000u64)
+        let interval = 1u64 + (t.draw<u64>() % 3600u64)
+        let now_ts = sat_add_u64(base, t.draw<u64>() % 1000000u64)
+
+        let disabled = new_sync_schedule("disabled", 0u64, base)
+        let disabled_ok = !disabled.enabled
+            && disabled.next_sync_unix == 0u64
+            && next_sync_deadline_unix(disabled.clone()) == 0u64
+            && !is_sync_due(disabled.clone(), now_ts)
+
+        let active = new_sync_schedule("active", interval, base)
+        let after_fail = record_sync_failure(active.clone(), base)
+        let delay = after_fail.next_sync_unix - base
+        let bounded_ok = after_fail.consecutive_failures == 1u64
+            && delay >= interval
+            && delay <= 3600u64
+            && next_sync_deadline_unix(after_fail.clone()) == after_fail.next_sync_unix
+
+        let after_ok = record_sync_success(after_fail.clone(), base + 5000u64)
+        let reset_ok = after_ok.consecutive_failures == 0u64
+            && after_ok.last_sync_unix == base + 5000u64
+            && after_ok.next_sync_unix == sat_add_u64(base + 5000u64, interval)
+
+        disabled_ok && bounded_ok && reset_ok
+    }
+}

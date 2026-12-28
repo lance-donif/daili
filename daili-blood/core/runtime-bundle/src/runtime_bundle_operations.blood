@@ -55,6 +55,37 @@ pub fn validate_manifest(m: BundleManifest) -> bool {
     is_hex_string(m.checksum_hex.clone(), 64)
 }
 
+@derive(Copy, Eq, Show)
+pub enum ManifestError {
+    EmptyId
+    EmptyCoreVersion
+    InvalidMixedPort
+    InvalidControllerPort
+    PortConflict
+    InvalidChecksum
+}
+
+pub fn check_manifest(m: BundleManifest) fails { ManifestError } {
+    if m.id.trim().len() == 0u64 {
+        fail ManifestError.EmptyId
+    }
+    if m.core_version.trim().len() == 0u64 {
+        fail ManifestError.EmptyCoreVersion
+    }
+    if !is_valid_port_range(m.mixed_port) {
+        fail ManifestError.InvalidMixedPort
+    }
+    if !is_valid_port_range(m.controller_port) {
+        fail ManifestError.InvalidControllerPort
+    }
+    if m.mixed_port == m.controller_port {
+        fail ManifestError.PortConflict
+    }
+    if !is_hex_string(m.checksum_hex.clone(), 64u64) {
+        fail ManifestError.InvalidChecksum
+    }
+}
+
 priv fn is_port_blocked(port: u64, blocked: Vec<u64>) -> bool {
     let i: u64 = 0
     while i < blocked.len() {

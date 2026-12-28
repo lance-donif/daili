@@ -1,0 +1,198 @@
+namespace daili_profile
+
+// Property-based tests (PBT) and native deterministic tests for the
+// YAML -> ConfigValue -> JSON -> BloodJS -> ConfigValue -> YAML build pipeline
+// and its explicit fallback/rejection paths in `profile_build.blood`.
+//
+// Engine separation (avoids VM/native interlock in Blood 0.0.25):
+// - Tests taking `(seed: u64, mut t: std.Tape)` run on the VM engine and ONLY call pure
+//   functions (`daili_config_render`, `daili_config`, `is_safe_script_source`,
+//   `guarded_profile_script`, `profile_error_code`).
+// - Tests invoking `build_profile_yaml` / `build_profile_yaml_default` (sandboxed BloodJS
+//   via `daili_enhance_engine.run_bloodjs_profile_script`) or `build_profile_file` with
+//   `std.sys.MemFs` omit `std.Tape` so they run deterministically on the `native` engine.
+
+priv fn pbt_mode_name(pick: u64) -> str {
+    match pick {
+        0 => "rule",
+        1 => "global",
+        _ => "direct",
+    }
+}
+
+priv fn pbt_profile_yaml(mode: str, port: u64, proxy_name: str, rule_domain: str) -> str {
+    "mode: ${mode}\nmixed-port: ${port}\nproxies:\n  - name: ${proxy_name}\n    type: ss\n    server: 127.0.0.1\n    port: 18388\n    cipher: aes-256-gcm\nrules:\n  - DOMAIN,${rule_domain},DIRECT\n  - MATCH,DIRECT\n"
+}
+
+priv fn pbt_error_code(profile_yaml: str, script_src: str) -> str {
+    try {
+        let _ = build_profile_yaml_default(profile_yaml, script_src)?
+        "ok"
+    } catch {
+        err => profile_error_code(err),
+    }
+}
+
+// --- Pure VM-runnable PBTs (`std.Tape`, zero host effects) ---
+
+test "pbt pure YAML to JSON to ConfigValue to YAML roundtrip preserves core fields" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode = pbt_mode_name(t.pick(3))
+    let port: u64 = 1024u64 + t.pick(60000u64)
+    let proxy_name = "node-${t.pick(10000u64)}"
+    let domain = "d${t.pick(10000u64)}.example.test"
+    let yaml_in = pbt_profile_yaml(mode.clone(), port, proxy_name.clone(), domain.clone())
+
+    let parsed = daili_config_render.parse_yaml_value(yaml_in) catch {
+        _ => { assert false; daili_config_render.ConfigValue.Null }
+    }
+    let json_mid = daili_config_render.config_to_json(parsed)
+    let back_val = daili_config_render.json_to_config_value(json_mid) catch {
+        _ => { assert false; daili_config_render.ConfigValue.Null }
+    }
+    let yaml_out = daili_config_render.emit_yaml_value(back_val) catch {
+        _ => { assert false; "".clone() }
+    }
+    let reparsed = daili_config_render.parse_yaml_value(yaml_out.clone()) catch {
+        _ => { assert false; daili_config_render.ConfigValue.Null }
+    }
+    assert(daili_config_render.config_map_get(reparsed.clone(), "mode") is .Some(daili_config_render.ConfigValue.Str { value: m }) && m == mode)
+    assert(daili_config_render.config_map_get(reparsed, "mixed-port") is .Some(daili_config_render.ConfigValue.Int { value: p }) && p == port.to_i64())
+    assert(yaml_out.contains(proxy_name))
+    assert(yaml_out.contains(domain))
+}
+
+test "pbt pure guarded_profile_script embeds source and guards missing main and non-object" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let marker = "helper_${t.pick(10000u64)}"
+    let user_src = "const ${marker} = ${t.pick(1000u64)};"
+    let wrapped = guarded_profile_script(user_src.clone())
+    assert(wrapped.contains(user_src))
+    assert(wrapped.contains("__daili_profile_user_main === main"))
+    assert(wrapped.contains("profile script missing main"))
+    assert(wrapped.contains("profile script returned non-object"))
+}
+
+test "pbt pure pre-sandbox guards classify unsafe scripts and forbidden fields" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let port: u64 = 1024u64 + t.pick(60000u64)
+    let mode = pbt_mode_name(t.pick(3))
+    let safe_yaml = pbt_profile_yaml(mode.clone(), port, "n-${t.pick(100u64)}", "s.example.test")
+    assert(!daili_config.has_forbidden_legacy_field(safe_yaml))
+    assert(daili_enhance_engine.is_safe_script_source("function main(c) { c.mode = '${mode}'; return c; }"))
+    assert(!daili_enhance_engine.is_safe_script_source("function main(c) { eval('1+${t.pick(99u64)}'); return c; }"))
+    let bad_yaml = "allowInsecure: true\nmixed-port: ${port}\n"
+    assert(daili_config.has_forbidden_legacy_field(bad_yaml))
+}
+
+// --- Native deterministic tests (no `std.Tape`; full BloodJS + MemFs contracts) ---
+
+test "profile build identity script preserves YAML fields and ends with newline" {
+    let script = "function main(config) { return config; }"
+    for i in 0u64..3u64 {
+        let mode = pbt_mode_name(i)
+        let port: u64 = 7890u64 + i * 1000u64
+        let proxy_name = "edge-${i}"
+        let domain = "h${i}.example.test"
+        let yaml_in = pbt_profile_yaml(mode.clone(), port, proxy_name.clone(), domain.clone())
+
+        let built = build_profile_yaml_default(yaml_in, script) catch {
+            _ => { assert false; "".clone() }
+        }
+        assert(built.ends_with("\n"))
+        let reparsed = daili_config_render.parse_yaml_value(built.clone()) catch {
+            _ => { assert false; daili_config_render.ConfigValue.Null }
+        }
+        assert(daili_config_render.config_map_get(reparsed.clone(), "mode") is .Some(daili_config_render.ConfigValue.Str { value: m }) && m == mode)
+        assert(daili_config_render.config_map_get(reparsed, "mixed-port") is .Some(daili_config_render.ConfigValue.Int { value: p }) && p == port.to_i64())
+        assert(built.contains(proxy_name))
+        assert(built.contains(domain))
+    }
+}
+
+test "profile build mutation applies mode and port updates across inputs" {
+    for i in 0u64..3u64 {
+        let in_mode = pbt_mode_name(i)
+        let out_mode = pbt_mode_name((i + 1u64) % 3u64)
+        let in_port: u64 = 7890u64 + i * 100u64
+        let out_port: u64 = 32000u64 + i * 1111u64
+        let proxy_name = "srv-${i}"
+        let tag = "rule-${i}.example.test"
+        let yaml_in = pbt_profile_yaml(in_mode, in_port, proxy_name.clone(), "init.example.test")
+        let script = "function main(config) { config.mode = '${out_mode}'; config['mixed-port'] = ${out_port}; config.rules.push('DOMAIN,${tag},DIRECT'); return config; }"
+
+        let built = build_profile_yaml_default(yaml_in, script) catch {
+            _ => { assert false; "".clone() }
+        }
+        let reparsed = daili_config_render.parse_yaml_value(built.clone()) catch {
+            _ => { assert false; daili_config_render.ConfigValue.Null }
+        }
+        assert(daili_config_render.config_map_get(reparsed.clone(), "mode") is .Some(daili_config_render.ConfigValue.Str { value: m }) && m == out_mode)
+        assert(daili_config_render.config_map_get(reparsed, "mixed-port") is .Some(daili_config_render.ConfigValue.Int { value: p }) && p == out_port.to_i64())
+        assert(built.contains(proxy_name))
+        assert(built.contains(tag))
+    }
+}
+
+test "profile build explicitly rejects invalid scripts, non-objects, and forbidden fields" {
+    let yaml_in = pbt_profile_yaml("rule", 17890u64, "node-0", "x.example.test")
+    assert(pbt_error_code("   \n".clone(), "function main(c) { return c; }") == "empty_profile")
+    assert(pbt_error_code("- a\n- b\n".clone(), "function main(c) { return c; }") == "profile_not_object")
+    assert(pbt_error_code(yaml_in.clone(), "") == "missing_script")
+    assert(pbt_error_code(yaml_in.clone(), "const x = 42;") == "missing_main")
+    assert(pbt_error_code(yaml_in.clone(), "function main(c) { eval('1+1'); return c; }") == "unsafe_script")
+    assert(pbt_error_code(yaml_in.clone(), "function main(c) { return null; }") == "non_object_output")
+    assert(pbt_error_code(yaml_in.clone(), "function main(c) { return 42; }") == "non_object_output")
+    assert(pbt_error_code(yaml_in.clone(), "function main(c) { return []; }") == "non_object_output")
+    assert(pbt_error_code(yaml_in.clone(), "function main(c) { return 'str'; }") == "non_object_output")
+    assert(pbt_error_code(yaml_in, "function main(c) { c.allowInsecure = true; return c; }") == "forbidden_field")
+}
+
+test "profile build infinite loop fails with script_failed under bounded step_budget" {
+    let yaml_in = pbt_profile_yaml("rule", 17891u64, "loop-0", "loop.example.test")
+    for i in 0u64..3u64 {
+        let policy = daili_enhance_engine.BloodJsPolicy {
+            step_budget: 1000u64 + i * 1000u64,
+            memory_limit: 8_388_608u64,
+            deadline_ms: 0u64,
+            max_call_depth: 64u64,
+        }
+        let code = try {
+            let _ = build_profile_yaml(yaml_in.clone(), "function main(c) { while (true) {} return c; }", policy)?
+            "ok"
+        } catch {
+            err => profile_error_code(err),
+        }
+        assert(code == "script_failed")
+    }
+}
+
+test "profile build file path denies overwriting input or script" {
+    provide { std.sys.MemFs } {
+        let input_path = "/in/p-0.yaml"
+        let script_path = "/in/s-0.js"
+        let before = pbt_profile_yaml("rule", 12000u64, "p-0", "f.example.test")
+        let script = "function main(c) { c.mode = 'global'; return c; }"
+        ensure_parent_dir(input_path.clone()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(input_path.clone(), before.clone()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(script_path.clone(), script.clone()) catch { std.sys.IoError { .. } => assert false }
+
+        let code_in = try {
+            let _ = build_profile_file(input_path.clone(), script_path.clone(), input_path.clone())?
+            "ok"
+        } catch {
+            err => profile_error_code(err),
+        }
+        assert(code_in == "input_overwrite_denied")
+
+        let code_script = try {
+            let _ = build_profile_file(input_path.clone(), script_path.clone(), script_path.clone())?
+            "ok"
+        } catch {
+            err => profile_error_code(err),
+        }
+        assert(code_script == "input_overwrite_denied")
+        assert((std.sys.Fs.read_text(input_path) catch { _ => "".clone() }) == before)
+        assert((std.sys.Fs.read_text(script_path) catch { _ => "".clone() }) == script)
+    }
+}

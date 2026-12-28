@@ -1,0 +1,410 @@
+namespace daili_config_render
+
+// Formal bounded model-checking proofs and property tests using official Blood `pkg/verify`.
+// Exhaustively explores reachable mode/log/DNS/controller render configurations via
+// `verify.spec.explore` and checks idempotency, closed-codomain, round-trip, and error-rejection
+// properties via `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum ConfigRenderModelAct {
+    SetModeRule
+    SetModeGlobal
+    SetModeDirect
+    SetModeInvalid
+    SetLogDebug
+    SetLogInfo
+    SetLogWarning
+    SetLogError
+    SetLogSilent
+    SetLogInvalid
+    ToggleDns
+    ToggleCtrl
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct ConfigRenderModelState {
+    pub mode_tag: u64
+    pub log_tag: u64
+    pub dns_enable: bool
+    pub has_ctrl: bool
+}
+
+fn mode_to_tag(m: str) -> u64 {
+    let norm = normalize_mode(m)
+    if norm == "global" {
+        1u64
+    } else if norm == "direct" {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+fn tag_to_mode(t: u64) -> str {
+    if t == 1u64 {
+        "global"
+    } else if t == 2u64 {
+        "direct"
+    } else {
+        "rule"
+    }
+}
+
+fn log_to_tag(l: str) -> u64 {
+    let norm = normalize_log_level(l)
+    if norm == "debug" {
+        0u64
+    } else if norm == "warning" {
+        2u64
+    } else if norm == "error" {
+        3u64
+    } else if norm == "silent" {
+        4u64
+    } else {
+        1u64
+    }
+}
+
+fn tag_to_log(t: u64) -> str {
+    if t == 0u64 {
+        "debug"
+    } else if t == 2u64 {
+        "warning"
+    } else if t == 3u64 {
+        "error"
+    } else if t == 4u64 {
+        "silent"
+    } else {
+        "info"
+    }
+}
+
+fn model_to_opts(s: ConfigRenderModelState) -> RenderOptions {
+    RenderOptions {
+        mixed_port: 7890u64
+        socks_port: 7891u64
+        http_port: 7892u64
+        allow_lan: false
+        ipv6: true
+        mode: tag_to_mode(s.mode_tag)
+        log_level: tag_to_log(s.log_tag)
+        controller_addr: if s.has_ctrl { "127.0.0.1:9090" } else { "   " }
+        dns_enable: s.dns_enable
+        fake_ip_range: "198.18.0.1/16"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ConfigRenderModel {}
+
+impl verify.Model<ConfigRenderModelState, ConfigRenderModelAct> for ConfigRenderModel {
+    fn init(_m: Self, mut out: Vec<ConfigRenderModelState>) {
+        out.push(ConfigRenderModelState {
+            mode_tag: 0u64
+            log_tag: 1u64
+            dns_enable: true
+            has_ctrl: true
+        })
+        out.push(ConfigRenderModelState {
+            mode_tag: 0u64
+            log_tag: 1u64
+            dns_enable: false
+            has_ctrl: false
+        })
+    }
+
+    fn actions(_m: Self, _s: ConfigRenderModelState, mut out: Vec<ConfigRenderModelAct>) {
+        out.push(.SetModeRule)
+        out.push(.SetModeGlobal)
+        out.push(.SetModeDirect)
+        out.push(.SetModeInvalid)
+        out.push(.SetLogDebug)
+        out.push(.SetLogInfo)
+        out.push(.SetLogWarning)
+        out.push(.SetLogError)
+        out.push(.SetLogSilent)
+        out.push(.SetLogInvalid)
+        out.push(.ToggleDns)
+        out.push(.ToggleCtrl)
+    }
+
+    fn step(_m: Self, s: ConfigRenderModelState, a: ConfigRenderModelAct) -> Option<ConfigRenderModelState> {
+        match a {
+            .SetModeRule => .Some(ConfigRenderModelState {
+                mode_tag: mode_to_tag(" RULE ")
+                log_tag: s.log_tag
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetModeGlobal => .Some(ConfigRenderModelState {
+                mode_tag: mode_to_tag("GLOBAL")
+                log_tag: s.log_tag
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetModeDirect => .Some(ConfigRenderModelState {
+                mode_tag: mode_to_tag("\tDirect\n")
+                log_tag: s.log_tag
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetModeInvalid => .Some(ConfigRenderModelState {
+                mode_tag: mode_to_tag("bogus-mode")
+                log_tag: s.log_tag
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetLogDebug => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: log_to_tag("DEBUG")
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetLogInfo => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: log_to_tag(" info ")
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetLogWarning => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: log_to_tag("WARNING")
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetLogError => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: log_to_tag("Error")
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetLogSilent => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: log_to_tag("  silent  ")
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .SetLogInvalid => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: log_to_tag("trace")
+                dns_enable: s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .ToggleDns => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: s.log_tag
+                dns_enable: !s.dns_enable
+                has_ctrl: s.has_ctrl
+            }),
+            .ToggleCtrl => .Some(ConfigRenderModelState {
+                mode_tag: s.mode_tag
+                log_tag: s.log_tag
+                dns_enable: s.dns_enable
+                has_ctrl: !s.has_ctrl
+            }),
+        }
+    }
+
+    fn check(_m: Self, s: ConfigRenderModelState, mut broken: Vec<verify.FailureId>) {
+        let opts = model_to_opts(s)
+        let norm_mode = normalize_mode(opts.mode.clone())
+        if !(norm_mode == "rule" || norm_mode == "global" || norm_mode == "direct") {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("mode_out_of_codomain")))
+        }
+        if normalize_mode(norm_mode.clone()) != norm_mode {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("mode_not_idempotent")))
+        }
+        let norm_log = normalize_log_level(opts.log_level.clone())
+        if !(norm_log == "debug" || norm_log == "info" || norm_log == "warning" || norm_log == "error" || norm_log == "silent") {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("log_level_out_of_codomain")))
+        }
+        if normalize_log_level(norm_log.clone()) != norm_log {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("log_level_not_idempotent")))
+        }
+        let hdr = render_header_yaml(opts.clone())
+        if !hdr.contains("mode: ${norm_mode}\n") {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("header_mode_mismatch")))
+        }
+        if !hdr.contains("log-level: ${norm_log}\n") {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("header_log_mismatch")))
+        }
+        if s.has_ctrl != hdr.contains("external-controller:") {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("header_controller_mismatch")))
+        }
+        let dns = render_dns_yaml(opts.clone())
+        if s.dns_enable {
+            if !dns.contains("enable: true\n") || !dns.contains("enhanced-mode: fake-ip\n") {
+                broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("dns_enabled_incomplete")))
+            }
+        } else {
+            if !dns.contains("enable: false\n") || dns.contains("enhanced-mode:") {
+                broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("dns_disabled_leaked_fields")))
+            }
+        }
+        let merged = merge_runtime_tree(config_map(), opts, [], [], [])
+        let mode_ok = match config_map_get(merged.clone(), "mode") {
+            .Some(ConfigValue.Str { value: mv }) => mv == norm_mode
+            _ => false
+        }
+        if !mode_ok {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("tree_mode_mismatch")))
+        }
+        let log_ok = match config_map_get(merged.clone(), "log-level") {
+            .Some(ConfigValue.Str { value: lv }) => lv == norm_log
+            _ => false
+        }
+        if !log_ok {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("tree_log_mismatch")))
+        }
+        let has_dns = match config_map_get(merged, "dns") {
+            .Some(_) => true
+            .None => false
+        }
+        if s.dns_enable != has_dns {
+            broken.push(verify.FailureId.invariant("config_render", verify.FailureKind.Custom("tree_dns_presence_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<ConfigRenderModelAct> for ConfigRenderModel {
+    fn action_name(_m: Self, a: ConfigRenderModelAct) -> str {
+        match a {
+            .SetModeRule => "SetModeRule"
+            .SetModeGlobal => "SetModeGlobal"
+            .SetModeDirect => "SetModeDirect"
+            .SetModeInvalid => "SetModeInvalid"
+            .SetLogDebug => "SetLogDebug"
+            .SetLogInfo => "SetLogInfo"
+            .SetLogWarning => "SetLogWarning"
+            .SetLogError => "SetLogError"
+            .SetLogSilent => "SetLogSilent"
+            .SetLogInvalid => "SetLogInvalid"
+            .ToggleDns => "ToggleDns"
+            .ToggleCtrl => "ToggleCtrl"
+        }
+    }
+}
+
+test "verify: ConfigRenderModel exhaustively proves normalization and render invariants" {
+    let sp = verify.spec<ConfigRenderModel, ConfigRenderModelState, ConfigRenderModelAct>(ConfigRenderModel {})
+    let explored = sp.explore(.{ name: "config_render_pipeline_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: normalize_mode is idempotent and has closed codomain" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let raw = match t.draw<u64>() % 8u64 {
+            0u64 => "RULE"
+            1u64 => " Global "
+            2u64 => "DIRECT"
+            3u64 => "\tDiReCt\n"
+            4u64 => ""
+            5u64 => "   "
+            6u64 => "global\r\n"
+            _ => "unknown-mode"
+        }
+        let once = normalize_mode(raw)
+        let closed = once == "rule" || once == "global" || once == "direct"
+        let idem = normalize_mode(once.clone()) == once
+        closed && idem
+    }
+}
+
+test "verify: normalize_log_level is idempotent and has closed codomain" {
+    verify.property(seed: 2027, trials: 200) { mut t =>
+        let raw = match t.draw<u64>() % 8u64 {
+            0u64 => "DEBUG"
+            1u64 => " info "
+            2u64 => "Warning"
+            3u64 => "ERROR"
+            4u64 => "\tSILENT\n"
+            5u64 => ""
+            6u64 => "trace"
+            _ => "warn"
+        }
+        let once = normalize_log_level(raw)
+        let closed = once == "debug" || once == "info" || once == "warning" || once == "error" || once == "silent"
+        let idem = normalize_log_level(once.clone()) == once
+        closed && idem
+    }
+}
+
+test "verify: YAML and JSON config round-trip preserves typed fields" {
+    verify.property(seed: 2028, trials: 100) { mut t =>
+        let n = t.draw<u64>()
+        let port = 1024u64 + (n % 50000u64)
+        let allow_lan = (n % 2u64) == 0u64
+        let raw_mode = match n % 4u64 {
+            0u64 => "GLOBAL"
+            1u64 => "DIRECT"
+            2u64 => " rule "
+            _ => "invalid"
+        }
+        let expected_mode = normalize_mode(raw_mode)
+        let tree0 = config_map()
+        let tree1 = config_map_set(tree0, "mixed-port", config_int(port.to_i64()))
+        let tree2 = config_map_set(tree1, "allow-lan", config_bool(allow_lan))
+        let tree3 = config_map_set(tree2, "mode", config_str(expected_mode.clone()))
+        let json = config_to_json(tree3.clone())
+        try {
+            let from_json = json_to_config_value(json)?
+            let emitted = emit_yaml_value(from_json)?
+            let reparsed = parse_yaml_value(emitted)?
+            let port_ok = match config_map_get(reparsed.clone(), "mixed-port") {
+                .Some(ConfigValue.Int { value: p }) => p == port.to_i64()
+                _ => false
+            }
+            let lan_ok = match config_map_get(reparsed.clone(), "allow-lan") {
+                .Some(ConfigValue.Bool { value: b }) => b == allow_lan
+                _ => false
+            }
+            let mode_ok = match config_map_get(reparsed, "mode") {
+                .Some(ConfigValue.Str { value: mv }) => mv == expected_mode
+                _ => false
+            }
+            port_ok && lan_ok && mode_ok
+        } catch {
+            _ => false,
+        }
+    }
+}
+
+test "verify: parse_yaml_value and render_profile_config reject empty and non-mapping inputs" {
+    verify.property(seed: 2029, trials: 100) { mut t =>
+        let choice = t.draw<u64>() % 6u64
+        let opts = RenderOptions {
+            mixed_port: 7890u64
+            socks_port: 7891u64
+            http_port: 7892u64
+            allow_lan: false
+            ipv6: true
+            mode: "rule"
+            log_level: "info"
+            controller_addr: ""
+            dns_enable: false
+            fake_ip_range: ""
+        }
+        if choice == 0u64 || choice == 1u64 {
+            let input = if choice == 0u64 { "" } else { "   \t\r\n  " }
+            let r = try { let _ = parse_yaml_value(input)?; false } catch {
+                RenderError.EmptyConfig => true,
+                _ => false,
+            }
+            r
+        } else if choice == 2u64 || choice == 3u64 {
+            let input = if choice == 2u64 { "- a\n- b\n" } else { "42\n" }
+            let r = try { let _ = render_profile_config(input, opts, [], [])?; false } catch {
+                RenderError.NotAMapping => true,
+                _ => false,
+            }
+            r
+        } else {
+            let input = if choice == 4u64 { "a: [unclosed" } else { "x: {bad: " }
+            let r = try { let _ = parse_yaml_value(input)?; false } catch {
+                RenderError.InvalidYaml => true,
+                _ => false,
+            }
+            r
+        }
+    }
+}

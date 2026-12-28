@@ -50,7 +50,10 @@ test "launch plan rejects disallowed or incomplete definitions with exact errors
     assert e2 == "disallowed"
     let e3 = try { let _ = build_launch_plan("mihomo.exe".clone(), "  ".clone(), "".clone())?; "ok" } catch { CoreLaunchError.InvalidConfigPath => "config", _ => "other" }
     assert e3 == "config"
-    let bad = CoreLaunchPlan { binary_path: "mihomo.exe".clone(), args: ["-d", "a\nb"], work_dir: "".clone(), config_path: "c.yaml".clone() }
+    let bad_args: Vec<str> = []
+    bad_args.push("-d".clone())
+    bad_args.push("a\nb".clone())
+    let bad = CoreLaunchPlan { binary_path: "mihomo.exe".clone(), args: bad_args, work_dir: "".clone(), config_path: "c.yaml".clone() }
     assert !validate_launch_plan(bad)
     let bad2 = CoreLaunchPlan { binary_path: "evil.exe".clone(), args: [], work_dir: "".clone(), config_path: "c.yaml".clone() }
     assert !validate_launch_plan(bad2)

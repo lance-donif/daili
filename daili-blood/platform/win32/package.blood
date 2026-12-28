@@ -90,6 +90,8 @@ Package {
             // --- shell32: elevated launch / known folders ---
             "ShellExecuteExW",
             "SHGetKnownFolderPath",
+            // --- ole32: COM task memory allocator (releases SHGetKnownFolderPath buffers) ---
+            "CoTaskMemFree",
             // --- gdi32: fonts / brushes / text drawing ---
             "CreateFontW",
             "CreateSolidBrush",
@@ -103,6 +105,7 @@ Package {
                 "advapi32",
                 "wininet",
                 "shell32",
+                "ole32",
                 "user32",
                 "gdi32",
                 "kernel32",
@@ -115,4 +118,7 @@ Package {
         company: "Daili"
         copyright: "Copyright (c) 2026 Daili"
     }
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
 }

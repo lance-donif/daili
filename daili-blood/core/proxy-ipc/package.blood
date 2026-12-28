@@ -1,8 +1,9 @@
 Package {
     name: "daili_proxy_ipc"
     version: "0.1.0"
-    caps: []
+    caps: [.Net, .Random, .Clock]
     deps: [
         Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

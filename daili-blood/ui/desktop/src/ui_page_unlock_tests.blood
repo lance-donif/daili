@@ -1,0 +1,125 @@
+namespace daili_desktop
+
+// Tests for `ui_page_tests.blood` covering preset sites, status badges,
+// single/all test triggers, honest backend IPC gating, and headless `ui.Scene`.
+
+priv fn ready_tests_caps() -> UiCapabilities {
+    let caps = default_ui_capabilities()
+    caps.proxy_delay_ipc_ready = true
+    caps
+}
+
+priv fn draw_tests_scene_gated(slice: TestsSlice, mut v: ui.View<TestsPageUiMsg>) {
+    let t = ui.Theme.dark()
+    let tok = ui.tokens.Theme.Dark
+    let caps = default_ui_capabilities()
+    draw_tests_page(slice, caps, t, tok, mut v)
+}
+
+priv fn draw_tests_scene_ready(slice: TestsSlice, mut v: ui.View<TestsPageUiMsg>) {
+    let t = ui.Theme.dark()
+    let tok = ui.tokens.Theme.Dark
+    let caps = ready_tests_caps()
+    draw_tests_page(slice, caps, t, tok, mut v)
+}
+
+priv fn update_tests_scene_gated(mut slice: TestsSlice, move msg: TestsPageUiMsg, move cmds: ui.Cmds<TestsPageUiMsg>) -> ui.Cmds<TestsPageUiMsg> {
+    let _ = tests_page_update(mut slice, default_ui_capabilities(), msg)
+    move cmds
+}
+
+priv fn update_tests_scene_ready(mut slice: TestsSlice, move msg: TestsPageUiMsg, move cmds: ui.Cmds<TestsPageUiMsg>) -> ui.Cmds<TestsPageUiMsg> {
+    let _ = tests_page_update(mut slice, ready_tests_caps(), msg)
+    move cmds
+}
+
+test "tests_page defines all 7 preset sites and all 6 status labels" {
+    let slice = new_tests_slice()
+    assert slice.items.len() == 7u64
+    assert slice.items[0].id == "youtube" && slice.items[0].name == "YouTube"
+    assert slice.items[1].id == "netflix" && slice.items[1].name == "Netflix"
+    assert slice.items[2].id == "disney" && slice.items[2].name == "Disney+"
+    assert slice.items[3].id == "chatgpt" && slice.items[3].name == "ChatGPT"
+    assert slice.items[4].id == "tiktok" && slice.items[4].name == "TikTok"
+    assert slice.items[5].id == "spotify" && slice.items[5].name == "Spotify"
+    assert slice.items[6].id == "bilibili" && slice.items[6].name == "Bilibili"
+
+    assert unlock_status_label(.Idle) == "Idle"
+    assert unlock_status_label(.Testing) == "Testing"
+    assert unlock_status_label(.Unlocked) == "Unlocked"
+    assert unlock_status_label(.Restricted) == "Restricted"
+    assert unlock_status_label(.Timeout) == "Timeout"
+    assert unlock_status_label(.Error) == "Error"
+}
+
+test "tests_page_update enforces honest gating when backend IPC is not ready" {
+    let slice = new_tests_slice()
+    let caps = default_ui_capabilities()
+    assert !page_is_available(caps, .Tests)
+
+    assert !tests_page_update(mut slice, caps, .RunOne { id: "netflix" })
+    assert slice.items[1].status == .Idle
+
+    assert !tests_page_update(mut slice, caps, .RunAll)
+    assert count_tests_with_status(slice.clone(), .Idle) == 7u64
+    assert count_tests_with_status(slice.clone(), .Testing) == 0u64
+
+    // Custom URL editing still works even when probe IPC is gated.
+    assert tests_page_update(mut slice, caps, .SetCustomUrl { url: "https://example.com" })
+    assert slice.custom_url == "https://example.com"
+}
+
+test "tests_page_update triggers single, all, complete, and reset when IPC is ready" {
+    let slice = new_tests_slice()
+    let caps = ready_tests_caps()
+
+    assert tests_page_update(mut slice, caps, .RunOne { id: "youtube" })
+    assert slice.items[0].status == .Testing
+    assert count_tests_with_status(slice.clone(), .Testing) == 1u64
+
+    assert tests_page_update(mut slice, caps, .RunAll)
+    assert count_tests_with_status(slice.clone(), .Testing) == 7u64
+
+    assert tests_page_update(mut slice, caps, .CompleteOne { id: "youtube", status: .Unlocked, detail: "US" })
+    assert tests_page_update(mut slice, caps, .CompleteOne { id: "netflix", status: .Restricted, detail: "Originals only" })
+    assert tests_page_update(mut slice, caps, .CompleteOne { id: "disney", status: .Timeout, detail: "5000ms" })
+    assert tests_page_update(mut slice, caps, .CompleteOne { id: "chatgpt", status: .Error, detail: "HTTP 403" })
+
+    assert count_tests_with_status(slice.clone(), .Unlocked) == 1u64
+    assert count_tests_with_status(slice.clone(), .Restricted) == 1u64
+    assert count_tests_with_status(slice.clone(), .Timeout) == 1u64
+    assert count_tests_with_status(slice.clone(), .Error) == 1u64
+    assert count_tests_with_status(slice.clone(), .Testing) == 3u64
+
+    assert tests_page_update(mut slice, caps, .ResetAll)
+    assert count_tests_with_status(slice.clone(), .Idle) == 7u64
+}
+
+test "headless ui.Scene renders Tests page gated banner and triggers single/all when ready" {
+    let slice = new_tests_slice()
+    let sh = ui.FakeShell {}
+    let scene_gated = ui.Scene.open<TestsPageUiMsg>(128, 1024.0, 760.0)
+    let _ = scene_gated.step_with(slice.clone(), mut sh, ui.OutlineText {}, draw_tests_scene_gated)
+
+    // Clicking Run All while gated does not fake Testing states.
+    let run_all_btn = ui.key("tests_page").child("tests_header").child("btn_run_all")
+    scene_gated.input_with(mut slice, .Activate { id: run_all_btn }, draw_tests_scene_gated, update_tests_scene_gated)
+    assert count_tests_with_status(slice.clone(), .Idle) == 7u64
+
+    // Once backend IPC is ready, clicking a single site button and Run All updates state.
+    let scene_ready = ui.Scene.open<TestsPageUiMsg>(128, 1024.0, 760.0)
+    let _ = scene_ready.step_with(slice.clone(), mut sh, ui.OutlineText {}, draw_tests_scene_ready)
+
+    let yt_btn = ui.key("tests_page").child("tests_list").child("youtube").child("right").child("test_btn")
+    scene_ready.input_with(mut slice, .Activate { id: yt_btn }, draw_tests_scene_ready, update_tests_scene_ready)
+    assert slice.items[0].status == .Testing
+
+    let _ = scene_ready.step_with(slice.clone(), mut sh, ui.OutlineText {}, draw_tests_scene_ready)
+    scene_ready.input_with(mut slice, .Activate { id: run_all_btn }, draw_tests_scene_ready, update_tests_scene_ready)
+    assert count_tests_with_status(slice.clone(), .Testing) == 7u64
+
+    let reset_btn = ui.key("tests_page").child("tests_header").child("btn_reset_all")
+    let _ = scene_ready.step_with(slice.clone(), mut sh, ui.OutlineText {}, draw_tests_scene_ready)
+    scene_ready.input_with(mut slice, .Activate { id: reset_btn }, draw_tests_scene_ready, update_tests_scene_ready)
+    assert count_tests_with_status(slice.clone(), .Idle) == 7u64
+}

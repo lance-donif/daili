@@ -225,3 +225,126 @@ pub fn extract_filename_from_disposition(header: str) -> Option<str> {
     }
     .None
 }
+
+priv fn tls12_error_to_fetch_error(err: daili_tls12.Tls12Error) -> FetchError {
+    match err {
+        .TruncatedRecord => FetchError.TlsUnavailable
+        .RecordTooLarge => FetchError.TlsUnavailable
+        .UnsupportedVersion => FetchError.TlsUnavailable
+        .UnknownContentType => FetchError.TlsUnavailable
+        .TruncatedHandshake => FetchError.TlsUnavailable
+        .InvalidHandshakeLength => FetchError.InvalidUrl
+        .UnknownHandshakeType => FetchError.TlsUnavailable
+        .UnsupportedCipherSuite => FetchError.TlsUnavailable
+        .CryptoNotImplemented => FetchError.TlsUnavailable
+    }
+}
+
+pub fn extract_https_host(url: str) -> str fails { FetchError } {
+    let s = url.trim()
+    if s.is_empty() {
+        fail FetchError.EmptyUrl
+    }
+    if !sub_starts_with_ci(s.clone(), "https://") {
+        fail FetchError.UnsupportedScheme
+    }
+    let rest = s[8..s.len()].clone()
+    let n = rest.len()
+    let end = n
+    let k: u64 = 0u64
+    while k < n {
+        let b = rest.byte(k)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = k
+            k = n
+        } else {
+            k += 1u64
+        }
+    }
+    let authority = rest[0..end].clone()
+    if authority.is_empty() {
+        fail FetchError.InvalidUrl
+    }
+    let at = sub_find_byte_from(authority.clone(), 64u8, 0u64)
+    let hostport: str = if at >= 0 {
+        authority[(at + 1).to_u64()..authority.len()].clone()
+    } else {
+        authority.clone()
+    }
+    if hostport.is_empty() || sub_has_forbidden_host_byte(hostport.clone()) {
+        fail FetchError.InvalidUrl
+    }
+    let host: str = ""
+    if hostport.byte(0u64) == 91u8 {
+        let close = sub_find_byte_from(hostport.clone(), 93u8, 0u64)
+        if close < 0 {
+            fail FetchError.InvalidUrl
+        }
+        let cu = close.to_u64()
+        host = hostport[1..cu].clone()
+        if host.is_empty() {
+            fail FetchError.InvalidUrl
+        }
+        if cu + 1u64 < hostport.len() {
+            if hostport.byte(cu + 1u64) != 58u8 {
+                fail FetchError.InvalidUrl
+            }
+            let ps = hostport[(cu + 2u64)..hostport.len()].clone()
+            let .Some(parsed) = parse_u64_strict(ps) else { fail FetchError.InvalidUrl }
+            if parsed == 0u64 || parsed > 65535u64 {
+                fail FetchError.InvalidUrl
+            }
+        }
+    } else {
+        let colon = sub_find_byte_from(hostport.clone(), 58u8, 0u64)
+        if colon >= 0 {
+            let cu = colon.to_u64()
+            host = hostport[0..cu].clone()
+            let ps = hostport[(cu + 1u64)..hostport.len()].clone()
+            let .Some(parsed) = parse_u64_strict(ps) else { fail FetchError.InvalidUrl }
+            if parsed == 0u64 || parsed > 65535u64 {
+                fail FetchError.InvalidUrl
+            }
+        } else {
+            host = hostport.clone()
+        }
+    }
+    if host.is_empty() || sub_has_forbidden_host_byte(host.clone()) {
+        fail FetchError.InvalidUrl
+    }
+    host
+}
+
+pub fn build_https_client_hello_record(url: str, random32: Vec<u8>) -> Vec<u8> fails { FetchError } {
+    let host = extract_https_host(url)?
+    let body = daili_tls12.build_client_hello_body(random32, host) catch {
+        e => fail tls12_error_to_fetch_error(e)
+    }
+    let msg = daili_tls12.HandshakeMessage {
+        msg_type: daili_tls12.HandshakeType.ClientHello
+        body: body
+    }
+    let hs = daili_tls12.encode_handshake(msg) catch {
+        e => fail tls12_error_to_fetch_error(e)
+    }
+    let rec = daili_tls12.TlsRecord {
+        content_type: daili_tls12.ContentType.Handshake
+        version_major: daili_tls12.TLS12_VERSION_MAJOR
+        version_minor: daili_tls12.TLS12_VERSION_MINOR
+        payload: hs
+    }
+    daili_tls12.encode_record(rec) catch {
+        e => fail tls12_error_to_fetch_error(e)
+    }
+}
+
+pub fn prepare_https_client_hello(url: str, random32: Vec<u8>) -> Vec<u8> fails { FetchError } {
+    let record = build_https_client_hello_record(url, random32)?
+    let ready = daili_tls12.verify_handshake_crypto_ready() catch {
+        e => fail tls12_error_to_fetch_error(e)
+    }
+    if !ready {
+        fail FetchError.TlsUnavailable
+    }
+    record
+}

@@ -1,0 +1,431 @@
+namespace daili_ipc_router
+
+// Fault-injection & strong contract tests for jsonrpc_bridge.blood error paths.
+// Pure contract tests (including std.Tape PBT) run on both VM and native engines.
+// Host-effect fault-injection tests intentionally omit std.Tape so they run
+// deterministically under `--engine native` without VM/native interlock.
+
+priv fn ft_ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            if !std.sys.Fs.exists(dir.clone())? {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+    }
+}
+
+priv fn ft_write_file(path: str, content: str) needs { std.sys.Fs } {
+    ft_ensure_parent_dir(path.clone()) catch { std.sys.IoError { .. } => assert false }
+    std.sys.write_text(path, content) catch { std.sys.IoError { .. } => assert false }
+}
+
+priv fn ft_read_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576u64) catch {
+        std.sys.IoError { .. } => { assert false; return "" }
+    }
+    bytes.to_str() catch { std.Malformed { .. } => { assert false; return "" } }
+}
+
+priv fn ft_reset_home(home: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(home.clone()) catch { std.sys.IoError { .. } => false }
+    if exists {
+        std.sys.Fs.remove_tree(home.clone()) catch { std.sys.IoError { .. } => assert false }
+    }
+    std.sys.Fs.make_dir_all(home) catch { std.sys.IoError { .. } => assert false }
+}
+
+priv fn ft_cleanup_home(home: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(home.clone()) catch { std.sys.IoError { .. } => false }
+    if exists {
+        std.sys.Fs.remove_tree(home) catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+priv fn ft_dispatch_profile(home: str, req_json: str) -> RouteResult needs { std.sys.Fs } {
+    let doc = std.json.Doc.parse(req_json) catch { std.json.Bad { .. } => return route_internal("bad test json") }
+    dispatch_profiles_mutations(home, "import_profile", doc.root())
+}
+
+priv fn ft_expect_route_err(res: RouteResult, expected_code: i64) -> str {
+    match res {
+        .Ok { result_json: _ } => { assert false; "" }
+        .Err { code, message } => {
+            assert code == expected_code
+            message.clone()
+        }
+    }
+}
+
+priv fn ft_dispatch_ui(home: str, method: str, req_json: str) -> RouteResult needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(req_json) catch { std.json.Bad { .. } => return route_internal("bad test json") }
+    dispatch_ui(home, method, doc.root())
+}
+
+priv fn ft_dispatch_logging(home: str, method: str, req_json: str) -> RouteResult needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(req_json) catch { std.json.Bad { .. } => return route_internal("bad test json") }
+    dispatch_logging(home, method, doc.root())
+}
+
+priv fn ft_dispatch_backup(home: str, method: str, req_json: str) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
+    let doc = std.json.Doc.parse(req_json) catch { std.json.Bad { .. } => return route_internal("bad test json") }
+    dispatch_backup(home, method, doc.root())
+}
+
+priv fn ft_expect_route_ok(res: RouteResult) -> Option<str> {
+    match res {
+        .Err { code: _, message: _ } => { assert false; .None }
+        .Ok { result_json } => .Some(result_json.clone())
+    }
+}
+
+priv fn ft_doc_str(node: std.json.DocNode, key: str) -> str {
+    let .Some(v) = node.get(key) else { assert false; return "" }
+    let .Some(s) = v.as_str() else { assert false; return "" }
+    s
+}
+
+priv fn ft_doc_bool(node: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = node.get(key) else { assert false; return false }
+    let .Some(b) = v.as_bool() else { assert false; return false }
+    b
+}
+
+priv fn ft_doc_i64(node: std.json.DocNode, key: str) -> i64 {
+    let .Some(v) = node.get(key) else { assert false; return -1 }
+    let .Some(n) = v.as_i64() else { assert false; return -1 }
+    n
+}
+
+priv fn ft_array_len(node: std.json.DocNode) -> u64 {
+    let it = node.elems()
+    let cur = it
+    let count: u64 = 0
+    let more = true
+    while more {
+        match cur.next(node.clone()) {
+            .Some(_) => count += 1
+            .None => more = false
+        }
+    }
+    count
+}
+
+priv fn ft_array_id_at(node: std.json.DocNode, target_idx: u64) -> str {
+    let it = node.elems()
+    let cur = it
+    let idx: u64 = 0
+    let more = true
+    while more {
+        match cur.next(node.clone()) {
+            .Some(el) => {
+                if idx == target_idx {
+                    return ft_doc_str(el, "id")
+                }
+                idx += 1
+            }
+            .None => more = false
+        }
+    }
+    assert false
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure contract tests (VM-safe, no host effects)
+
+test "contract remove_notice_by_id rejects malformed payloads" {
+    match remove_notice_by_id("{not valid json", "n1") {
+        .Malformed => {}
+        _ => assert false
+    }
+    match remove_notice_by_id("[]", "n1") {
+        .Malformed => {}
+        _ => assert false
+    }
+    match remove_notice_by_id("\"bare string\"", "n1") {
+        .Malformed => {}
+        _ => assert false
+    }
+    match remove_notice_by_id("{\"version\":2,\"items\":[]}", "n1") {
+        .Malformed => {}
+        _ => assert false
+    }
+    match remove_notice_by_id("{\"notices\":{\"id\":\"n1\"}}", "n1") {
+        .Malformed => {}
+        _ => assert false
+    }
+}
+
+test "contract remove_notice_by_id reports NotFound accurately" {
+    match remove_notice_by_id("{\"notices\":[]}", "n1") {
+        .NotFound => {}
+        _ => assert false
+    }
+    match remove_notice_by_id("{\"notices\":[{\"id\":\"a\"},{\"id\":\"b\"}]}", "missing") {
+        .NotFound => {}
+        _ => assert false
+    }
+}
+
+test "contract remove_notice_by_id preserves siblings and top-level fields" {
+    let src = "{\"version\":3,\"cursor\":\"c-99\",\"meta\":{\"source\":\"srv\"},\"notices\":[{\"id\":\"n1\",\"title\":\"first\"},{\"id\":\"n2\",\"title\":\"second\"},{\"id\":\"n3\",\"title\":\"third\"}]}"
+    let updated_json = match remove_notice_by_id(src, "n2") {
+        .Updated { json } => json
+        _ => { assert false; return }
+    }
+    let doc = std.json.Doc.parse(updated_json) catch { std.json.Bad { .. } => { assert false; return } }
+    let root = doc.root()
+    assert ft_doc_i64(root.clone(), "version") == 3
+    assert ft_doc_str(root.clone(), "cursor") == "c-99"
+    let .Some(meta) = root.get("meta") else { assert false; return }
+    assert ft_doc_str(meta, "source") == "srv"
+    let .Some(notices) = root.get("notices") else { assert false; return }
+    assert ft_array_len(notices.clone()) == 2
+    assert ft_array_id_at(notices.clone(), 0) == "n1"
+    assert ft_array_id_at(notices, 1) == "n3"
+}
+
+test "contract safe_backup_filename and has_control_bytes boundaries" {
+    assert safe_backup_filename("backup-2026.zip")
+    assert !safe_backup_filename("../evil.zip")
+    assert !safe_backup_filename("dir/backup.zip")
+    assert !safe_backup_filename("notes.txt")
+    assert has_control_bytes("abc\ndef")
+    assert has_control_bytes("abc\tdef")
+    assert has_control_bytes("abc\rdef")
+    assert !has_control_bytes("notice-ok-1")
+}
+
+test "pbt remove_notice_by_id preserves all non-target notices" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ids = ["n0", "n1", "n2", "n3"]
+    let pick_idx = random.pick(ids.len()) % ids.len()
+    let target = ids[pick_idx].clone()
+    let src = "{\"tag\":\"keep\",\"notices\":[{\"id\":\"n0\",\"v\":0},{\"id\":\"n1\",\"v\":1},{\"id\":\"n2\",\"v\":2},{\"id\":\"n3\",\"v\":3}]}"
+    let updated_json = match remove_notice_by_id(src, target.clone()) {
+        .Updated { json } => json
+        _ => { assert false; return }
+    }
+    let doc = std.json.Doc.parse(updated_json) catch { std.json.Bad { .. } => { assert false; return } }
+    let root = doc.root()
+    assert ft_doc_str(root.clone(), "tag") == "keep"
+    let .Some(notices) = root.get("notices") else { assert false; return }
+    assert ft_array_len(notices.clone()) == 3
+    let out_idx: u64 = 0
+    let i: u64 = 0
+    while i < ids.len() {
+        if i != pick_idx {
+            assert ft_array_id_at(notices.clone(), out_idx) == ids[i]
+            out_idx += 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Host-effect fault-injection tests (NO std.Tape, run with --engine native)
+
+test "fault dismiss_notice missing notices.json returns InvalidParams" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_dismiss_missing"
+    ft_reset_home(home.clone())
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"n1\"}}"
+    let msg = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", req), daili_types.ipc_error_number(.InvalidParams))
+    assert msg.contains("not found")
+    let exists = std.sys.Fs.exists("${home}/notices.json") catch { std.sys.IoError { .. } => true }
+    assert !exists
+    ft_cleanup_home(home)
+}
+}
+
+test "fault dismiss_notice malformed JSON and missing notices array return InternalError" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_dismiss_malformed"
+    ft_reset_home(home.clone())
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"n1\"}}"
+
+    // Case A: invalid JSON syntax
+    ft_write_file("${home}/notices.json", "{broken json")
+    let msg_a = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", req.clone()), daili_types.ipc_error_number(.InternalError))
+    assert msg_a.contains("invalid")
+
+    // Case B: valid JSON object missing "notices" array
+    ft_write_file("${home}/notices.json", "{\"version\":1,\"other\":[]}")
+    let msg_b = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", req.clone()), daili_types.ipc_error_number(.InternalError))
+    assert msg_b.contains("invalid")
+
+    // Case C: "notices" is not an array
+    ft_write_file("${home}/notices.json", "{\"notices\":{\"id\":\"n1\"}}")
+    let msg_c = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", req), daili_types.ipc_error_number(.InternalError))
+    assert msg_c.contains("invalid")
+
+    ft_cleanup_home(home)
+}
+}
+
+test "fault dismiss_notice target id missing preserves file and returns InvalidParams" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_dismiss_not_found"
+    ft_reset_home(home.clone())
+    let original = "{\"version\":2,\"notices\":[{\"id\":\"keep-1\",\"title\":\"one\"}]}"
+    ft_write_file("${home}/notices.json", original.clone())
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"nope\"}}"
+    let msg = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", req), daili_types.ipc_error_number(.InvalidParams))
+    assert msg.contains("not found")
+    assert ft_read_file("${home}/notices.json") == original
+    ft_cleanup_home(home)
+}
+}
+
+test "fault dismiss_notice removes only target and persists exact remaining entries" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_dismiss_ok"
+    ft_reset_home(home.clone())
+    let initial = "{\"version\":7,\"cursor\":\"abc\",\"notices\":[{\"id\":\"n1\",\"title\":\"alpha\"},{\"id\":\"n2\",\"title\":\"beta\"},{\"id\":\"n3\",\"title\":\"gamma\"}]}"
+    ft_write_file("${home}/notices.json", initial)
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"n2\"}}"
+    let .Some(res_json) = ft_expect_route_ok(ft_dispatch_ui(home.clone(), "dismiss_notice", req)) else { assert false; return }
+    let res_doc = std.json.Doc.parse(res_json) catch { std.json.Bad { .. } => { assert false; return } }
+    let res = res_doc.root()
+    assert ft_doc_bool(res.clone(), "dismissed")
+    assert ft_doc_str(res, "id") == "n2"
+
+    let persisted = ft_read_file("${home}/notices.json")
+    let doc = std.json.Doc.parse(persisted) catch { std.json.Bad { .. } => { assert false; return } }
+    let root = doc.root()
+    assert ft_doc_i64(root.clone(), "version") == 7
+    assert ft_doc_str(root.clone(), "cursor") == "abc"
+    let .Some(notices) = root.get("notices") else { assert false; return }
+    assert ft_array_len(notices.clone()) == 2
+    assert ft_array_id_at(notices.clone(), 0) == "n1"
+    assert ft_array_id_at(notices, 1) == "n3"
+    ft_cleanup_home(home)
+}
+}
+
+test "fault dismiss_notice rejects empty whitespace and control-char ids" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_dismiss_bad_id"
+    ft_reset_home(home.clone())
+    ft_write_file("${home}/notices.json", "{\"notices\":[{\"id\":\"n1\"}]}")
+    let inv = daili_types.ipc_error_number(.InvalidParams)
+
+    let _ = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"   \"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"n1\\n\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"n1\\t\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"dismiss_notice\",\"params\":{}}"), inv)
+
+    ft_cleanup_home(home)
+}
+}
+
+test "fault dismiss_notice directory collision returns InternalError" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_dismiss_dir"
+    ft_reset_home(home.clone())
+    std.sys.Fs.make_dir_all("${home}/notices.json") catch { std.sys.IoError { .. } => assert false }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"dismiss_notice\",\"params\":{\"id\":\"n1\"}}"
+    let _ = ft_expect_route_err(ft_dispatch_ui(home.clone(), "dismiss_notice", req), daili_types.ipc_error_number(.InternalError))
+    ft_cleanup_home(home)
+}
+}
+
+test "fault import_profile invalid params and unsafe path rejected" { provide { std.sys.MemFs } {
+    let home = "/tmp/daili_ft_import_bad"
+    ft_reset_home(home.clone())
+    let inv = daili_types.ipc_error_number(.InvalidParams)
+
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"import_profile\",\"params\":{\"name\":\"p1\",\"file_path\":\"../escape.yaml\",\"content\":\"port: 7890\\n\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"import_profile\",\"params\":{\"name\":\"p1\",\"file_path\":\"/etc/passwd\",\"content\":\"port: 7890\\n\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"import_profile\",\"params\":{\"name\":\"p1\",\"file_path\":\"profiles/r.yaml\",\"kind\":\"remote\",\"content\":\"port: 7890\\n\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"import_profile\",\"params\":{\"name\":\"p1\",\"file_path\":\"profiles/bad.yaml\",\"content\":\"\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"import_profile\"}"), inv)
+
+    ft_cleanup_home(home)
+}
+}
+
+test "fault import_profile rolls back new and existing file when profiles.json is broken" { provide { std.sys.MemFs } {
+    let home = "/tmp/daili_ft_import_rollback"
+    ft_reset_home(home.clone())
+    ft_write_file("${home}/profiles.json", "{corrupted-json")
+
+    // Case A: file did not exist before -> must be removed on rollback
+    let new_rel = "profiles/new_one.yaml"
+    let req_new = "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"import_profile\",\"params\":{\"name\":\"new1\",\"file_path\":\"${new_rel}\",\"content\":\"mixed-port: 7890\\n\"}}"
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), req_new), daili_types.ipc_error_number(.InternalError))
+    let new_exists = std.sys.Fs.exists("${home}/${new_rel}") catch { std.sys.IoError { .. } => true }
+    assert !new_exists
+
+    // Case B: file existed before -> must be restored to prior content on rollback
+    let old_rel = "profiles/existing.yaml"
+    let old_body = "mixed-port: 7891\n"
+    ft_write_file("${home}/${old_rel}", old_body.clone())
+    let req_old = "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"import_profile\",\"params\":{\"name\":\"old1\",\"file_path\":\"${old_rel}\",\"content\":\"mixed-port: 9999\\n\"}}"
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), req_old), daili_types.ipc_error_number(.InternalError))
+    assert ft_read_file("${home}/${old_rel}") == old_body
+
+    ft_cleanup_home(home)
+}
+}
+
+test "fault import_profile write failure when target path is a directory" { provide { std.sys.MemFs } {
+    let home = "/tmp/daili_ft_import_dir"
+    ft_reset_home(home.clone())
+    std.sys.Fs.make_dir_all("${home}/profiles/dir_target.yaml") catch { std.sys.IoError { .. } => assert false }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"import_profile\",\"params\":{\"name\":\"d1\",\"file_path\":\"profiles/dir_target.yaml\",\"content\":\"mixed-port: 7890\\n\"}}"
+    let _ = ft_expect_route_err(ft_dispatch_profile(home.clone(), req), daili_types.ipc_error_number(.InternalError))
+    ft_cleanup_home(home)
+}
+}
+
+test "fault restore_webdav_backup missing config and unsafe filenames rejected" { provide { std.sys.MemFs, std.sys.Net.Live } {
+    let home = "/tmp/daili_ft_restore_webdav"
+    ft_reset_home(home.clone())
+
+    // Missing webdav.json -> Unavailable (-32003)
+    let req_missing = "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"restore_webdav_backup\",\"params\":{\"name\":\"backup.zip\"}}"
+    let msg_missing = ft_expect_route_err(ft_dispatch_backup(home.clone(), "restore_webdav_backup", req_missing), daili_types.ipc_error_number(.Unavailable))
+    assert msg_missing.contains("webdav config not set")
+
+    // With webdav.json configured, unsafe/missing backup names -> InvalidParams (-32602)
+    ft_write_file("${home}/webdav.json", "{\"url\":\"http://127.0.0.1:1/dav\",\"username\":\"\",\"password\":\"\",\"retention_count\":5}")
+    let inv = daili_types.ipc_error_number(.InvalidParams)
+    let _ = ft_expect_route_err(ft_dispatch_backup(home.clone(), "restore_webdav_backup", "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"restore_webdav_backup\",\"params\":{}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_backup(home.clone(), "restore_webdav_backup", "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"restore_webdav_backup\",\"params\":{\"name\":\"../evil.zip\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_backup(home.clone(), "restore_webdav_backup", "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"restore_webdav_backup\",\"params\":{\"name\":\"sub/evil.zip\"}}"), inv)
+    let _ = ft_expect_route_err(ft_dispatch_backup(home.clone(), "restore_webdav_backup", "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"restore_webdav_backup\",\"params\":{\"name\":\"not_a_zip.txt\"}}"), inv)
+
+    ft_cleanup_home(home)
+}
+}
+
+test "fault clear_logs rejects extra params and propagates write failures" { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let home = "/tmp/daili_ft_clear_logs"
+    ft_reset_home(home.clone())
+
+    // Extra parameter rejected
+    let _ = ft_expect_route_err(ft_dispatch_logging(home.clone(), "clear_logs", "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"clear_logs\",\"params\":{\"force\":true}}"), daili_types.ipc_error_number(.InvalidParams))
+
+    // clash.log is a directory -> InternalError, never cleared:true
+    std.sys.Fs.make_dir_all("${home}/logs/clash.log") catch { std.sys.IoError { .. } => assert false }
+    let msg1 = ft_expect_route_err(ft_dispatch_logging(home.clone(), "clear_logs", "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"clear_logs\"}"), daili_types.ipc_error_number(.InternalError))
+    assert msg1.contains("clash.log")
+
+    // Fix clash.log, make runtime.log a directory -> InternalError on second write
+    std.sys.Fs.remove_tree("${home}/logs/clash.log") catch { std.sys.IoError { .. } => assert false }
+    ft_write_file("${home}/logs/clash.log", "line1\n")
+    std.sys.Fs.make_dir_all("${home}/logs/runtime.log") catch { std.sys.IoError { .. } => assert false }
+    let msg2 = ft_expect_route_err(ft_dispatch_logging(home.clone(), "clear_logs", "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"clear_logs\"}"), daili_types.ipc_error_number(.InternalError))
+    assert msg2.contains("runtime.log")
+
+    // Clean happy path clears both files
+    std.sys.Fs.remove_tree("${home}/logs/runtime.log") catch { std.sys.IoError { .. } => assert false }
+    ft_write_file("${home}/logs/runtime.log", "rt1\n")
+    let .Some(res_json) = ft_expect_route_ok(ft_dispatch_logging(home.clone(), "clear_logs", "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"clear_logs\"}")) else { assert false; return }
+    let res_doc = std.json.Doc.parse(res_json) catch { std.json.Bad { .. } => { assert false; return } }
+    let res = res_doc.root()
+    assert ft_doc_bool(res, "cleared")
+    assert ft_read_file("${home}/logs/clash.log") == ""
+    assert ft_read_file("${home}/logs/runtime.log") == ""
+
+    ft_cleanup_home(home)
+}
+}

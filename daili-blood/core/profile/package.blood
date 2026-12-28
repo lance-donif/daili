@@ -13,4 +13,5 @@ Package {
         description: "Clash Verge Rev rewritten in Blood (profile manager and config persistence)"
         company: "daili"
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -175,3 +175,96 @@ test "pbt known directory plans are stable across OS variants" (seed: u64, mut r
     }
 }
 
+priv fn query_returns_unsupported(os_kind: OsKind) -> bool {
+    try {
+        let snap = query_os_sysinfo_contract(os_kind)?
+        snap.cpu_count == 0u32 && false
+    } catch {
+        SysinfoError.UnsupportedOs => true
+        SysinfoError.BufferTooSmall => false
+        SysinfoError.InvalidArgument => false
+    }
+}
+
+test "sysinfo_ffi contract unit tests" {
+    assert query_returns_unsupported(.Windows)
+    assert query_returns_unsupported(.MacOS)
+    assert query_returns_unsupported(.Linux)
+    assert query_returns_unsupported(.Unknown)
+
+    assert is_valid_hostname("localhost")
+    assert is_valid_hostname("host-01.example.com")
+    assert is_valid_hostname("A")
+    assert is_valid_hostname("node1.local")
+    assert !is_valid_hostname("")
+    assert !is_valid_hostname("-bad")
+    assert !is_valid_hostname("bad-")
+    assert !is_valid_hostname(".leading.dot")
+    assert !is_valid_hostname("trailing.dot.")
+    assert !is_valid_hostname("double..dot")
+    assert !is_valid_hostname("bad_underscore")
+    assert !is_valid_hostname("has space")
+    assert !is_valid_hostname("a.-b.com")
+    assert !is_valid_hostname("a.b-.com")
+
+    let snap = SystemInfoSnapshot {
+        os_name: "windows"
+        host_name: "win-dev-01"
+        arch: "x86_64"
+        uptime_sec: 3661u64
+        cpu_count: 8u32
+    }
+    assert format_sysinfo_summary(snap) == "os=windows host=win-dev-01 arch=x86_64 cpus=8 uptime=01:01:01"
+
+    let empty_snap = SystemInfoSnapshot {
+        os_name: ""
+        host_name: "   "
+        arch: ""
+        uptime_sec: 0u64
+        cpu_count: 0u32
+    }
+    assert format_sysinfo_summary(empty_snap) == "os=unknown host=unknown arch=unknown cpus=0 uptime=00:00:00"
+}
+
+test "pbt sysinfo hostname and summary invariants" (seed: u64, mut random: std.Tape) {
+    let seed_tag: u64 = seed
+    assert seed_tag == seed
+
+    let os_kind = pick_os(random.pick(4))
+    assert query_returns_unsupported(os_kind)
+
+    let os_name = match os_kind {
+        .Windows => "windows"
+        .MacOS => "macos"
+        .Linux => "linux"
+        .Unknown => "unknown"
+    }
+    let hosts: Vec<str> = ["localhost", "edge-01", "proxy.internal", "alpha-beta-9"]
+    let host = hosts[random.pick(4)].clone()
+    assert is_valid_hostname(host.clone())
+
+    let bad_hosts: Vec<str> = ["", "-bad", "bad-", "a..b", "bad_host", "a b", ".x", "x."]
+    let bad_host = bad_hosts[random.pick(8)].clone()
+    assert !is_valid_hostname(bad_host)
+
+    let arches: Vec<str> = ["x86_64", "aarch64", "x86"]
+    let arch = arches[random.pick(3)].clone()
+    let uptime: u64 = random.pick(200000)
+    let cpus: u32 = (random.pick(64) + 1u64).to_u32()
+
+    let snap = SystemInfoSnapshot {
+        os_name: os_name.clone()
+        host_name: host.clone()
+        arch: arch.clone()
+        uptime_sec: uptime
+        cpu_count: cpus
+    }
+    let s1 = format_sysinfo_summary(snap.clone())
+    let s2 = format_sysinfo_summary(snap)
+    assert s1 == s2
+    assert s1.contains("os=${os_name}")
+    assert s1.contains("host=${host}")
+    assert s1.contains("arch=${arch}")
+    assert s1.contains("cpus=${cpus}")
+    assert s1.contains("uptime=${format_uptime_hms(uptime)}")
+}

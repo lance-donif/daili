@@ -1,0 +1,736 @@
+namespace daili_desktop
+
+// Pure Blood domain state slices and reducers for all 8 desktop pages.
+// Keeps page state isolated to avoid bloating a monolithic root State.
+
+fn normalize_proxy_mode(mode: str) -> Option<str> {
+    let lower = mode.lower()
+    if lower == "rule" || lower == "global" || lower == "direct" {
+        .Some(lower)
+    } else {
+        .None
+    }
+}
+
+fn normalize_log_level(level: str) -> Option<str> {
+    let lower = level.lower()
+    if lower == "debug" || lower == "info" || lower == "warning" || lower == "warn" || lower == "error" || lower == "silent" {
+        if lower == "warn" { .Some("warning") } else { .Some(lower) }
+    } else {
+        .None
+    }
+}
+
+fn vec_str_contains(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn remove_str_at(items: Vec<str>, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i != index {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn remove_str_value(items: Vec<str>, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] != target {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+// 1. HomeSlice
+@derive(Eq, Show)
+pub struct HomeSlice {
+    pub core_running: bool,
+    pub sysproxy_enabled: bool,
+    pub tun_enabled: bool,
+    pub mode: str,
+    pub active_profile_name: str,
+    pub active_proxy_name: str,
+    pub traffic_up_bps: u64,
+    pub traffic_down_bps: u64,
+    pub notices: Vec<str>,
+    pub card_show_traffic: bool,
+    pub card_show_ip: bool,
+    pub card_show_proxy: bool,
+}
+
+pub fn new_home_slice() -> HomeSlice {
+    let notices: Vec<str> = []
+    HomeSlice {
+        core_running: false,
+        sysproxy_enabled: false,
+        tun_enabled: false,
+        mode: "rule",
+        active_profile_name: "",
+        active_proxy_name: "",
+        traffic_up_bps: 0u64,
+        traffic_down_bps: 0u64,
+        notices: notices,
+        card_show_traffic: true,
+        card_show_ip: true,
+        card_show_proxy: true,
+    }
+}
+
+@derive(Eq, Show)
+pub enum HomeMsg {
+    SetCoreRunning { running: bool }
+    SetSysproxyEnabled { enabled: bool }
+    SetTunEnabled { enabled: bool }
+    SetMode { mode: str }
+    SetActiveProfileName { name: str }
+    SetActiveProxyName { name: str }
+    SetTraffic { up_bps: u64, down_bps: u64 }
+    PushNotice { text: str }
+    DismissNotice { index: u64 }
+    ClearNotices
+    SetCardVisibility { show_traffic: bool, show_ip: bool, show_proxy: bool }
+}
+
+pub fn dismiss_notice(mut slice: HomeSlice, index: u64) -> bool {
+    if index >= slice.notices.len() {
+        return false
+    }
+    slice.notices = remove_str_at(slice.notices.clone(), index)
+    true
+}
+
+pub fn apply_home_msg(mut slice: HomeSlice, msg: HomeMsg) -> bool {
+    match msg {
+        .SetCoreRunning { running } => { slice.core_running = running; true }
+        .SetSysproxyEnabled { enabled } => { slice.sysproxy_enabled = enabled; true }
+        .SetTunEnabled { enabled } => { slice.tun_enabled = enabled; true }
+        .SetMode { mode } => {
+            match normalize_proxy_mode(mode) {
+                .Some(norm) => { slice.mode = norm; true }
+                .None => false,
+            }
+        }
+        .SetActiveProfileName { name } => { slice.active_profile_name = name.clone(); true }
+        .SetActiveProxyName { name } => { slice.active_proxy_name = name.clone(); true }
+        .SetTraffic { up_bps, down_bps } => { slice.traffic_up_bps = up_bps; slice.traffic_down_bps = down_bps; true }
+        .PushNotice { text } => { slice.notices.push(text.clone()); true }
+        .DismissNotice { index } => dismiss_notice(mut slice, index),
+        .ClearNotices => { let empty: Vec<str> = []; slice.notices = empty; true }
+        .SetCardVisibility { show_traffic, show_ip, show_proxy } => {
+            slice.card_show_traffic = show_traffic
+            slice.card_show_ip = show_ip
+            slice.card_show_proxy = show_proxy
+            true
+        }
+    }
+}
+
+// 2. ProxiesSlice
+@derive(Copy, Eq, Show)
+pub enum ProxySortMode {
+    Default
+    DelayAsc
+    NameAsc
+}
+
+@derive(Eq, Show)
+pub struct ProxyGroupSummary {
+    pub name: str,
+    pub kind: str,
+    pub selected: str,
+    pub nodes: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectNodeOutcome {
+    Selected
+    GroupNotFound
+    NodeNotFound
+}
+
+@derive(Eq, Show)
+pub struct ProxiesSlice {
+    pub mode: str,
+    pub groups: Vec<ProxyGroupSummary>,
+    pub selected_group: str,
+    pub search_query: str,
+    pub sort_mode: ProxySortMode,
+    pub hide_unavailable: bool,
+    pub collapsed_groups: Vec<str>,
+}
+
+pub fn new_proxies_slice() -> ProxiesSlice {
+    let groups: Vec<ProxyGroupSummary> = []
+    let collapsed: Vec<str> = []
+    ProxiesSlice {
+        mode: "rule",
+        groups: groups,
+        selected_group: "",
+        search_query: "",
+        sort_mode: .Default,
+        hide_unavailable: false,
+        collapsed_groups: collapsed,
+    }
+}
+
+@derive(Eq, Show)
+pub enum ProxiesMsg {
+    SetMode { mode: str }
+    SetGroups { groups: Vec<ProxyGroupSummary> }
+    SelectGroup { group_name: str }
+    SetSearchQuery { query: str }
+    SetSortMode { sort_mode: ProxySortMode }
+    SetHideUnavailable { hide: bool }
+    ToggleGroupCollapsed { group_name: str }
+    SelectNode { group_name: str, node_name: str }
+}
+
+pub fn is_group_collapsed(slice: ProxiesSlice, group_name: str) -> bool {
+    vec_str_contains(slice.collapsed_groups, group_name)
+}
+
+pub fn toggle_group_collapsed(mut slice: ProxiesSlice, group_name: str) -> bool {
+    if vec_str_contains(slice.collapsed_groups.clone(), group_name.clone()) {
+        slice.collapsed_groups = remove_str_value(slice.collapsed_groups.clone(), group_name)
+        false
+    } else {
+        slice.collapsed_groups.push(group_name.clone())
+        true
+    }
+}
+
+pub fn select_node(mut slice: ProxiesSlice, group_name: str, node_name: str) -> SelectNodeOutcome {
+    let i: u64 = 0u64
+    while i < slice.groups.len() {
+        let g = slice.groups[i].clone()
+        if g.name == group_name {
+            if !vec_str_contains(g.nodes.clone(), node_name.clone()) {
+                return .NodeNotFound
+            }
+            slice.groups[i] = ProxyGroupSummary {
+                name: g.name,
+                kind: g.kind,
+                selected: node_name.clone(),
+                nodes: g.nodes,
+            }
+            slice.selected_group = group_name.clone()
+            return .Selected
+        }
+        i += 1u64
+    }
+    .GroupNotFound
+}
+
+pub fn apply_proxies_msg(mut slice: ProxiesSlice, msg: ProxiesMsg) -> SelectNodeOutcome {
+    match msg {
+        .SetMode { mode } => {
+            match normalize_proxy_mode(mode) {
+                .Some(norm) => { slice.mode = norm }
+                .None => {}
+            }
+            .Selected
+        }
+        .SetGroups { groups } => { slice.groups = groups.clone(); .Selected }
+        .SelectGroup { group_name } => {
+            let i: u64 = 0u64
+            while i < slice.groups.len() {
+                if slice.groups[i].name == group_name {
+                    slice.selected_group = group_name.clone()
+                    return .Selected
+                }
+                i += 1u64
+            }
+            .GroupNotFound
+        }
+        .SetSearchQuery { query } => { slice.search_query = query.clone(); .Selected }
+        .SetSortMode { sort_mode } => { slice.sort_mode = sort_mode; .Selected }
+        .SetHideUnavailable { hide } => { slice.hide_unavailable = hide; .Selected }
+        .ToggleGroupCollapsed { group_name } => { let _ = toggle_group_collapsed(mut slice, group_name); .Selected }
+        .SelectNode { group_name, node_name } => select_node(mut slice, group_name, node_name),
+    }
+}
+
+// 3. ProfilesSlice
+@derive(Eq, Show)
+pub struct ProfileSummary {
+    pub id: str,
+    pub name: str,
+    pub is_remote: bool,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub expire_unix: u64,
+}
+
+@derive(Eq, Show)
+pub struct ProfilesSlice {
+    pub items: Vec<ProfileSummary>,
+    pub active_id: str,
+    pub updating: bool,
+    pub last_error: Option<str>,
+}
+
+pub fn new_profiles_slice() -> ProfilesSlice {
+    let items: Vec<ProfileSummary> = []
+    ProfilesSlice { items: items, active_id: "", updating: false, last_error: .None }
+}
+
+@derive(Eq, Show)
+pub enum ProfilesMsg {
+    AddProfile { profile: ProfileSummary }
+    SelectProfile { id: str }
+    RemoveProfile { id: str }
+    SetUpdating { updating: bool }
+    SetError { error: Option<str> }
+}
+
+pub fn select_profile(mut slice: ProfilesSlice, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        if slice.items[i].id == id {
+            slice.active_id = id.clone()
+            slice.last_error = .None
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn remove_profile(mut slice: ProfilesSlice, id: str) -> bool {
+    let out: Vec<ProfileSummary> = []
+    let found = false
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let item = slice.items[i].clone()
+        if item.id == id { found = true } else { out.push(item) }
+        i += 1u64
+    }
+    if !found { return false }
+    slice.items = out
+    if slice.active_id == id { slice.active_id = "" }
+    true
+}
+
+pub fn apply_profiles_msg(mut slice: ProfilesSlice, msg: ProfilesMsg) -> bool {
+    match msg {
+        .AddProfile { profile } => { slice.items.push(profile.clone()); true }
+        .SelectProfile { id } => select_profile(mut slice, id),
+        .RemoveProfile { id } => remove_profile(mut slice, id),
+        .SetUpdating { updating } => { slice.updating = updating; true }
+        .SetError { error } => { slice.last_error = error.clone(); true }
+    }
+}
+
+// 4. ConnectionsSlice
+pub const DEFAULT_MAX_CONNECTIONS: u64 = 500u64
+
+@derive(Eq, Show)
+pub struct ConnectionSummary {
+    pub id: str,
+    pub host: str,
+    pub network: str,
+    pub rule: str,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub closed: bool,
+}
+
+@derive(Eq, Show)
+pub struct ConnectionsSlice {
+    pub items: Vec<ConnectionSummary>,
+    pub paused: bool,
+    pub show_closed: bool,
+    pub search_query: str,
+    pub total_up: u64,
+    pub total_down: u64,
+    pub max_items: u64,
+}
+
+pub fn new_connections_slice_with_limit(max_items: u64) -> ConnectionsSlice {
+    let items: Vec<ConnectionSummary> = []
+    let bound = if max_items == 0u64 { 1u64 } else { max_items }
+    ConnectionsSlice {
+        items: items,
+        paused: false,
+        show_closed: true,
+        search_query: "",
+        total_up: 0u64,
+        total_down: 0u64,
+        max_items: bound,
+    }
+}
+
+pub fn new_connections_slice() -> ConnectionsSlice {
+    new_connections_slice_with_limit(DEFAULT_MAX_CONNECTIONS)
+}
+
+@derive(Eq, Show)
+pub enum ConnectionsMsg {
+    PushConnection { conn: ConnectionSummary }
+    SetPaused { paused: bool }
+    SetShowClosed { show: bool }
+    SetSearchQuery { query: str }
+    CloseAll
+}
+
+fn trim_oldest_connections(items: Vec<ConnectionSummary>, max_items: u64) -> Vec<ConnectionSummary> {
+    let n = items.len()
+    if n <= max_items { return items.clone() }
+    let drop_count = n - max_items
+    let out: Vec<ConnectionSummary> = []
+    let i: u64 = drop_count
+    while i < n { out.push(items[i].clone()); i += 1u64 }
+    out
+}
+
+pub fn push_connection(mut slice: ConnectionsSlice, conn: ConnectionSummary) -> bool {
+    if slice.paused { return false }
+    let bound = if slice.max_items == 0u64 { 1u64 } else { slice.max_items }
+    slice.total_up = slice.total_up + conn.up_bytes
+    slice.total_down = slice.total_down + conn.down_bytes
+    slice.items.push(conn.clone())
+    if slice.items.len() > bound {
+        slice.items = trim_oldest_connections(slice.items.clone(), bound)
+    }
+    true
+}
+
+pub fn close_all_connections(mut slice: ConnectionsSlice) -> u64 {
+    let closed_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let c = slice.items[i].clone()
+        if !c.closed {
+            slice.items[i] = ConnectionSummary {
+                id: c.id, host: c.host, network: c.network, rule: c.rule,
+                up_bytes: c.up_bytes, down_bytes: c.down_bytes, closed: true,
+            }
+            closed_count += 1u64
+        }
+        i += 1u64
+    }
+    closed_count
+}
+
+pub fn apply_connections_msg(mut slice: ConnectionsSlice, msg: ConnectionsMsg) -> u64 {
+    match msg {
+        .PushConnection { conn } => if push_connection(mut slice, conn) { 1u64 } else { 0u64 },
+        .SetPaused { paused } => { slice.paused = paused; 0u64 }
+        .SetShowClosed { show } => { slice.show_closed = show; 0u64 }
+        .SetSearchQuery { query } => { slice.search_query = query.clone(); 0u64 }
+        .CloseAll => close_all_connections(mut slice),
+    }
+}
+
+// 5. RulesSlice
+@derive(Eq, Show)
+pub struct RuleSummary {
+    pub rule_type: str,
+    pub payload: str,
+    pub proxy: str,
+}
+
+@derive(Eq, Show)
+pub struct RulesSlice {
+    pub items: Vec<RuleSummary>,
+    pub search_query: str,
+    pub type_filter: str,
+    pub provider_count: u64,
+}
+
+pub fn new_rules_slice() -> RulesSlice {
+    let items: Vec<RuleSummary> = []
+    RulesSlice { items: items, search_query: "", type_filter: "", provider_count: 0u64 }
+}
+
+@derive(Eq, Show)
+pub enum RulesMsg {
+    SetRules { items: Vec<RuleSummary> }
+    AddRule { rule: RuleSummary }
+    SetSearchQuery { query: str }
+    SetTypeFilter { rule_type: str }
+    SetProviderCount { count: u64 }
+}
+
+pub fn count_matching_rules(slice: RulesSlice) -> u64 {
+    let q = slice.search_query.lower()
+    let tf = slice.type_filter.lower()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let r = slice.items[i].clone()
+        let type_ok = tf == "" || r.rule_type.lower() == tf
+        let query_ok = q == "" || r.payload.lower().contains(q.clone()) || r.proxy.lower().contains(q.clone())
+        if type_ok && query_ok { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+pub fn apply_rules_msg(mut slice: RulesSlice, msg: RulesMsg) -> u64 {
+    match msg {
+        .SetRules { items } => { slice.items = items.clone(); slice.items.len() }
+        .AddRule { rule } => { slice.items.push(rule.clone()); slice.items.len() }
+        .SetSearchQuery { query } => { slice.search_query = query.clone(); count_matching_rules(slice.clone()) }
+        .SetTypeFilter { rule_type } => { slice.type_filter = rule_type.clone(); count_matching_rules(slice.clone()) }
+        .SetProviderCount { count } => { slice.provider_count = count; count }
+    }
+}
+
+// 6. LogsSlice
+pub const DEFAULT_MAX_LOGS: u64 = 1000u64
+
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub level: str,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct LogsSlice {
+    pub lines: Vec<LogEntry>,
+    pub max_lines: u64,
+    pub level_filter: str,
+    pub search_query: str,
+    pub paused: bool,
+}
+
+pub fn new_logs_slice_with_limit(max_lines: u64) -> LogsSlice {
+    let lines: Vec<LogEntry> = []
+    let bound = if max_lines == 0u64 { 1u64 } else { max_lines }
+    LogsSlice { lines: lines, max_lines: bound, level_filter: "", search_query: "", paused: false }
+}
+
+pub fn new_logs_slice() -> LogsSlice {
+    new_logs_slice_with_limit(DEFAULT_MAX_LOGS)
+}
+
+@derive(Eq, Show)
+pub enum LogsMsg {
+    PushLog { level: str, text: str }
+    SetPaused { paused: bool }
+    SetLevelFilter { level: str }
+    SetSearchQuery { query: str }
+    ClearLogs
+}
+
+fn trim_oldest_logs(lines: Vec<LogEntry>, max_lines: u64) -> Vec<LogEntry> {
+    let n = lines.len()
+    if n <= max_lines { return lines.clone() }
+    let drop_count = n - max_lines
+    let out: Vec<LogEntry> = []
+    let i: u64 = drop_count
+    while i < n { out.push(lines[i].clone()); i += 1u64 }
+    out
+}
+
+pub fn push_log(mut slice: LogsSlice, level: str, text: str) -> bool {
+    if slice.paused { return false }
+    let bound = if slice.max_lines == 0u64 { 1u64 } else { slice.max_lines }
+    slice.lines.push(LogEntry { level: level.clone(), text: text.clone() })
+    if slice.lines.len() > bound {
+        slice.lines = trim_oldest_logs(slice.lines.clone(), bound)
+    }
+    true
+}
+
+pub fn clear_logs(mut slice: LogsSlice) {
+    let empty: Vec<LogEntry> = []
+    slice.lines = empty
+}
+
+pub fn apply_logs_msg(mut slice: LogsSlice, msg: LogsMsg) -> bool {
+    match msg {
+        .PushLog { level, text } => push_log(mut slice, level, text),
+        .SetPaused { paused } => { slice.paused = paused; true }
+        .SetLevelFilter { level } => { slice.level_filter = level.clone(); true }
+        .SetSearchQuery { query } => { slice.search_query = query.clone(); true }
+        .ClearLogs => { clear_logs(mut slice); true }
+    }
+}
+
+// 7. TestsSlice
+@derive(Copy, Eq, Show)
+pub enum UnlockTestStatus {
+    Idle
+    Testing
+    Unlocked
+    Restricted
+    Timeout
+    Error
+}
+
+@derive(Eq, Show)
+pub struct UnlockTestItem {
+    pub id: str,
+    pub name: str,
+    pub url: str,
+    pub status: UnlockTestStatus,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct TestsSlice {
+    pub items: Vec<UnlockTestItem>,
+    pub custom_url: str,
+}
+
+pub fn new_tests_slice() -> TestsSlice {
+    let items: Vec<UnlockTestItem> = [
+        UnlockTestItem { id: "youtube", name: "YouTube", url: "https://www.youtube.com/premium", status: .Idle, detail: "" },
+        UnlockTestItem { id: "netflix", name: "Netflix", url: "https://www.netflix.com", status: .Idle, detail: "" },
+        UnlockTestItem { id: "disney", name: "Disney+", url: "https://www.disneyplus.com", status: .Idle, detail: "" },
+        UnlockTestItem { id: "chatgpt", name: "ChatGPT", url: "https://chatgpt.com", status: .Idle, detail: "" },
+        UnlockTestItem { id: "tiktok", name: "TikTok", url: "https://www.tiktok.com", status: .Idle, detail: "" },
+        UnlockTestItem { id: "spotify", name: "Spotify", url: "https://open.spotify.com", status: .Idle, detail: "" },
+        UnlockTestItem { id: "bilibili", name: "Bilibili", url: "https://www.bilibili.com", status: .Idle, detail: "" },
+    ]
+    TestsSlice { items: items, custom_url: "" }
+}
+
+@derive(Eq, Show)
+pub enum TestsMsg {
+    SetCustomUrl { url: str }
+    StartTest { id: str }
+    FinishTest { id: str, status: UnlockTestStatus, detail: str }
+}
+
+pub fn start_test(mut slice: TestsSlice, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let item = slice.items[i].clone()
+        if item.id == id {
+            slice.items[i] = UnlockTestItem { id: item.id, name: item.name, url: item.url, status: .Testing, detail: "" }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn finish_test(mut slice: TestsSlice, id: str, status: UnlockTestStatus, detail: str) -> bool {
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        let item = slice.items[i].clone()
+        if item.id == id {
+            slice.items[i] = UnlockTestItem { id: item.id, name: item.name, url: item.url, status: status, detail: detail.clone() }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn apply_tests_msg(mut slice: TestsSlice, msg: TestsMsg) -> bool {
+    match msg {
+        .SetCustomUrl { url } => { slice.custom_url = url.clone(); true }
+        .StartTest { id } => start_test(mut slice, id),
+        .FinishTest { id, status, detail } => finish_test(mut slice, id, status, detail),
+    }
+}
+
+// 8. SettingsSlice
+pub const MIN_IPC_TIMEOUT_MS: u64 = 500u64
+pub const MAX_IPC_TIMEOUT_MS: u64 = 60000u64
+
+@derive(Eq, Show)
+pub struct SettingsSlice {
+    pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub ipv6: bool,
+    pub unified_delay: bool,
+    pub tcp_concurrent: bool,
+    pub log_level: str,
+    pub autostart: bool,
+    pub silent_start: bool,
+    pub proxy_bypass: str,
+    pub ipc_port: u16,
+    pub ipc_timeout_ms: u64,
+}
+
+pub fn new_settings_slice() -> SettingsSlice {
+    SettingsSlice {
+        mixed_port: 7897u16,
+        allow_lan: false,
+        ipv6: false,
+        unified_delay: true,
+        tcp_concurrent: true,
+        log_level: "info",
+        autostart: false,
+        silent_start: false,
+        proxy_bypass: "localhost,127.0.0.1,::1",
+        ipc_port: 7898u16,
+        ipc_timeout_ms: 5000u64,
+    }
+}
+
+@derive(Eq, Show)
+pub enum SettingsMsg {
+    SetMixedPort { port: u16 }
+    SetAllowLan { allow: bool }
+    SetIpv6 { enabled: bool }
+    SetUnifiedDelay { enabled: bool }
+    SetTcpConcurrent { enabled: bool }
+    SetLogLevel { level: str }
+    SetAutostart { enabled: bool }
+    SetSilentStart { enabled: bool }
+    SetProxyBypass { bypass: str }
+    SetIpcPort { port: u16 }
+    SetIpcTimeoutMs { timeout_ms: u64 }
+}
+
+pub fn set_mixed_port(mut slice: SettingsSlice, port: u16) -> bool {
+    if port == 0u16 { return false }
+    slice.mixed_port = port
+    true
+}
+
+pub fn set_ipc_port(mut slice: SettingsSlice, port: u16) -> bool {
+    if port == 0u16 { return false }
+    slice.ipc_port = port
+    true
+}
+
+pub fn set_ipc_timeout_ms(mut slice: SettingsSlice, timeout_ms: u64) -> bool {
+    if timeout_ms < MIN_IPC_TIMEOUT_MS || timeout_ms > MAX_IPC_TIMEOUT_MS { return false }
+    slice.ipc_timeout_ms = timeout_ms
+    true
+}
+
+pub fn set_log_level(mut slice: SettingsSlice, level: str) -> bool {
+    match normalize_log_level(level) {
+        .Some(norm) => { slice.log_level = norm; true }
+        .None => false,
+    }
+}
+
+pub fn apply_settings_msg(mut slice: SettingsSlice, msg: SettingsMsg) -> bool {
+    match msg {
+        .SetMixedPort { port } => set_mixed_port(mut slice, port),
+        .SetAllowLan { allow } => { slice.allow_lan = allow; true }
+        .SetIpv6 { enabled } => { slice.ipv6 = enabled; true }
+        .SetUnifiedDelay { enabled } => { slice.unified_delay = enabled; true }
+        .SetTcpConcurrent { enabled } => { slice.tcp_concurrent = enabled; true }
+        .SetLogLevel { level } => set_log_level(mut slice, level),
+        .SetAutostart { enabled } => { slice.autostart = enabled; true }
+        .SetSilentStart { enabled } => { slice.silent_start = enabled; true }
+        .SetProxyBypass { bypass } => { slice.proxy_bypass = bypass.clone(); true }
+        .SetIpcPort { port } => set_ipc_port(mut slice, port),
+        .SetIpcTimeoutMs { timeout_ms } => set_ipc_timeout_ms(mut slice, timeout_ms),
+    }
+}

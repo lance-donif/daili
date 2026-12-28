@@ -61,6 +61,7 @@ test "profile build file path keeps inputs immutable and writes output" {
         let out_path = "/output/built.yaml"
         let before = sample_profile().clone()
         let script = "function main(config) { config.mode = 'global'; return config; }"
+        ensure_parent_dir(input_path.clone()) catch { std.sys.IoError { .. } => assert false }
         std.sys.write_text(input_path.clone(), before.clone()) catch { std.sys.IoError { .. } => assert false }
         std.sys.write_text(script_path.clone(), script.clone()) catch { std.sys.IoError { .. } => assert false }
         let built = build_profile_file(input_path.clone(), script_path.clone(), out_path.clone()) catch {
@@ -102,6 +103,7 @@ test "profile build file rejects missing script without touching input or output
         let input_path = "/input/profile.yaml"
         let out_path = "/output/built.yaml"
         let before = sample_profile().clone()
+        ensure_parent_dir(input_path.clone()) catch { std.sys.IoError { .. } => assert false }
         std.sys.write_text(input_path.clone(), before.clone()) catch { std.sys.IoError { .. } => assert false }
         let code = try {
             let _ = build_profile_file(input_path.clone(), "/missing.js".clone(), out_path.clone())?

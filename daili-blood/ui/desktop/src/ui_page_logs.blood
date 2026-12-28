@@ -1,0 +1,240 @@
+namespace daili_desktop
+
+// Official `ui` package (`pkg/ui`) view layer for the Logs page.
+// Renders level filter controls (All/Debug/Info/Warning/Error), pause/resume toggle,
+// clear logs action, ring buffer line count display, and filtered log rows.
+
+@derive(Eq, Show)
+pub enum LogsPageUiMsg {
+    SetLevelFilter { level: str }
+    TogglePause
+    ClearLogs
+}
+
+fn logs_canonical_filter(level: str) -> Option<str> {
+    let lower = level.lower()
+    if lower == "" || lower == "all" {
+        return .Some("")
+    }
+    if lower == "warn" {
+        return .Some("warning")
+    }
+    if lower == "debug" || lower == "info" || lower == "warning" || lower == "error" {
+        return .Some(lower)
+    }
+    .None
+}
+
+pub fn logs_filter_level_label(level: str) -> str {
+    let lower = level.lower()
+    if lower == "" || lower == "all" {
+        "All"
+    } else if lower == "debug" {
+        "Debug"
+    } else if lower == "info" {
+        "Info"
+    } else if lower == "warning" || lower == "warn" {
+        "Warning"
+    } else if lower == "error" {
+        "Error"
+    } else {
+        level.clone()
+    }
+}
+
+pub fn log_entry_matches_filter(entry: LogEntry, level_filter: str, search_query: str) -> bool {
+    let want = match logs_canonical_filter(level_filter) {
+        .Some(norm) => norm,
+        .None => "",
+    }
+    let entry_lvl = match logs_canonical_filter(entry.level.clone()) {
+        .Some(norm) => norm,
+        .None => entry.level.lower(),
+    }
+    let level_ok = want == "" || entry_lvl == want
+    let q = search_query.lower()
+    let query_ok = q == "" || entry.text.lower().contains(q.clone()) || entry.level.lower().contains(q.clone())
+    level_ok && query_ok
+}
+
+pub fn filtered_logs(state: LogsSlice) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    let i: u64 = 0u64
+    while i < state.lines.len() {
+        let entry = state.lines[i].clone()
+        if log_entry_matches_filter(entry.clone(), state.level_filter.clone(), state.search_query.clone()) {
+            out.push(entry)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn logs_page_update(
+    mut state: LogsSlice,
+    move msg: LogsPageUiMsg,
+    move cmds: ui.Cmds<LogsPageUiMsg>,
+) -> ui.Cmds<LogsPageUiMsg> {
+    match msg {
+        .SetLevelFilter { level } => {
+            match logs_canonical_filter(level) {
+                .Some(norm) => {
+                    let _ = apply_logs_msg(mut state, .SetLevelFilter { level: norm })
+                }
+                .None => {}
+            }
+        }
+        .TogglePause => {
+            let next_paused = !state.paused
+            let _ = apply_logs_msg(mut state, .SetPaused { paused: next_paused })
+        }
+        .ClearLogs => {
+            let _ = apply_logs_msg(mut state, .ClearLogs)
+        }
+    }
+    move cmds
+}
+
+priv fn draw_level_filter_button(
+    mut v: ui.View<LogsPageUiMsg>,
+    key: str,
+    label: str,
+    filter_value: str,
+    active_filter: str,
+    tok: ui.tokens.Theme,
+) {
+    let is_active = match logs_canonical_filter(active_filter) {
+        .Some(norm) => norm == filter_value,
+        .None => false,
+    }
+    let kind: ui.kit.ButtonKind = if is_active { .Primary } else { .Secondary }
+    ui.kit.button(
+        mut v,
+        key,
+        label,
+        ui.kit.ButtonStyle { kind: kind, size: .Sm },
+        tok,
+        .SetLevelFilter { level: filter_value.clone() },
+    )
+}
+
+pub fn draw_logs_page(
+    state: LogsSlice,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<LogsPageUiMsg>,
+) {
+    let shown = filtered_logs(state.clone())
+    let total_lines = state.lines.len()
+    let max_lines = state.max_lines
+    let shown_count = shown.len()
+    let active_filter = state.level_filter.clone()
+    let is_filtered = active_filter.len() > 0u64
+
+    let page_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(20.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let log_row_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let log_text_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.text)
+    })
+
+    v.col("logs_page", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: page_st }) { mut v =>
+        v.row("logs_header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("logs_title", "Logs", title_st)
+            if state.paused {
+                ui.kit.badge(mut v, "logs_status_badge", "Paused", .Warn, tok)
+            } else {
+                ui.kit.badge(mut v, "logs_status_badge", "Streaming", .Ok, tok)
+            }
+            v.space()
+            ui.kit.badge(mut v, "logs_ring_count", "${total_lines} / ${max_lines} lines", .Neutral, tok)
+            if is_filtered {
+                ui.kit.badge(mut v, "logs_filtered_count", "Shown: ${shown_count}", .Accent, tok)
+            } else {
+                ui.kit.badge(mut v, "logs_filtered_count", "Shown: ${shown_count}", .Neutral, tok)
+            }
+        }
+
+        v.row("logs_toolbar", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: card_st }) { mut v =>
+            v.row("logs_filter_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                draw_level_filter_button(mut v, "filter_all", "All", "", active_filter.clone(), tok)
+                draw_level_filter_button(mut v, "filter_debug", "Debug", "debug", active_filter.clone(), tok)
+                draw_level_filter_button(mut v, "filter_info", "Info", "info", active_filter.clone(), tok)
+                draw_level_filter_button(mut v, "filter_warning", "Warning", "warning", active_filter.clone(), tok)
+                draw_level_filter_button(mut v, "filter_error", "Error", "error", active_filter.clone(), tok)
+            }
+            v.space()
+            v.row("logs_actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if state.paused {
+                    ui.kit.button(mut v, "btn_toggle_pause", "Resume", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .TogglePause)
+                } else {
+                    ui.kit.button(mut v, "btn_toggle_pause", "Pause", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .TogglePause)
+                }
+                ui.kit.button(mut v, "btn_clear_logs", "Clear", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .ClearLogs)
+            }
+        }
+
+        v.col("logs_list_card", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            let filter_lbl = logs_filter_level_label(active_filter)
+            v.text("logs_ring_summary", "Ring Buffer: ${total_lines} / ${max_lines} lines (filter: ${filter_lbl})", meta_st)
+
+            if shown_count == 0u64 {
+                let empty_msg = if total_lines == 0u64 {
+                    "No log entries in ring buffer."
+                } else {
+                    "No log entries match the current level filter."
+                }
+                v.text("logs_empty", empty_msg, empty_st)
+            } else {
+                let i: u64 = 0u64
+                while i < shown_count {
+                    let entry = shown[i].clone()
+                    let row_key = "log_row_${i}"
+                    let lvl_lower = entry.level.lower()
+                    let lvl_label = logs_filter_level_label(entry.level.clone())
+                    v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: 8.0, style: log_row_st }) { mut v =>
+                        if lvl_lower == "error" {
+                            ui.kit.badge(mut v, "lvl", lvl_label, .Danger, tok)
+                        } else if lvl_lower == "warning" || lvl_lower == "warn" {
+                            ui.kit.badge(mut v, "lvl", lvl_label, .Warn, tok)
+                        } else if lvl_lower == "info" {
+                            ui.kit.badge(mut v, "lvl", lvl_label, .Link, tok)
+                        } else {
+                            ui.kit.badge(mut v, "lvl", lvl_label, .Neutral, tok)
+                        }
+                        v.text("msg", entry.text.clone(), log_text_st)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+}

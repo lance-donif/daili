@@ -1,0 +1,335 @@
+namespace daili_desktop
+
+// Proxies page view layer built on official `pkg/ui`.
+// Renders proxy mode switching, sort mode controls, hide-unavailable toggle,
+// collapsible proxy groups, and selectable node cards from `ProxiesSlice`.
+
+@derive(Eq, Show)
+pub enum ProxiesPageUiMsg {
+    SetMode { mode: str }
+    ToggleGroupCollapsed { group_name: str }
+    SelectNode { group_name: str, node_name: str }
+    SetSortMode { sort_mode: ProxySortMode }
+    ToggleHideUnavailable
+}
+
+pub fn proxy_sort_mode_label(mode: ProxySortMode) -> str {
+    match mode {
+        .Default => "Default"
+        .DelayAsc => "DelayAsc"
+        .NameAsc => "NameAsc"
+    }
+}
+
+pub fn proxy_mode_label(mode: str) -> str {
+    let lower = mode.lower()
+    if lower == "global" {
+        "Global"
+    } else if lower == "direct" {
+        "Direct"
+    } else {
+        "Rule"
+    }
+}
+
+fn sort_nodes_name_asc(nodes: Vec<str>) -> Vec<str> {
+    let out = nodes.clone()
+    let n = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if out[j].lower() < out[i].lower() {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn visible_nodes_for_group(slice: ProxiesSlice, group: ProxyGroupSummary) -> Vec<str> {
+    let searched = fuzzy_search_nodes(slice.search_query.clone(), group.nodes.clone())
+    match slice.sort_mode {
+        .Default => searched
+        // `ProxyGroupSummary` does not carry per-node delay metrics yet; preserve order.
+        .DelayAsc => searched
+        .NameAsc => sort_nodes_name_asc(searched)
+    }
+}
+
+pub fn proxies_page_update(
+    mut state: ProxiesSlice,
+    move msg: ProxiesPageUiMsg,
+    move cmds: ui.Cmds<ProxiesPageUiMsg>,
+) -> ui.Cmds<ProxiesPageUiMsg> {
+    match msg {
+        .SetMode { mode } => {
+            let _ = apply_proxies_msg(mut state, .SetMode { mode: mode })
+        }
+        .ToggleGroupCollapsed { group_name } => {
+            let _ = apply_proxies_msg(mut state, .ToggleGroupCollapsed { group_name: group_name })
+        }
+        .SelectNode { group_name, node_name } => {
+            let _ = apply_proxies_msg(mut state, .SelectNode { group_name: group_name, node_name: node_name })
+        }
+        .SetSortMode { sort_mode } => {
+            let _ = apply_proxies_msg(mut state, .SetSortMode { sort_mode: sort_mode })
+        }
+        .ToggleHideUnavailable => {
+            let next = !state.hide_unavailable
+            let _ = apply_proxies_msg(mut state, .SetHideUnavailable { hide: next })
+        }
+    }
+    move cmds
+}
+
+priv fn draw_proxies_toolbar(
+    state: ProxiesSlice,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<ProxiesPageUiMsg>,
+) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+
+    v.row("toolbar", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        v.row("mode_tabs", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("mode_lbl", "Mode", lbl_st)
+            let is_rule = state.mode == "rule"
+            let is_global = state.mode == "global"
+            let is_direct = state.mode == "direct"
+            ui.kit.button(
+                mut v,
+                "mode_rule",
+                "Rule",
+                ui.kit.ButtonStyle { kind: if is_rule { .Primary } else { .Secondary }, size: .Sm },
+                tok,
+                .SetMode { mode: "rule" },
+            )
+            ui.kit.button(
+                mut v,
+                "mode_global",
+                "Global",
+                ui.kit.ButtonStyle { kind: if is_global { .Primary } else { .Secondary }, size: .Sm },
+                tok,
+                .SetMode { mode: "global" },
+            )
+            ui.kit.button(
+                mut v,
+                "mode_direct",
+                "Direct",
+                ui.kit.ButtonStyle { kind: if is_direct { .Primary } else { .Secondary }, size: .Sm },
+                tok,
+                .SetMode { mode: "direct" },
+            )
+        }
+
+        v.row("sort_tabs", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("sort_lbl", "Sort", lbl_st)
+            ui.kit.button(
+                mut v,
+                "sort_default",
+                "Default",
+                ui.kit.ButtonStyle { kind: if state.sort_mode == .Default { .Primary } else { .Ghost }, size: .Sm },
+                tok,
+                .SetSortMode { sort_mode: .Default },
+            )
+            ui.kit.button(
+                mut v,
+                "sort_delay",
+                "DelayAsc",
+                ui.kit.ButtonStyle { kind: if state.sort_mode == .DelayAsc { .Primary } else { .Ghost }, size: .Sm },
+                tok,
+                .SetSortMode { sort_mode: .DelayAsc },
+            )
+            ui.kit.button(
+                mut v,
+                "sort_name",
+                "NameAsc",
+                ui.kit.ButtonStyle { kind: if state.sort_mode == .NameAsc { .Primary } else { .Ghost }, size: .Sm },
+                tok,
+                .SetSortMode { sort_mode: .NameAsc },
+            )
+        }
+
+        v.space()
+
+        let hide_lbl = if state.hide_unavailable { "Hide Unavailable: ON" } else { "Hide Unavailable: OFF" }
+        ui.kit.button(
+            mut v,
+            "btn_hide_unavail",
+            hide_lbl,
+            ui.kit.ButtonStyle { kind: if state.hide_unavailable { .Primary } else { .Secondary }, size: .Sm },
+            tok,
+            .ToggleHideUnavailable,
+        )
+    }
+}
+
+priv fn draw_proxy_group_card(
+    state: ProxiesSlice,
+    group_index: u64,
+    group: ProxyGroupSummary,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<ProxiesPageUiMsg>,
+) {
+    let collapsed = is_group_collapsed(state.clone(), group.name.clone())
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let group_title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let node_idle_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.06))
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let node_sel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.14))
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.20))
+        border: .Some(t.accent.with_alpha(0.55))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let node_text_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+    let node_sel_text_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.accent)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+
+    let group_key = "group_${group_index}"
+    v.col(group_key, ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        v.row("group_head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: head_st }) { mut v =>
+            v.on_click(.ToggleGroupCollapsed { group_name: group.name.clone() })
+            v.row("group_title_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let marker = if collapsed { "[+]" } else { "[-]" }
+                v.text("collapse_marker", marker, meta_st)
+                v.text("group_name", group.name.clone(), group_title_st)
+                ui.kit.badge(mut v, "kind_badge", group.kind.clone(), .Neutral, tok)
+            }
+            v.row("group_meta_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if group.selected.len() > 0u64 {
+                    ui.kit.badge(mut v, "selected_badge", group.selected.clone(), .Accent, tok)
+                }
+                v.text("node_count", "${group.nodes.len()} nodes", meta_st)
+            }
+        }
+
+        if !collapsed {
+            let nodes = visible_nodes_for_group(state.clone(), group.clone())
+            v.col("nodes", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                if nodes.len() == 0u64 {
+                    v.text("nodes_empty", "No matching nodes.", meta_st)
+                } else {
+                    for j in 0u64..nodes.len() {
+                        let node_name = nodes[j].clone()
+                        let is_selected = node_name == group.selected
+                        let node_key = "node_${j}"
+                        let n_st = if is_selected { node_sel_st } else { node_idle_st }
+                        let nt_st = if is_selected { node_sel_text_st } else { node_text_st }
+
+                        v.row(node_key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: n_st }) { mut v =>
+                            v.on_click(.SelectNode { group_name: group.name.clone(), node_name: node_name.clone() })
+                            v.text("name", node_name, nt_st)
+                            if is_selected {
+                                ui.kit.badge(mut v, "active_tag", "Selected", .Ok, tok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_proxies_page(
+    state: ProxiesSlice,
+    t: ui.Theme,
+    tok: ui.tokens.Theme,
+    mut v: ui.View<ProxiesPageUiMsg>,
+) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+    let empty_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(20.0)
+    })
+
+    v.col("proxies_page", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_st }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("page_title", "Proxies", title_st)
+            ui.kit.badge(mut v, "mode_badge", proxy_mode_label(state.mode.clone()), .Accent, tok)
+            ui.kit.badge(mut v, "sort_badge", proxy_sort_mode_label(state.sort_mode), .Neutral, tok)
+            if state.hide_unavailable {
+                ui.kit.badge(mut v, "hide_unavail_badge", "Hide Unavailable", .Warn, tok)
+            }
+            v.space()
+            v.text("group_count", "${state.groups.len()} groups", meta_st)
+        }
+
+        draw_proxies_toolbar(state.clone(), t, tok, mut v)
+
+        v.col("groups_list", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            if state.groups.len() == 0u64 {
+                v.col("empty_state", ui.Box { w: .Fill, gap: 4.0, style: empty_st }) { mut v =>
+                    v.text("empty_title", "No proxy groups loaded.", meta_st)
+                }
+            } else {
+                for i in 0u64..state.groups.len() {
+                    let g = state.groups[i].clone()
+                    draw_proxy_group_card(state.clone(), i, g, t, tok, mut v)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,120 @@
+namespace daili_desktop
+
+// Tests for `ui_page_logs.blood` covering level filtering, pause/resume,
+// clear logs, ring buffer line count display, and headless `ui.Scene` clicks.
+
+fn draw_logs_page_scene(state: LogsSlice, mut v: ui.View<LogsPageUiMsg>) {
+    draw_logs_page(state, ui.Theme.dark(), ui.tokens.Theme.Dark, mut v)
+}
+
+fn seed_sample_logs(limit: u64) -> LogsSlice {
+    let s = new_logs_slice_with_limit(limit)
+    assert push_log(mut s, "debug", "dial tcp 127.0.0.1:7897")
+    assert push_log(mut s, "info", "core started")
+    assert push_log(mut s, "warn", "high latency on HK-01")
+    assert push_log(mut s, "error", "ipc timeout")
+    s
+}
+
+test "logs_page_update filters all, debug, info, warning, and error levels" {
+    let st = seed_sample_logs(100u64)
+    assert filtered_logs(st.clone()).len() == 4u64
+
+    let _ = logs_page_update(mut st, .SetLevelFilter { level: "debug" }, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.level_filter == "debug"
+    assert filtered_logs(st.clone()).len() == 1u64
+
+    let _ = logs_page_update(mut st, .SetLevelFilter { level: "info" }, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.level_filter == "info"
+    assert filtered_logs(st.clone()).len() == 1u64
+
+    // "warn" normalizes to "warning" and matches stored "warn" entries.
+    let _ = logs_page_update(mut st, .SetLevelFilter { level: "warn" }, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.level_filter == "warning"
+    let warns = filtered_logs(st.clone())
+    assert warns.len() == 1u64 && warns[0].text == "high latency on HK-01"
+
+    let _ = logs_page_update(mut st, .SetLevelFilter { level: "error" }, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.level_filter == "error"
+    let errs = filtered_logs(st.clone())
+    assert errs.len() == 1u64 && errs[0].text == "ipc timeout"
+
+    // Invalid level filter is ignored.
+    let _ = logs_page_update(mut st, .SetLevelFilter { level: "verbose" }, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.level_filter == "error"
+
+    let _ = logs_page_update(mut st, .SetLevelFilter { level: "all" }, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.level_filter == ""
+    assert filtered_logs(st.clone()).len() == 4u64
+}
+
+test "logs_page_update toggles pause/resume and gates incoming log writes" {
+    let st = seed_sample_logs(10u64)
+    assert !st.paused
+
+    let _ = logs_page_update(mut st, .TogglePause, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.paused
+    assert !push_log(mut st, "info", "dropped while paused")
+    assert st.lines.len() == 4u64
+
+    let _ = logs_page_update(mut st, .TogglePause, ui.Cmds.new<LogsPageUiMsg>())
+    assert !st.paused
+    assert push_log(mut st, "info", "accepted after resume")
+    assert st.lines.len() == 5u64
+}
+
+test "logs_page_update clears ring buffer and preserves max_lines capacity" {
+    let st = seed_sample_logs(3u64)
+    assert st.max_lines == 3u64
+    assert st.lines.len() == 3u64
+    assert st.lines[0].text == "core started"
+    assert st.lines[2].text == "ipc timeout"
+
+    let _ = logs_page_update(mut st, .ClearLogs, ui.Cmds.new<LogsPageUiMsg>())
+    assert st.lines.len() == 0u64
+    assert st.max_lines == 3u64
+    assert filtered_logs(st.clone()).len() == 0u64
+}
+
+test "headless ui.Scene clicks level filter buttons, pause/resume, and clear logs" {
+    let st = seed_sample_logs(50u64)
+    let scene = ui.Scene.open<LogsPageUiMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_logs_page_scene)
+
+    // Click Error filter button.
+    let err_btn = ui.key("logs_page").child("logs_toolbar").child("logs_filter_bar").child("filter_error")
+    scene.input_with(mut st, .Activate { id: err_btn }, draw_logs_page_scene, logs_page_update)
+    assert st.level_filter == "error"
+    assert filtered_logs(st.clone()).len() == 1u64
+
+    // Step and click Warning filter button.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_logs_page_scene)
+    let warn_btn = ui.key("logs_page").child("logs_toolbar").child("logs_filter_bar").child("filter_warning")
+    scene.input_with(mut st, .Activate { id: warn_btn }, draw_logs_page_scene, logs_page_update)
+    assert st.level_filter == "warning"
+
+    // Step and click All filter button.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_logs_page_scene)
+    let all_btn = ui.key("logs_page").child("logs_toolbar").child("logs_filter_bar").child("filter_all")
+    scene.input_with(mut st, .Activate { id: all_btn }, draw_logs_page_scene, logs_page_update)
+    assert st.level_filter == ""
+    assert filtered_logs(st.clone()).len() == 4u64
+
+    // Step and click Pause, then Resume.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_logs_page_scene)
+    let pause_btn = ui.key("logs_page").child("logs_toolbar").child("logs_actions").child("btn_toggle_pause")
+    scene.input_with(mut st, .Activate { id: pause_btn }, draw_logs_page_scene, logs_page_update)
+    assert st.paused
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_logs_page_scene)
+    scene.input_with(mut st, .Activate { id: pause_btn }, draw_logs_page_scene, logs_page_update)
+    assert !st.paused
+
+    // Step and click Clear logs button.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_logs_page_scene)
+    let clear_btn = ui.key("logs_page").child("logs_toolbar").child("logs_actions").child("btn_clear_logs")
+    scene.input_with(mut st, .Activate { id: clear_btn }, draw_logs_page_scene, logs_page_update)
+    assert st.lines.len() == 0u64
+}

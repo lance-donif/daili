@@ -1,0 +1,1017 @@
+namespace daili_runtime
+
+// Unified composition root for `daili_runtime`.
+// Orchestrates real calls across subscription_http, yaml_config, core_supervisor,
+// proxy_api, media_probe, webdav_http, config, profile, logging, and backup.
+// Never returns fake success: every error from a downstream module is mapped to
+// `Reply { ok: false, text: <explicit error> }` or propagated via `fails`.
+
+pub struct RuntimeServices {
+    pub data_dir: str
+    pub log_level: daili_logging.LogLevel
+    pub log_max_bytes: u64
+    pub log_keep: u8
+    pub fetch_options: daili_subscription.FetchOptions
+    pub supervisor_policy: daili_core_lifecycle.SupervisorPolicy
+    pub probe_options: daili_media_unlock.ProbeBatchOptions
+    pub webdav_options: daili_webdav_backup.WebDavOptions
+    pub bloodjs_policy: daili_enhance_engine.BloodJsPolicy
+    pub core_binary_path: str
+    pub controller_port: u16
+    pub controller_secret: str
+    pub core_state: daili_core_lifecycle.CoreState
+    pub core_probe_failures: u64
+    pub bundle_manifest: Option<daili_runtime_bundle.BundleManifest>
+    pub profile_store: daili_profile.ProfileStore
+    pub draft: Option<daili_config.DraftState>
+    pub traffic_poller: daili_proxy_view.TrafficPoller
+}
+
+pub fn default_runtime_services(
+    data_dir: str,
+    core_binary_path: str,
+    controller_port: u16,
+    controller_secret: str,
+) -> RuntimeServices {
+    let binary_name = daili_core_lifecycle.basename_of(core_binary_path.clone())
+    RuntimeServices {
+        data_dir: data_dir.clone(),
+        log_level: .Info,
+        log_max_bytes: 1_048_576u64,
+        log_keep: 3u8,
+        fetch_options: daili_subscription.default_fetch_options(),
+        supervisor_policy: daili_core_lifecycle.default_supervisor_policy(),
+        probe_options: daili_media_unlock.default_probe_options(),
+        webdav_options: daili_webdav_backup.default_webdav_options(),
+        bloodjs_policy: daili_enhance_engine.default_bloodjs_policy(),
+        core_binary_path: core_binary_path.clone(),
+        controller_port: controller_port,
+        controller_secret: controller_secret.clone(),
+        core_state: daili_core_lifecycle.initial_state(binary_name),
+        core_probe_failures: 0u64,
+        bundle_manifest: .None,
+        profile_store: daili_profile.new_store(),
+        draft: .None,
+        traffic_poller: daili_proxy_view.new_traffic_poller(),
+    }
+}
+
+fn fetch_error_text(err: daili_subscription.FetchError) -> str {
+    match err {
+        .EmptyUrl => "empty_url",
+        .InvalidUrl => "invalid_url",
+        .UnsupportedScheme => "unsupported_scheme",
+        .TlsUnavailable => "tls_unavailable",
+        .UnsupportedHost => "unsupported_host",
+        .ConnectFailed => "connect_failed",
+        .SendFailed => "send_failed",
+        .RecvFailed => "recv_failed",
+        .TooLarge => "too_large",
+        .BadStatusLine => "bad_status_line",
+        .BadHeader => "bad_header",
+        .Truncated => "truncated",
+        .HttpStatus { status } => "http_status:${status}",
+        .EmptyBody => "empty_body",
+        .ParseFailed { detail } => "parse_failed:${detail}",
+    }
+}
+
+fn render_error_text(err: daili_config_render.RenderError) -> str {
+    match err {
+        .EmptyConfig => "empty_config",
+        .InvalidYaml => "invalid_yaml",
+        .NotAMapping => "not_a_mapping",
+        .UnsupportedKey => "unsupported_key",
+        .AliasDepth => "alias_depth",
+    }
+}
+
+fn core_launch_error_text(err: daili_core_lifecycle.CoreLaunchError) -> str {
+    match err {
+        daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => "empty_binary_path",
+        daili_core_lifecycle.CoreLaunchError.DisallowedBinary => "disallowed_binary",
+        daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => "invalid_config_path",
+        daili_core_lifecycle.CoreLaunchError.SpawnFailed => "spawn_failed",
+        daili_core_lifecycle.CoreLaunchError.WaitFailed => "wait_failed",
+    }
+}
+
+fn core_health_text(h: daili_core_lifecycle.CoreHealth) -> str {
+    match h {
+        daili_core_lifecycle.CoreHealth.Idle => "idle",
+        daili_core_lifecycle.CoreHealth.Starting => "starting",
+        daili_core_lifecycle.CoreHealth.Running => "running",
+        daili_core_lifecycle.CoreHealth.Degraded => "degraded",
+        daili_core_lifecycle.CoreHealth.Failed => "failed",
+    }
+}
+
+fn manifest_error_text(err: daili_runtime_bundle.ManifestError) -> str {
+    match err {
+        daili_runtime_bundle.ManifestError.EmptyId => "empty_id",
+        daili_runtime_bundle.ManifestError.EmptyCoreVersion => "empty_core_version",
+        daili_runtime_bundle.ManifestError.InvalidMixedPort => "invalid_mixed_port",
+        daili_runtime_bundle.ManifestError.InvalidControllerPort => "invalid_controller_port",
+        daili_runtime_bundle.ManifestError.PortConflict => "port_conflict",
+        daili_runtime_bundle.ManifestError.InvalidChecksum => "invalid_checksum",
+    }
+}
+
+fn api_error_text(err: daili_proxy_view.ApiError) -> str {
+    match err {
+        .InvalidTarget => "invalid_target",
+        .ConnectFailed => "connect_failed",
+        .SendFailed => "send_failed",
+        .RecvFailed => "recv_failed",
+        .BadResponse => "bad_response",
+        .TooLarge => "too_large",
+    }
+}
+
+fn webdav_error_text(err: daili_webdav_backup.WebDavError) -> str {
+    match err {
+        .InvalidConfig => "invalid_config",
+        .InvalidFilename => "invalid_filename",
+        .TlsUnavailable => "tls_unavailable",
+        .UnsupportedScheme => "unsupported_scheme",
+        .UnsupportedHost => "unsupported_host",
+        .ConnectFailed => "connect_failed",
+        .SendFailed => "send_failed",
+        .RecvFailed => "recv_failed",
+        .BadResponse => "bad_response",
+        .Truncated => "truncated",
+        .TooLarge => "too_large",
+        .HttpStatus { status } => "http_status:${status}",
+    }
+}
+
+fn profile_error_text(err: daili_profile.ProfileError) -> str {
+    match err {
+        .EmptyName => "empty_name",
+        .EmptyLocation => "empty_location",
+        .EmptyPath => "empty_path",
+        .NotFound => "not_found",
+        .InvalidStore => "invalid_store",
+    }
+}
+
+fn config_error_text(err: daili_types.ConfigError) -> str {
+    match err {
+        .EmptyConfig => "empty_config",
+        .AllowInsecureForbidden => "allow_insecure_forbidden",
+        _ => "invalid_config",
+    }
+}
+
+fn profile_store_path(svc: RuntimeServices) -> str {
+    std.path.join(svc.data_dir.clone(), "profiles.json")
+}
+
+// ---------------------------------------------------------------------------
+// Logging composition (`daili_logging` + `daili_observability`)
+
+pub fn make_log_sink_config(svc: RuntimeServices) -> log.File.Config {
+    let file = std.path.join(svc.data_dir.clone(), "events.log")
+    daili_logging.make_rotating_file_config(file, svc.log_level, svc.log_max_bytes, svc.log_keep)
+}
+
+pub fn make_log_ring(svc: RuntimeServices, capacity: u64) -> log.Ring.Buffer {
+    daili_logging.make_ring_buffer(capacity, svc.log_level)
+}
+
+pub fn emit_log(
+    svc: RuntimeServices,
+    level: daili_logging.LogLevel,
+    ty: daili_logging.LogType,
+    msg: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !daili_logging.should_log(svc.log_level, level) {
+        return success("filtered")
+    }
+    let file = std.path.join(svc.data_dir.clone(), "events.log")
+    let exists = std.sys.Fs.exists(file.clone()) catch { _ => return error("log stat failed") }
+    if exists {
+        let info = std.sys.Fs.stat(file.clone()) catch { _ => return error("log stat failed") }
+        if daili_logging.should_rotate(info.len, svc.log_max_bytes) {
+            std.sys.Fs.rename(file.clone(), "${file}.1") catch { _ => return error("log rotation failed") }
+        }
+    }
+    let ts_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let line = daili_logging.format_record(level, ty, ts_ms, msg)
+    daili_observability.append_log_line(file, line.clone()) catch { _ => return error("log write failed") }
+    success(line)
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle initialization (`store.initialize` + `daili_profile`)
+
+pub fn init_runtime_services(mut svc: RuntimeServices) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    initialize(svc.data_dir.clone()) catch { _ => return error("cannot initialize data directory") }
+    let ppath = profile_store_path(svc.clone())
+    let has_store = std.sys.Fs.exists(ppath.clone()) catch { _ => return error("cannot inspect profile store") }
+    if has_store {
+        let loaded = daili_profile.load_profile_store(ppath) catch {
+            daili_profile.ProfileError.EmptyName => return error("profile store invalid: empty_name"),
+            daili_profile.ProfileError.EmptyLocation => return error("profile store invalid: empty_location"),
+            daili_profile.ProfileError.EmptyPath => return error("profile store invalid: empty_path"),
+            daili_profile.ProfileError.NotFound => return error("profile store invalid: not_found"),
+            daili_profile.ProfileError.InvalidStore => return error("profile store invalid: invalid_store"),
+            daili_types.ConfigError.EmptyConfig => return error("profile store invalid: empty_config"),
+            daili_types.ConfigError.AllowInsecureForbidden => return error("profile store invalid: allow_insecure_forbidden"),
+            _ => return error("profile store load failed"),
+        }
+        svc.profile_store = loaded
+    }
+    let _ = emit_log(svc.clone(), .Info, .Service, "runtime services initialized")
+    success(svc.data_dir.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Config draft composition (`daili_config`)
+
+pub fn apply_config_revision(
+    mut svc: RuntimeServices,
+    candidate: daili_types.ClientConfig,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    match svc.draft {
+        .None => {
+            let next = daili_config.init_draft(candidate) catch {
+                e => return error("config init failed: ${config_error_text(e)}")
+            }
+            svc.draft = .Some(next)
+        }
+        .Some(st) => {
+            let next_st = st.clone()
+            daili_config.apply_revision(mut next_st, candidate) catch {
+                e => return error("config revision rejected: ${config_error_text(e)}")
+            }
+            svc.draft = .Some(next_st)
+        }
+    }
+    let _ = emit_log(svc.clone(), .Info, .Config, "config revision applied")
+    success("config revision applied")
+}
+
+pub fn rollback_config_revision(mut svc: RuntimeServices) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(st) = svc.draft else {
+        return error("no active config draft")
+    }
+    let next_st = st.clone()
+    let rolled = daili_config.rollback(mut next_st)
+    if !rolled {
+        return error("no previous config revision to roll back")
+    }
+    svc.draft = .Some(next_st)
+    let _ = emit_log(svc.clone(), .Warn, .Config, "config revision rolled back")
+    success("config revision rolled back")
+}
+
+// ---------------------------------------------------------------------------
+// Profile & build composition (`daili_profile` + `daili_config_render`)
+
+pub fn register_profile(
+    mut svc: RuntimeServices,
+    name: str,
+    kind: daili_profile.ProfileKind,
+    url: str,
+    file_path: str,
+    updated_unix: u64,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let id = daili_profile.add_profile(mut svc.profile_store, name, kind, url, file_path, updated_unix) catch {
+        daili_profile.ProfileError.EmptyName => return error("profile rejected: empty_name"),
+        daili_profile.ProfileError.EmptyLocation => return error("profile rejected: empty_location"),
+        daili_profile.ProfileError.EmptyPath => return error("profile rejected: empty_path"),
+        daili_profile.ProfileError.NotFound => return error("profile rejected: not_found"),
+        daili_profile.ProfileError.InvalidStore => return error("profile rejected: invalid_store"),
+        daili_types.ConfigError.AllowInsecureForbidden => return error("profile rejected: allow_insecure_forbidden"),
+        daili_types.ConfigError.EmptyConfig => return error("profile rejected: empty_config"),
+        _ => return error("profile rejected"),
+    }
+    daili_profile.save_profile_store(profile_store_path(svc.clone()), svc.profile_store.clone()) catch {
+        _ => return error("profile added in memory but save failed")
+    }
+    let _ = emit_log(svc.clone(), .Info, .Config, "profile registered id=${id}")
+    success("${id}")
+}
+
+pub fn build_and_save_profile(
+    svc: RuntimeServices,
+    profile_yaml: str,
+    script_src: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let built = daili_profile.build_profile_yaml(profile_yaml, script_src, svc.bloodjs_policy) catch {
+        err => {
+            let code = daili_profile.profile_error_code(err)
+            let _ = emit_log(svc.clone(), .Error, .Validate, "profile build failed: ${code}")
+            return error("profile build failed: ${code}")
+        }
+    }
+    let saved = save_profile(svc.data_dir.clone(), built.clone())
+    if !saved.ok {
+        return saved
+    }
+    let _ = emit_log(svc.clone(), .Info, .Config, "profile built and saved")
+    success(built)
+}
+
+pub fn build_profile_to_output(
+    svc: RuntimeServices,
+    profile_path: str,
+    script_path: str,
+    output_path: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let built = daili_profile.build_profile_file(profile_path, script_path, output_path) catch {
+        err => {
+            let code = daili_profile.profile_error_code(err)
+            let _ = emit_log(svc.clone(), .Error, .Validate, "profile file build failed: ${code}")
+            return error("profile file build failed: ${code}")
+        }
+    }
+    let _ = emit_log(svc.clone(), .Info, .File, "profile built to ${output_path}")
+    success(built)
+}
+
+pub fn render_runtime_config(
+    svc: RuntimeServices,
+    base_yaml: str,
+    opts: daili_config_render.RenderOptions,
+    prepend_rules: Vec<str>,
+    append_rules: Vec<str>,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if daili_config.has_forbidden_legacy_field(base_yaml.clone()) {
+        let _ = emit_log(svc.clone(), .Warn, .Validate, "render rejected: allow_insecure_forbidden")
+        return error("forbidden legacy field")
+    }
+    let rendered = daili_config_render.render_profile_config(base_yaml, opts, prepend_rules, append_rules) catch {
+        err => {
+            let code = render_error_text(err)
+            let _ = emit_log(svc.clone(), .Error, .Config, "render failed: ${code}")
+            return error("render failed: ${code}")
+        }
+    }
+    let _ = emit_log(svc.clone(), .Info, .Config, "runtime config rendered")
+    success(rendered)
+}
+
+// ---------------------------------------------------------------------------
+// Subscription composition (`daili_subscription` + `daili_profile` + `store`)
+
+pub fn sync_subscription(
+    mut svc: RuntimeServices,
+    name: str,
+    url: str,
+    updated_unix: u64,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let safe_url = daili_subscription.redact_url_for_log(url.clone())
+    let _ = emit_log(svc.clone(), .Info, .Network, "fetching subscription ${safe_url}")
+    let resp = daili_subscription.fetch_subscription(url.clone(), svc.fetch_options) catch {
+        err => {
+            let code = fetch_error_text(err)
+            let _ = emit_log(svc.clone(), .Error, .Network, "subscription fetch failed: ${code}")
+            return error("subscription fetch failed: ${code}")
+        }
+    }
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        return error("subscription http status: ${resp.status}")
+    }
+    if resp.body.trim().is_empty() {
+        return error("subscription body empty")
+    }
+    if daili_config.has_forbidden_legacy_field(resp.body.clone()) {
+        return error("subscription rejected: forbidden legacy field")
+    }
+    if !valid_profile(resp.body.clone()) {
+        return error("subscription body is not a valid profile YAML")
+    }
+    let saved = save_profile(svc.data_dir.clone(), resp.body.clone())
+    if !saved.ok {
+        return saved
+    }
+    let info = daili_subscription.userinfo_from_response(resp.clone())
+    let profile_path = std.path.join(svc.data_dir.clone(), "profile.yaml")
+    let reg = register_profile(mut svc, name, .Remote, safe_url.clone(), profile_path, updated_unix)
+    if !reg.ok {
+        return reg
+    }
+    success("subscription synced id=${reg.text} upload=${info.upload} download=${info.download} total=${info.total}")
+}
+
+// ---------------------------------------------------------------------------
+// Core lifecycle composition (`daili_core_lifecycle`)
+
+pub fn check_core_binary_allowed(svc: RuntimeServices) -> Reply {
+    if !daili_core_lifecycle.is_allowed_binary_path(svc.core_binary_path.clone()) {
+        return error("disallowed core binary: ${svc.core_binary_path}")
+    }
+    let name = daili_core_lifecycle.basename_of(svc.core_binary_path.clone())
+    success("allowed core binary: ${name}")
+}
+
+pub fn plan_core_launch(
+    svc: RuntimeServices,
+    config_path: str,
+) -> daili_core_lifecycle.CoreLaunchPlan fails { daili_core_lifecycle.CoreLaunchError } {
+    if !daili_core_lifecycle.is_allowed_binary_path(svc.core_binary_path.clone()) {
+        if svc.core_binary_path.trim().is_empty() {
+            fail daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath
+        }
+        fail daili_core_lifecycle.CoreLaunchError.DisallowedBinary
+    }
+    let plan = daili_core_lifecycle.build_launch_plan(svc.core_binary_path.clone(), config_path, svc.data_dir.clone())?
+    if !daili_core_lifecycle.validate_launch_plan(plan.clone()) {
+        fail daili_core_lifecycle.CoreLaunchError.DisallowedBinary
+    }
+    plan
+}
+
+pub fn start_core_sidecar(
+    mut svc: RuntimeServices,
+    config_path: str,
+) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { daili_core_lifecycle.CoreLaunchError } {
+    let plan = plan_core_launch(svc.clone(), config_path) catch {
+        daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "empty_binary_path")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch rejected: empty_binary_path")
+            fail daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath
+        }
+        daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "disallowed_binary")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch rejected: disallowed_binary")
+            fail daili_core_lifecycle.CoreLaunchError.DisallowedBinary
+        }
+        daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "invalid_config_path")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch rejected: invalid_config_path")
+            fail daili_core_lifecycle.CoreLaunchError.InvalidConfigPath
+        }
+        daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "spawn_failed")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch rejected: spawn_failed")
+            fail daili_core_lifecycle.CoreLaunchError.SpawnFailed
+        }
+        daili_core_lifecycle.CoreLaunchError.WaitFailed => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "wait_failed")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch rejected: wait_failed")
+            fail daili_core_lifecycle.CoreLaunchError.WaitFailed
+        }
+    }
+    let desc = daili_core_lifecycle.describe_plan(plan.clone())
+    let child = daili_core_lifecycle.spawn_core(plan) catch {
+        daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "empty_binary_path")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core spawn failed: empty_binary_path")
+            fail daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath
+        }
+        daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "disallowed_binary")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core spawn failed: disallowed_binary")
+            fail daili_core_lifecycle.CoreLaunchError.DisallowedBinary
+        }
+        daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "invalid_config_path")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core spawn failed: invalid_config_path")
+            fail daili_core_lifecycle.CoreLaunchError.InvalidConfigPath
+        }
+        daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "spawn_failed")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core spawn failed: spawn_failed")
+            fail daili_core_lifecycle.CoreLaunchError.SpawnFailed
+        }
+        daili_core_lifecycle.CoreLaunchError.WaitFailed => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "wait_failed")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core spawn failed: wait_failed")
+            fail daili_core_lifecycle.CoreLaunchError.WaitFailed
+        }
+    }
+    svc.core_state = daili_core_lifecycle.transition_start(svc.core_state.clone(), daili_core_lifecycle.CoreBackend.Sidecar)
+    svc.core_probe_failures = 0u64
+    let _ = emit_log(svc.clone(), .Info, .Core, "core started: ${desc}")
+    child
+}
+
+pub fn stop_core_sidecar(
+    mut svc: RuntimeServices,
+    move child: std.sys.IoChild,
+) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let exit = daili_core_lifecycle.terminate_core(child)
+    let decision = daili_core_lifecycle.decide_after_exit(svc.core_state.clone(), exit, 0u64, svc.supervisor_policy, true)
+    svc.core_state = daili_core_lifecycle.apply_decision(svc.core_state.clone(), exit, decision)
+    svc.core_probe_failures = 0u64
+    let summary = "stopped exit=${exit.code} signal=${exit.signal}"
+    let _ = emit_log(svc.clone(), .Info, .Core, "core ${summary}")
+    success(summary)
+}
+
+pub fn await_core_exit(
+    mut svc: RuntimeServices,
+    move child: std.sys.IoChild,
+    ran_ms: u64,
+    requested_stop: bool,
+) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let exit = daili_core_lifecycle.wait_core(child) catch {
+        daili_core_lifecycle.CoreLaunchError.WaitFailed => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "wait_failed")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core wait failed: wait_failed")
+            return error("core wait failed: wait_failed")
+        }
+        daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "empty_binary_path")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core wait failed: empty_binary_path")
+            return error("core wait failed: empty_binary_path")
+        }
+        daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "disallowed_binary")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core wait failed: disallowed_binary")
+            return error("core wait failed: disallowed_binary")
+        }
+        daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "invalid_config_path")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core wait failed: invalid_config_path")
+            return error("core wait failed: invalid_config_path")
+        }
+        daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
+            svc.core_state = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "spawn_failed")
+            let _ = emit_log(svc.clone(), .Error, .Core, "core wait failed: spawn_failed")
+            return error("core wait failed: spawn_failed")
+        }
+    }
+    let clean = daili_core_lifecycle.exit_is_clean(exit)
+    let decision = daili_core_lifecycle.decide_after_exit(svc.core_state.clone(), exit, ran_ms, svc.supervisor_policy, requested_stop)
+    svc.core_state = daili_core_lifecycle.apply_decision(svc.core_state.clone(), exit, decision)
+    match decision {
+        daili_core_lifecycle.RestartDecision.Restart { delay_ms } => {
+            let summary = "restart_backoff_ms=${delay_ms} exit=${exit.code} signal=${exit.signal} clean=${clean} restarts=${svc.core_state.restart_count}"
+            let _ = emit_log(svc.clone(), .Warn, .Core, "core exited, scheduling restart: ${summary}")
+            error("core exited: ${summary}")
+        }
+        daili_core_lifecycle.RestartDecision.GiveUp => {
+            let summary = "give_up exit=${exit.code} signal=${exit.signal} clean=${clean} restarts=${svc.core_state.restart_count}"
+            let _ = emit_log(svc.clone(), .Error, .Core, "core supervision gave up: ${summary}")
+            error("core failed: ${summary}")
+        }
+        daili_core_lifecycle.RestartDecision.Stopped => {
+            let summary = "stopped exit=${exit.code} signal=${exit.signal} clean=${clean}"
+            let _ = emit_log(svc.clone(), .Info, .Core, "core stopped: ${summary}")
+            success(summary)
+        }
+    }
+}
+
+pub fn probe_core_health(
+    mut svc: RuntimeServices,
+    degrade_threshold: u64,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let ok = false
+    let detail = ""
+    let resp_opt: Option<daili_proxy_view.ApiResponse> = try {
+        .Some(daili_proxy_view.fetch_version(mihomo_client(svc.clone()))?)
+    } catch {
+        daili_proxy_view.ApiError.InvalidTarget => {
+            detail = "invalid_target"
+            .None
+        }
+        daili_proxy_view.ApiError.ConnectFailed => {
+            detail = "connect_failed"
+            .None
+        }
+        daili_proxy_view.ApiError.SendFailed => {
+            detail = "send_failed"
+            .None
+        }
+        daili_proxy_view.ApiError.RecvFailed => {
+            detail = "recv_failed"
+            .None
+        }
+        daili_proxy_view.ApiError.BadResponse => {
+            detail = "bad_response"
+            .None
+        }
+        daili_proxy_view.ApiError.TooLarge => {
+            detail = "too_large"
+            .None
+        }
+    }
+    match resp_opt {
+        .Some(resp) => {
+            if daili_proxy_view.api_response_ok(resp.clone()) {
+                ok = true
+                detail = resp.body
+            } else {
+                detail = "http_status=${resp.status}"
+            }
+        }
+        .None => {}
+    }
+    if ok {
+        svc.core_probe_failures = 0u64
+    } else {
+        svc.core_probe_failures = svc.core_probe_failures + 1u64
+    }
+    let next_health = daili_core_lifecycle.health_after_probe(
+        svc.core_state.clone(),
+        ok,
+        svc.core_probe_failures,
+        degrade_threshold,
+    )
+    svc.core_state = daili_core_lifecycle.CoreState {
+        backend: svc.core_state.backend,
+        health: next_health,
+        restart_count: svc.core_state.restart_count,
+        last_error: if ok { "" } else { detail.clone() },
+        binary_name: svc.core_state.binary_name.clone(),
+    }
+    let htext = core_health_text(next_health)
+    if ok {
+        success("health=${htext} ${detail}")
+    } else {
+        let _ = emit_log(svc.clone(), .Warn, .Core, "core health probe failed: health=${htext} failures=${svc.core_probe_failures} detail=${detail}")
+        error("core unhealthy: health=${htext} failures=${svc.core_probe_failures} detail=${detail}")
+    }
+}
+
+pub fn supervise_core_bounded(
+    mut svc: RuntimeServices,
+    config_path: str,
+    max_spawns: u64,
+) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let plan = plan_core_launch(svc.clone(), config_path) catch {
+        daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch plan failed: empty_binary_path")
+            return error("core launch plan failed: empty_binary_path")
+        }
+        daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch plan failed: disallowed_binary")
+            return error("core launch plan failed: disallowed_binary")
+        }
+        daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch plan failed: invalid_config_path")
+            return error("core launch plan failed: invalid_config_path")
+        }
+        daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch plan failed: spawn_failed")
+            return error("core launch plan failed: spawn_failed")
+        }
+        daili_core_lifecycle.CoreLaunchError.WaitFailed => {
+            let _ = emit_log(svc.clone(), .Error, .Core, "core launch plan failed: wait_failed")
+            return error("core launch plan failed: wait_failed")
+        }
+    }
+    let desc = daili_core_lifecycle.describe_plan(plan.clone())
+    let _ = emit_log(svc.clone(), .Info, .Core, "supervising core: ${desc}")
+    let report = daili_core_lifecycle.supervise_bounded(plan, svc.supervisor_policy, max_spawns)
+    svc.core_state = report.state.clone()
+    let htext = core_health_text(report.state.health)
+    let summary = "health=${htext} spawns=${report.spawn_count} backoff_ms=${report.total_backoff_ms} exit=${report.last_exit.code} signal=${report.last_exit.signal} err=${report.state.last_error}"
+    let _ = emit_log(svc.clone(), .Info, .Core, "core supervision ended: ${summary}")
+    if report.state.health == daili_core_lifecycle.CoreHealth.Failed {
+        error("core failed: ${summary}")
+    } else {
+        success(summary)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime bundle composition (`daili_runtime_bundle`)
+
+pub fn validate_runtime_bundle_manifest(
+    svc: RuntimeServices,
+    m: daili_runtime_bundle.BundleManifest,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    daili_runtime_bundle.check_manifest(m.clone()) catch {
+        daili_runtime_bundle.ManifestError.EmptyId => {
+            let _ = emit_log(svc.clone(), .Error, .Validate, "bundle manifest invalid: empty_id")
+            return error("bundle manifest invalid: empty_id")
+        }
+        daili_runtime_bundle.ManifestError.EmptyCoreVersion => {
+            let _ = emit_log(svc.clone(), .Error, .Validate, "bundle manifest invalid: empty_core_version")
+            return error("bundle manifest invalid: empty_core_version")
+        }
+        daili_runtime_bundle.ManifestError.InvalidMixedPort => {
+            let _ = emit_log(svc.clone(), .Error, .Validate, "bundle manifest invalid: invalid_mixed_port")
+            return error("bundle manifest invalid: invalid_mixed_port")
+        }
+        daili_runtime_bundle.ManifestError.InvalidControllerPort => {
+            let _ = emit_log(svc.clone(), .Error, .Validate, "bundle manifest invalid: invalid_controller_port")
+            return error("bundle manifest invalid: invalid_controller_port")
+        }
+        daili_runtime_bundle.ManifestError.PortConflict => {
+            let _ = emit_log(svc.clone(), .Error, .Validate, "bundle manifest invalid: port_conflict")
+            return error("bundle manifest invalid: port_conflict")
+        }
+        daili_runtime_bundle.ManifestError.InvalidChecksum => {
+            let _ = emit_log(svc.clone(), .Error, .Validate, "bundle manifest invalid: invalid_checksum")
+            return error("bundle manifest invalid: invalid_checksum")
+        }
+    }
+    if !daili_runtime_bundle.validate_manifest(m.clone()) {
+        return error("bundle manifest invalid")
+    }
+    success(daili_runtime_bundle.manifest_summary(m))
+}
+
+pub fn prepare_runtime_bundle(
+    mut svc: RuntimeServices,
+    m: daili_runtime_bundle.BundleManifest,
+    blocked_ports: Vec<u64>,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !daili_runtime_bundle.is_hex_string(m.checksum_hex.clone(), 64u64) {
+        let _ = emit_log(svc.clone(), .Error, .Validate, "bundle prepare failed: invalid_checksum")
+        return error("bundle prepare failed: invalid_checksum")
+    }
+    if !daili_runtime_bundle.is_valid_port_range(m.mixed_port) {
+        return error("bundle prepare failed: invalid_mixed_port")
+    }
+    if !daili_runtime_bundle.is_valid_port_range(m.controller_port) {
+        return error("bundle prepare failed: invalid_controller_port")
+    }
+    let mixed = daili_runtime_bundle.resolve_free_port(m.mixed_port, blocked_ports.clone())
+    if mixed == 0u64 {
+        let _ = emit_log(svc.clone(), .Error, .Core, "bundle prepare failed: no_free_mixed_port")
+        return error("bundle prepare failed: no_free_mixed_port")
+    }
+    let blocked_with_mixed = blocked_ports.clone()
+    blocked_with_mixed.push(mixed)
+    let controller = daili_runtime_bundle.resolve_free_port(m.controller_port, blocked_with_mixed)
+    if controller == 0u64 {
+        let _ = emit_log(svc.clone(), .Error, .Core, "bundle prepare failed: no_free_controller_port")
+        return error("bundle prepare failed: no_free_controller_port")
+    }
+    let prepared = daili_runtime_bundle.BundleManifest {
+        id: m.id.clone(),
+        core_version: m.core_version.clone(),
+        mode: m.mode,
+        mixed_port: mixed,
+        controller_port: controller,
+        tun_enabled: m.tun_enabled,
+        ipv6_enabled: m.ipv6_enabled,
+        checksum_hex: m.checksum_hex.clone(),
+    }
+    let checked = validate_runtime_bundle_manifest(svc.clone(), prepared.clone())
+    if !checked.ok {
+        return checked
+    }
+    svc.bundle_manifest = .Some(prepared.clone())
+    svc.controller_port = controller.to_u16()
+    let mode = daili_runtime_bundle.mode_label(prepared.mode)
+    let summary = daili_runtime_bundle.manifest_summary(prepared)
+    let _ = emit_log(svc.clone(), .Info, .Core, "runtime bundle prepared mode=${mode} ${summary}")
+    success(summary)
+}
+
+pub fn runtime_bundle_status(svc: RuntimeServices) -> Reply {
+    match svc.bundle_manifest {
+        .Some(m) => success(daili_runtime_bundle.manifest_summary(m)),
+        .None => error("no runtime bundle prepared"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proxy controller API composition (`daili_proxy_view`)
+
+pub fn mihomo_client(svc: RuntimeServices) -> daili_proxy_view.MihomoClient {
+    daili_proxy_view.mihomo_client(svc.controller_port, svc.controller_secret.clone())
+}
+
+pub fn controller_status(svc: RuntimeServices) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let resp = daili_proxy_view.fetch_version(mihomo_client(svc.clone())) catch {
+        err => return error("controller version failed: ${api_error_text(err)}")
+    }
+    if !daili_proxy_view.api_response_ok(resp.clone()) {
+        return error("controller http status: ${resp.status}")
+    }
+    success(resp.body)
+}
+
+pub fn controller_proxies(svc: RuntimeServices) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let resp = daili_proxy_view.fetch_proxies_json(mihomo_client(svc.clone())) catch {
+        err => return error("controller proxies failed: ${api_error_text(err)}")
+    }
+    if !daili_proxy_view.api_response_ok(resp.clone()) {
+        return error("controller http status: ${resp.status}")
+    }
+    let (items, groups) = daili_proxy_view.parse_proxies_payload(resp.body.clone()) catch {
+        err => return error("controller proxies decode failed: ${api_error_text(err)}")
+    }
+    success("proxies=${items.len()} groups=${groups.len()}")
+}
+
+pub fn controller_select_proxy(
+    svc: RuntimeServices,
+    group: str,
+    target: str,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let resp = daili_proxy_view.select_proxy(mihomo_client(svc.clone()), group.clone(), target.clone()) catch {
+        err => return error("select proxy failed: ${api_error_text(err)}")
+    }
+    if !daili_proxy_view.api_response_ok(resp.clone()) {
+        return error("select proxy http status: ${resp.status}")
+    }
+    let _ = emit_log(svc.clone(), .Info, .Core, "selected proxy ${group} -> ${target}")
+    success("selected ${target}")
+}
+
+pub fn controller_reload_config(
+    svc: RuntimeServices,
+    config_path: str,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let resp = daili_proxy_view.reload_config(mihomo_client(svc.clone()), config_path.clone()) catch {
+        err => return error("reload config failed: ${api_error_text(err)}")
+    }
+    if !daili_proxy_view.api_response_ok(resp.clone()) {
+        return error("reload config http status: ${resp.status}")
+    }
+    let _ = emit_log(svc.clone(), .Info, .Config, "controller reloaded ${config_path}")
+    success("reloaded")
+}
+
+pub fn controller_traffic_sample(
+    mut svc: RuntimeServices,
+    now_ns: u64,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let resp = daili_proxy_view.fetch_connections_json(mihomo_client(svc.clone())) catch {
+        err => return error("connections failed: ${api_error_text(err)}")
+    }
+    if !daili_proxy_view.api_response_ok(resp.clone()) {
+        return error("connections http status: ${resp.status}")
+    }
+    let (totals, _rows) = daili_proxy_view.parse_connections_payload(resp.body) catch {
+        err => return error("connections decode failed: ${api_error_text(err)}")
+    }
+    let (next_poller, rate) = daili_proxy_view.poll_traffic_rate(
+        svc.traffic_poller.clone(),
+        totals.upload_total,
+        totals.download_total,
+        now_ns,
+    )
+    svc.traffic_poller = next_poller
+    success("up_bps=${rate.upload_rate_bps} down_bps=${rate.download_rate_bps} conns=${totals.connection_count}")
+}
+
+// ---------------------------------------------------------------------------
+// Media unlock probe composition (`daili_media_unlock`)
+
+pub fn probe_media_unlock(
+    svc: RuntimeServices,
+    specs: Vec<daili_media_unlock.ProbeSpec>,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let results = daili_media_unlock.probe_batch_real(specs, svc.probe_options)
+    let ok_count: u64 = 0
+    let fail_count: u64 = 0
+    let i: u64 = 0
+    while i < results.len() {
+        match results[i].status {
+            .Yes => ok_count += 1
+            .Failed => fail_count += 1
+            _ => {}
+        }
+        i += 1
+    }
+    let _ = emit_log(svc.clone(), .Info, .MediaUnlock, "probed=${results.len()} yes=${ok_count} failed=${fail_count}")
+    if results.len() > 0u64 && fail_count == results.len() {
+        error("all media probes failed (${fail_count}/${results.len()})")
+    } else {
+        success("probed=${results.len()} yes=${ok_count} failed=${fail_count}")
+    }
+}
+
+pub fn probe_all_media_unlock(svc: RuntimeServices) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    probe_media_unlock(svc, daili_media_unlock.all_probe_specs())
+}
+
+// ---------------------------------------------------------------------------
+// Backup & WebDAV composition (`daili_backup` + `daili_webdav_backup`)
+
+pub fn create_local_backup(
+    svc: RuntimeServices,
+    archive_path: str,
+    config_name: str,
+    index_path: str,
+    created_unix: u64,
+    config_version: u64,
+    note: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !archive_path.ends_with(".zip") {
+        return error("archive path must end with .zip")
+    }
+    let .Some(settings_raw) = read_text(std.path.join(svc.data_dir.clone(), "settings.yaml"), 65536) else {
+        return error("missing settings.yaml")
+    }
+    let .Some(profile_raw) = read_text(std.path.join(svc.data_dir.clone(), "profile.yaml"), 16_777_216) else {
+        return error("missing profile.yaml")
+    }
+    if daili_config_store.checked_settings(settings_raw.clone()).is_none() || !valid_profile(profile_raw.clone()) {
+        return error("cannot back up invalid settings or profile")
+    }
+    let data = daili_backup.pack_zip_deflated([
+        daili_backup.ZipFileEntry { path: "settings.yaml", content: settings_raw },
+        daili_backup.ZipFileEntry { path: config_name.clone(), content: profile_raw },
+    ]) catch { _ => return error("zip creation failed") }
+    std.sys.Fs.write(archive_path.clone(), data.clone()) catch { _ => return error("backup write failed") }
+    let existing_index = match read_text(index_path.clone(), 1_048_576) {
+        .Some(raw) => daili_backup.decode_index(raw),
+        .None => daili_backup.BackupIndex { version: config_version, max_keep: 10u64, items: [] },
+    }
+    let next_index = daili_backup.add_snapshot(
+        existing_index,
+        daili_backup.SnapshotMeta {
+            id: daili_core_lifecycle.basename_of(archive_path.clone()),
+            created_unix: created_unix,
+            bytes: data.len(),
+            config_version: config_version,
+            note: note.clone(),
+        },
+    )
+    std.sys.write_text(index_path, daili_backup.encode_index(next_index)) catch {
+        _ => return error("backup archive saved but index update failed")
+    }
+    let _ = emit_log(svc.clone(), .Info, .Backup, "local backup created bytes=${data.len()}")
+    success("backup created bytes=${data.len()}")
+}
+
+pub fn webdav_upload_backup(
+    svc: RuntimeServices,
+    base_url: str,
+    username: str,
+    password: str,
+    filename: str,
+    local_archive_path: str,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(local_archive_path.clone(), svc.webdav_options.max_bytes) catch {
+        _ => return error("cannot read local backup archive")
+    }
+    let resp = daili_webdav_backup.webdav_put_loopback(
+        base_url,
+        username,
+        password,
+        filename.clone(),
+        { let bv: Vec<u8> = []; let bi: u64 = 0; while bi < bytes.len() { bv.push(bytes.byte(bi)); bi += 1 }; bv },
+        svc.webdav_options,
+    ) catch {
+        err => {
+            let code = webdav_error_text(err)
+            let _ = emit_log(svc.clone(), .Error, .Backup, "webdav upload failed: ${code}")
+            return error("webdav upload failed: ${code}")
+        }
+    }
+    let _ = emit_log(svc.clone(), .Info, .Backup, "webdav upload ok status=${resp.status} file=${filename}")
+    success("uploaded ${filename} status=${resp.status}")
+}
+
+pub fn webdav_list_backups(
+    svc: RuntimeServices,
+    base_url: str,
+    username: str,
+    password: str,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let items = daili_webdav_backup.webdav_propfind_loopback(base_url, username, password, svc.webdav_options) catch {
+        err => {
+            let code = webdav_error_text(err)
+            let _ = emit_log(svc.clone(), .Error, .Backup, "webdav list failed: ${code}")
+            return error("webdav list failed: ${code}")
+        }
+    }
+    success("backups=${items.len()}")
+}
+
+pub fn webdav_download_backup(
+    svc: RuntimeServices,
+    base_url: str,
+    username: str,
+    password: str,
+    filename: str,
+    local_dest_path: str,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let body = daili_webdav_backup.webdav_get_loopback(
+        base_url,
+        username,
+        password,
+        filename.clone(),
+        svc.webdav_options,
+    ) catch {
+        err => {
+            let code = webdav_error_text(err)
+            let _ = emit_log(svc.clone(), .Error, .Backup, "webdav download failed: ${code}")
+            return error("webdav download failed: ${code}")
+        }
+    }
+    std.sys.Fs.write(local_dest_path.clone(), body.clone()) catch {
+        _ => return error("webdav download write failed")
+    }
+    let _ = emit_log(svc.clone(), .Info, .Backup, "webdav download ok file=${filename} bytes=${body.len()}")
+    success("downloaded ${filename} bytes=${body.len()}")
+}
+
+pub fn webdav_remove_backup(
+    svc: RuntimeServices,
+    base_url: str,
+    username: str,
+    password: str,
+    filename: str,
+) -> Reply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let ok = daili_webdav_backup.webdav_delete_loopback(base_url, username, password, filename.clone(), svc.webdav_options)
+    if !ok {
+        return error("webdav delete failed: ${filename}")
+    }
+    let _ = emit_log(svc.clone(), .Info, .Backup, "webdav deleted ${filename}")
+    success("deleted ${filename}")
+}

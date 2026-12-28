@@ -1,0 +1,362 @@
+namespace daili_desktop
+
+// Profiles page view module (`pkg/ui`) built on top of `ProfilesSlice` (`ui_slices.blood`),
+// theme helpers (`ui_views.blood`), and `encode_node_qr_size` (`search_qr.blood`).
+
+@derive(Eq, Show)
+pub struct ProfilesPageState {
+    pub slice: ProfilesSlice,
+    pub theme: ThemeMode,
+    pub qr_profile_id: Option<str>,
+    pub editor_profile_id: Option<str>,
+    pub last_qr_size: Option<u64>,
+}
+
+pub fn new_profiles_page_state(slice: ProfilesSlice) -> ProfilesPageState {
+    ProfilesPageState {
+        slice: slice.clone(),
+        theme: .System,
+        qr_profile_id: .None,
+        editor_profile_id: .None,
+        last_qr_size: .None,
+    }
+}
+
+pub fn default_profiles_page_state() -> ProfilesPageState {
+    new_profiles_page_state(new_profiles_slice())
+}
+
+@derive(Eq, Show)
+pub enum ProfilesPageUiMsg {
+    SelectProfile { id: str }
+    DeleteProfile { id: str }
+    MarkUpdating { updating: bool }
+    SetError { error: Option<str> }
+    OpenQr { id: str }
+    CloseQr
+    OpenEditor { id: str }
+    CloseEditor
+}
+
+priv fn find_profile_by_id(slice: ProfilesSlice, id: str) -> Option<ProfileSummary> {
+    let i: u64 = 0u64
+    while i < slice.items.len() {
+        if slice.items[i].id == id {
+            return .Some(slice.items[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn format_bytes_compact(bytes: u64) -> str {
+    let kb: u64 = 1024u64
+    let mb: u64 = kb * 1024u64
+    let gb: u64 = mb * 1024u64
+    if bytes >= gb {
+        let whole = bytes / gb
+        let rem = (bytes % gb) * 10u64 / gb
+        return "${whole}.${rem} GB"
+    }
+    if bytes >= mb {
+        let whole = bytes / mb
+        let rem = (bytes % mb) * 10u64 / mb
+        return "${whole}.${rem} MB"
+    }
+    if bytes >= kb {
+        let whole = bytes / kb
+        return "${whole} KB"
+    }
+    "${bytes} B"
+}
+
+pub fn format_profile_quota(used_bytes: u64, total_bytes: u64) -> str {
+    if total_bytes == 0u64 {
+        return "${format_bytes_compact(used_bytes)} / Unlimited"
+    }
+    let pct = used_bytes * 100u64 / total_bytes
+    "${format_bytes_compact(used_bytes)} / ${format_bytes_compact(total_bytes)} (${pct}%)"
+}
+
+pub fn format_profile_expiry(expire_unix: u64) -> str {
+    if expire_unix == 0u64 {
+        return "Never expires"
+    }
+    "Expires @ ${expire_unix}"
+}
+
+pub fn profile_qr_payload(p: ProfileSummary) -> str {
+    let kind = if p.is_remote { "remote" } else { "local" }
+    "daili://profile/${p.id}?name=${p.name}&kind=${kind}"
+}
+
+pub fn profiles_page_update(
+    mut state: ProfilesPageState,
+    move msg: ProfilesPageUiMsg,
+    move cmds: ui.Cmds<ProfilesPageUiMsg>,
+) -> ui.Cmds<ProfilesPageUiMsg> {
+    match msg {
+        .SelectProfile { id } => {
+            let _ = apply_profiles_msg(mut state.slice, .SelectProfile { id: id })
+        }
+        .DeleteProfile { id } => {
+            let removed = apply_profiles_msg(mut state.slice, .RemoveProfile { id: id.clone() })
+            if removed {
+                let clear_qr = match state.qr_profile_id {
+                    .Some(qid) => qid == id,
+                    .None => false,
+                }
+                if clear_qr {
+                    state.qr_profile_id = .None
+                    state.last_qr_size = .None
+                }
+                let clear_ed = match state.editor_profile_id {
+                    .Some(eid) => eid == id,
+                    .None => false,
+                }
+                if clear_ed {
+                    state.editor_profile_id = .None
+                }
+            }
+        }
+        .MarkUpdating { updating } => {
+            let _ = apply_profiles_msg(mut state.slice, .SetUpdating { updating: updating })
+        }
+        .SetError { error } => {
+            let _ = apply_profiles_msg(mut state.slice, .SetError { error: error })
+        }
+        .OpenQr { id } => {
+            match find_profile_by_id(state.slice.clone(), id.clone()) {
+                .Some(p) => {
+                    state.qr_profile_id = .Some(id)
+                    state.last_qr_size = encode_node_qr_size(profile_qr_payload(p))
+                }
+                .None => {
+                    let _ = apply_profiles_msg(mut state.slice, .SetError {
+                        error: .Some("Profile not found: ${id}"),
+                    })
+                }
+            }
+        }
+        .CloseQr => {
+            state.qr_profile_id = .None
+            state.last_qr_size = .None
+        }
+        .OpenEditor { id } => {
+            match find_profile_by_id(state.slice.clone(), id.clone()) {
+                .Some(_) => {
+                    state.editor_profile_id = .Some(id)
+                }
+                .None => {
+                    let _ = apply_profiles_msg(mut state.slice, .SetError {
+                        error: .Some("Profile not found: ${id}"),
+                    })
+                }
+            }
+        }
+        .CloseEditor => {
+            state.editor_profile_id = .None
+        }
+    }
+    move cmds
+}
+
+pub fn draw_profiles_page(state: ProfilesPageState, mut v: ui.View<ProfilesPageUiMsg>) {
+    let t = active_ui_theme(state.theme)
+    let tok = active_token_theme(state.theme)
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(20.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let row_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.14))
+        border: .Some(t.accent.with_alpha(0.5))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let row_idle_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05))
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let err_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08))
+        border: .Some(t.accent.with_alpha(0.4))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+
+    v.col("profiles_root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_st }) { mut v =>
+        // Header & updating toggle
+        v.row("profiles_header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("page_title", "Profiles", title_st)
+            if state.slice.updating {
+                ui.kit.badge(mut v, "status_badge", "Updating", .Warn, tok)
+            } else {
+                ui.kit.badge(mut v, "status_badge", "Ready", .Ok, tok)
+            }
+            ui.kit.badge(mut v, "count_badge", "${state.slice.items.len()} items", .Neutral, tok)
+            v.space()
+            let next_updating = !state.slice.updating
+            let upd_label = if state.slice.updating { "Stop Updating" } else { "Mark Updating" }
+            ui.kit.button(
+                mut v,
+                "btn_mark_updating",
+                upd_label,
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                tok,
+                .MarkUpdating { updating: next_updating },
+            )
+        }
+
+        // Error banner
+        match state.slice.last_error {
+            .Some(err) => {
+                v.row("error_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: err_st }) { mut v =>
+                    ui.kit.badge(mut v, "err_tag", "Error", .Danger, tok)
+                    v.text("err_text", err.clone(), meta_st)
+                    v.space()
+                    ui.kit.button(
+                        mut v,
+                        "btn_clear_err",
+                        "Dismiss",
+                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                        tok,
+                        .SetError { error: .None },
+                    )
+                }
+            }
+            .None => {}
+        }
+
+        // Profile list
+        v.col("profiles_list", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            if state.slice.items.len() == 0u64 {
+                v.text("empty_hint", "No profiles configured.", meta_st)
+            } else {
+                let i: u64 = 0u64
+                while i < state.slice.items.len() {
+                    let p = state.slice.items[i].clone()
+                    let is_active = state.slice.active_id == p.id
+                    let row_key = "row_${p.id}"
+                    let row_st = if is_active { row_active_st } else { row_idle_st }
+                    let kind_lbl = if p.is_remote { "Remote" } else { "Local" }
+                    let quota_lbl = format_profile_quota(p.used_bytes, p.total_bytes)
+                    let expiry_lbl = format_profile_expiry(p.expire_unix)
+
+                    v.row(row_key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                        v.on_click(.SelectProfile { id: p.id.clone() })
+                        v.col("info", ui.Box { gap: 4.0 }) { mut v =>
+                            v.row("title_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                v.text("name", p.name.clone(), name_st)
+                                ui.kit.badge(mut v, "kind", kind_lbl, .Neutral, tok)
+                                if is_active {
+                                    ui.kit.badge(mut v, "active", "Active", .Accent, tok)
+                                }
+                            }
+                            v.text("quota", "Quota: ${quota_lbl} | ${expiry_lbl}", meta_st)
+                        }
+                        v.row("actions", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            ui.kit.button(
+                                mut v,
+                                "btn_qr",
+                                "QR",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                                tok,
+                                .OpenQr { id: p.id.clone() },
+                            )
+                            ui.kit.button(
+                                mut v,
+                                "btn_edit",
+                                "Edit",
+                                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                                tok,
+                                .OpenEditor { id: p.id.clone() },
+                            )
+                            ui.kit.button(
+                                mut v,
+                                "btn_del",
+                                "Delete",
+                                ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
+                                tok,
+                                .DeleteProfile { id: p.id.clone() },
+                            )
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+
+        // QR entry preview panel
+        match state.qr_profile_id {
+            .Some(qid) => {
+                v.row("qr_panel", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
+                    let sz_text = match state.last_qr_size {
+                        .Some(n) => "${n}x${n}"
+                        .None => "unavailable"
+                    }
+                    v.col("qr_info", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("qr_title", "QR Code Entry", name_st)
+                        v.text("qr_meta", "Profile: ${qid} | Matrix: ${sz_text}", meta_st)
+                    }
+                    ui.kit.button(
+                        mut v,
+                        "btn_close_qr",
+                        "Close QR",
+                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                        tok,
+                        .CloseQr,
+                    )
+                }
+            }
+            .None => {}
+        }
+
+        // Editor entry panel
+        match state.editor_profile_id {
+            .Some(eid) => {
+                v.row("editor_panel", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
+                    v.col("editor_info", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("editor_title", "Profile Editor Entry", name_st)
+                        v.text("editor_meta", "Editing profile: ${eid}", meta_st)
+                    }
+                    ui.kit.button(
+                        mut v,
+                        "btn_close_editor",
+                        "Close Editor",
+                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                        tok,
+                        .CloseEditor,
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+}

@@ -1,0 +1,125 @@
+namespace daili_desktop
+
+// Strong-assertion unit tests for all 8 pure Blood domain state slices in `ui_slices.blood`.
+
+test "home slice core state transitions, mode normalization, and card toggles" {
+    let s = new_home_slice()
+    assert !s.core_running
+    assert !s.sysproxy_enabled
+    assert !s.tun_enabled
+    assert s.mode == "rule"
+    assert s.card_show_traffic && s.card_show_ip && s.card_show_proxy
+
+    assert apply_home_msg(mut s, .SetCoreRunning { running: true })
+    assert apply_home_msg(mut s, .SetSysproxyEnabled { enabled: true })
+    assert apply_home_msg(mut s, .SetTunEnabled { enabled: true })
+    assert apply_home_msg(mut s, .SetMode { mode: "GLOBAL" })
+    assert s.mode == "global"
+    assert !apply_home_msg(mut s, .SetMode { mode: "invalid" })
+    assert s.mode == "global"
+    assert apply_home_msg(mut s, .SetActiveProfileName { name: "Default" })
+    assert apply_home_msg(mut s, .SetActiveProxyName { name: "HK-01" })
+    assert apply_home_msg(mut s, .SetTraffic { up_bps: 1024u64, down_bps: 20480u64 })
+    assert apply_home_msg(mut s, .SetCardVisibility { show_traffic: true, show_ip: false, show_proxy: true })
+    assert s.core_running && s.sysproxy_enabled && s.tun_enabled
+    assert s.active_profile_name == "Default" && s.active_proxy_name == "HK-01"
+    assert s.traffic_up_bps == 1024u64 && s.traffic_down_bps == 20480u64
+    assert s.card_show_traffic && !s.card_show_ip && s.card_show_proxy
+}
+
+test "home slice dismiss_notice removes valid index and rejects out-of-bounds" {
+    let s = new_home_slice()
+    assert !dismiss_notice(mut s, 0u64)
+    assert apply_home_msg(mut s, .PushNotice { text: "first" })
+    assert apply_home_msg(mut s, .PushNotice { text: "second" })
+    assert apply_home_msg(mut s, .PushNotice { text: "third" })
+    assert !dismiss_notice(mut s, 3u64)
+    assert dismiss_notice(mut s, 1u64)
+    assert s.notices.len() == 2u64 && s.notices[0] == "first" && s.notices[1] == "third"
+    assert apply_home_msg(mut s, .ClearNotices)
+    assert s.notices.len() == 0u64
+}
+
+test "proxies slice toggle collapse and group/node selection" {
+    let s = new_proxies_slice()
+    let nodes: Vec<str> = ["HK-01", "SG-01", "JP-01"]
+    let groups: Vec<ProxyGroupSummary> = [ProxyGroupSummary { name: "Proxy", kind: "select", selected: "HK-01", nodes: nodes }]
+    assert apply_proxies_msg(mut s, .SetGroups { groups: groups }) == .Selected
+    assert toggle_group_collapsed(mut s, "Proxy")
+    assert is_group_collapsed(s.clone(), "Proxy")
+    assert !toggle_group_collapsed(mut s, "Proxy")
+    assert select_node(mut s, "Proxy", "SG-01") == .Selected
+    assert s.groups[0].selected == "SG-01"
+    assert select_node(mut s, "Missing", "HK-01") == .GroupNotFound
+    assert select_node(mut s, "Proxy", "US-99") == .NodeNotFound
+    assert s.groups[0].selected == "SG-01"
+}
+
+test "profiles slice add, select, and active-profile protection on remove" {
+    let s = new_profiles_slice()
+    let p1 = ProfileSummary { id: "p1", name: "Work", is_remote: true, used_bytes: 100u64, total_bytes: 1000u64, expire_unix: 1800000000u64 }
+    let p2 = ProfileSummary { id: "p2", name: "Local", is_remote: false, used_bytes: 0u64, total_bytes: 0u64, expire_unix: 0u64 }
+    assert apply_profiles_msg(mut s, .AddProfile { profile: p1 })
+    assert apply_profiles_msg(mut s, .AddProfile { profile: p2 })
+    assert !select_profile(mut s, "nonexistent")
+    assert select_profile(mut s, "p1") && s.active_id == "p1"
+    assert remove_profile(mut s, "p1") && s.active_id == "" && s.items.len() == 1u64
+}
+
+test "connections slice ring buffer evicts oldest and pause/close_all work" {
+    let s = new_connections_slice_with_limit(3u64)
+    assert close_all_connections(mut s) == 0u64
+    let i: u64 = 1u64
+    while i <= 5u64 {
+        assert push_connection(mut s, ConnectionSummary { id: "c$i", host: "h.example", network: "tcp", rule: "MATCH", up_bytes: i, down_bytes: i * 10u64, closed: false })
+        i += 1u64
+    }
+    assert s.items.len() == 3u64 && s.items[0].id == "c3" && s.items[2].id == "c5"
+    let _ = apply_connections_msg(mut s, .SetPaused { paused: true })
+    assert !push_connection(mut s, ConnectionSummary { id: "c6", host: "x", network: "tcp", rule: "MATCH", up_bytes: 1u64, down_bytes: 1u64, closed: false })
+    assert close_all_connections(mut s) == 3u64
+    assert close_all_connections(mut s) == 0u64
+}
+
+test "rules slice filters by type and case-insensitive search query" {
+    let s = new_rules_slice()
+    let items: Vec<RuleSummary> = [
+        RuleSummary { rule_type: "DOMAIN-SUFFIX", payload: "google.com", proxy: "Proxy" },
+        RuleSummary { rule_type: "DOMAIN-SUFFIX", payload: "bilibili.com", proxy: "DIRECT" },
+        RuleSummary { rule_type: "IP-CIDR", payload: "192.168.0.0/16", proxy: "DIRECT" },
+    ]
+    assert apply_rules_msg(mut s, .SetRules { items: items }) == 3u64
+    assert apply_rules_msg(mut s, .SetTypeFilter { rule_type: "domain-suffix" }) == 2u64
+    assert apply_rules_msg(mut s, .SetSearchQuery { query: "GOOGLE" }) == 1u64
+}
+
+test "logs slice ring buffer evicts oldest and pause/clear work" {
+    let s = new_logs_slice_with_limit(4u64)
+    let i: u64 = 1u64
+    while i <= 6u64 {
+        assert push_log(mut s, "info", "line-$i")
+        i += 1u64
+    }
+    assert s.lines.len() == 4u64 && s.lines[0].text == "line-3" && s.lines[3].text == "line-6"
+    let _ = apply_logs_msg(mut s, .SetPaused { paused: true })
+    assert !push_log(mut s, "warn", "ignored")
+    clear_logs(mut s)
+    assert s.lines.len() == 0u64
+}
+
+test "tests slice has 7 presets and transitions status cleanly" {
+    let s = new_tests_slice()
+    assert s.items.len() == 7u64
+    assert start_test(mut s, "netflix") && s.items[1].status == .Testing
+    assert finish_test(mut s, "netflix", .Unlocked, "SG") && s.items[1].status == .Unlocked
+    assert finish_test(mut s, "chatgpt", .Timeout, "5000ms") && s.items[3].status == .Timeout
+    assert !start_test(mut s, "unknown")
+}
+
+test "settings slice enforces port, timeout, and log level bounds" {
+    let s = new_settings_slice()
+    assert set_mixed_port(mut s, 65535u16) && !set_mixed_port(mut s, 0u16)
+    assert set_ipc_timeout_ms(mut s, 500u64) && set_ipc_timeout_ms(mut s, 60000u64)
+    assert !set_ipc_timeout_ms(mut s, 499u64) && !set_ipc_timeout_ms(mut s, 60001u64)
+    assert set_log_level(mut s, "WARN") && s.log_level == "warning" && !set_log_level(mut s, "verbose")
+}

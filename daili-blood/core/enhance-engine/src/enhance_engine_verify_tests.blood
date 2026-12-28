@@ -1,0 +1,373 @@
+namespace daili_enhance_engine
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable enhance engine script/merge pipeline transitions
+// via `verify.spec.explore` and checks property-based invariants over pure functions
+// in `src/enhance_engine.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum EnhanceModelAct {
+    QueuePreMerge
+    QueuePostMerge
+    QueueScriptHook
+    QueueValidate
+    LoadSafeScript
+    LoadUnsafeScript
+    RunMergePipeline
+    ApplyOverride
+    Reset
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct EnhanceModelState {
+    pub stage_tag: u64
+    pub op_count: u64
+    pub script_safe: bool
+    pub merged: bool
+    pub applied_override: bool
+}
+
+fn tag_to_stage(t: u64) -> ScriptStage {
+    if t == 0u64 {
+        ScriptStage.PreMerge
+    } else if t == 1u64 {
+        ScriptStage.PostMerge
+    } else if t == 2u64 {
+        ScriptStage.ScriptHook
+    } else {
+        ScriptStage.Validate
+    }
+}
+
+fn tag_to_rule(t: u64) -> EnhanceRule {
+    let r = t % 4u64
+    if r == 0u64 {
+        EnhanceRule.Append
+    } else if r == 1u64 {
+        EnhanceRule.Prepend
+    } else if r == 2u64 {
+        EnhanceRule.Delete
+    } else {
+        EnhanceRule.Override
+    }
+}
+
+fn build_model_ops(stage_tag: u64, op_count: u64) -> Vec<EnhanceOp> {
+    let ops: Vec<EnhanceOp> = []
+    let i: u64 = 0u64
+    while i < op_count {
+        let st_idx = (stage_tag + 3u64 - (i % 4u64)) % 4u64
+        ops.push(EnhanceOp {
+            stage: tag_to_stage(st_idx),
+            rule: tag_to_rule(i),
+            key: "k_${i}",
+            value: "v_${i}",
+        })
+        i += 1u64
+    }
+    ops
+}
+
+fn is_non_decreasing_stages(ops: Vec<EnhanceOp>) -> bool {
+    let j: u64 = 1u64
+    while j < ops.len() {
+        if stage_rank(ops[j - 1u64].stage) > stage_rank(ops[j].stage) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+fn forbidden_token(idx: u64) -> str {
+    let m = idx % 9u64
+    if m == 0u64 {
+        "eval("
+    } else if m == 1u64 {
+        "require("
+    } else if m == 2u64 {
+        "process.env"
+    } else if m == 3u64 {
+        "child_process"
+    } else if m == 4u64 {
+        "Function("
+    } else if m == 5u64 {
+        "import("
+    } else if m == 6u64 {
+        "execSync"
+    } else if m == 7u64 {
+        "spawn("
+    } else {
+        "__proto__"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EnhanceEngineModel {}
+
+impl verify.Model<EnhanceModelState, EnhanceModelAct> for EnhanceEngineModel {
+    fn init(_m: Self, mut out: Vec<EnhanceModelState>) {
+        out.push(EnhanceModelState {
+            stage_tag: 0u64,
+            op_count: 0u64,
+            script_safe: true,
+            merged: false,
+            applied_override: false,
+        })
+        out.push(EnhanceModelState {
+            stage_tag: 0u64,
+            op_count: 0u64,
+            script_safe: false,
+            merged: false,
+            applied_override: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: EnhanceModelState, mut out: Vec<EnhanceModelAct>) {
+        out.push(EnhanceModelAct.QueuePreMerge)
+        out.push(EnhanceModelAct.QueuePostMerge)
+        out.push(EnhanceModelAct.QueueScriptHook)
+        out.push(EnhanceModelAct.QueueValidate)
+        out.push(EnhanceModelAct.LoadSafeScript)
+        out.push(EnhanceModelAct.LoadUnsafeScript)
+        out.push(EnhanceModelAct.RunMergePipeline)
+        out.push(EnhanceModelAct.ApplyOverride)
+        out.push(EnhanceModelAct.Reset)
+    }
+
+    fn step(_m: Self, s: EnhanceModelState, a: EnhanceModelAct) -> Option<EnhanceModelState> {
+        match a {
+            EnhanceModelAct.QueuePreMerge => {
+                if s.merged || s.op_count >= 3u64 {
+                    Option.None
+                } else {
+                    Option.Some(EnhanceModelState {
+                        stage_tag: stage_rank(ScriptStage.PreMerge),
+                        op_count: s.op_count + 1u64,
+                        script_safe: s.script_safe,
+                        merged: false,
+                        applied_override: false,
+                    })
+                }
+            }
+            EnhanceModelAct.QueuePostMerge => {
+                if s.merged || s.op_count >= 3u64 {
+                    Option.None
+                } else {
+                    Option.Some(EnhanceModelState {
+                        stage_tag: stage_rank(ScriptStage.PostMerge),
+                        op_count: s.op_count + 1u64,
+                        script_safe: s.script_safe,
+                        merged: false,
+                        applied_override: false,
+                    })
+                }
+            }
+            EnhanceModelAct.QueueScriptHook => {
+                if s.merged || s.op_count >= 3u64 {
+                    Option.None
+                } else {
+                    Option.Some(EnhanceModelState {
+                        stage_tag: stage_rank(ScriptStage.ScriptHook),
+                        op_count: s.op_count + 1u64,
+                        script_safe: s.script_safe,
+                        merged: false,
+                        applied_override: false,
+                    })
+                }
+            }
+            EnhanceModelAct.QueueValidate => {
+                if s.merged || s.op_count >= 3u64 {
+                    Option.None
+                } else {
+                    Option.Some(EnhanceModelState {
+                        stage_tag: stage_rank(ScriptStage.Validate),
+                        op_count: s.op_count + 1u64,
+                        script_safe: s.script_safe,
+                        merged: false,
+                        applied_override: false,
+                    })
+                }
+            }
+            EnhanceModelAct.LoadSafeScript => {
+                let ok = is_safe_script_source("function main(config) { return config }")
+                Option.Some(EnhanceModelState {
+                    stage_tag: s.stage_tag,
+                    op_count: s.op_count,
+                    script_safe: ok,
+                    merged: s.merged && ok,
+                    applied_override: s.applied_override && ok,
+                })
+            }
+            EnhanceModelAct.LoadUnsafeScript => {
+                let ok = is_safe_script_source("eval('1+1')")
+                Option.Some(EnhanceModelState {
+                    stage_tag: s.stage_tag,
+                    op_count: s.op_count,
+                    script_safe: ok,
+                    merged: false,
+                    applied_override: false,
+                })
+            }
+            EnhanceModelAct.RunMergePipeline => {
+                if !s.script_safe || s.merged {
+                    Option.None
+                } else {
+                    let ops = build_model_ops(s.stage_tag, s.op_count)
+                    let once = merge_pipeline_order(ops.clone())
+                    if once.len() != ops.len() || !is_non_decreasing_stages(once.clone()) {
+                        Option.None
+                    } else {
+                        Option.Some(EnhanceModelState {
+                            stage_tag: s.stage_tag,
+                            op_count: s.op_count,
+                            script_safe: true,
+                            merged: true,
+                            applied_override: false,
+                        })
+                    }
+                }
+            }
+            EnhanceModelAct.ApplyOverride => {
+                if !s.script_safe || !s.merged || s.applied_override {
+                    Option.None
+                } else {
+                    let keys: Vec<str> = ["mode", "port"]
+                    let vals: Vec<str> = ["rule", "7890"]
+                    let out = apply_key_override(keys, vals, "port", "7897")
+                    if out.len() == 2u64 && out[1u64] == "7897" {
+                        Option.Some(EnhanceModelState {
+                            stage_tag: s.stage_tag,
+                            op_count: s.op_count,
+                            script_safe: true,
+                            merged: true,
+                            applied_override: true,
+                        })
+                    } else {
+                        Option.None
+                    }
+                }
+            }
+            EnhanceModelAct.Reset => {
+                Option.Some(EnhanceModelState {
+                    stage_tag: 0u64,
+                    op_count: 0u64,
+                    script_safe: true,
+                    merged: false,
+                    applied_override: false,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: EnhanceModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.script_safe && s.merged {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("unsafe_script_merged")))
+        }
+        if !s.script_safe && s.applied_override {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("unsafe_script_applied")))
+        }
+        if s.applied_override && !s.merged {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("applied_before_merge")))
+        }
+        if s.op_count > 3u64 {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("op_count_out_of_bounds")))
+        }
+        if stage_rank(tag_to_stage(s.stage_tag)) > 3u64 {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("stage_rank_out_of_bounds")))
+        }
+        let ops = build_model_ops(s.stage_tag, s.op_count)
+        let once = merge_pipeline_order(ops.clone())
+        let twice = merge_pipeline_order(once.clone())
+        if once.len() != ops.len() {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("merge_length_mismatch")))
+        }
+        if !is_non_decreasing_stages(once.clone()) {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("merge_stage_order_violated")))
+        }
+        if !ops_equal(once, twice) {
+            broken.push(verify.FailureId.invariant("enhance", verify.FailureKind.Custom("merge_not_idempotent")))
+        }
+    }
+}
+
+impl verify.Named<EnhanceModelAct> for EnhanceEngineModel {
+    fn action_name(_m: Self, a: EnhanceModelAct) -> str {
+        match a {
+            EnhanceModelAct.QueuePreMerge => "QueuePreMerge"
+            EnhanceModelAct.QueuePostMerge => "QueuePostMerge"
+            EnhanceModelAct.QueueScriptHook => "QueueScriptHook"
+            EnhanceModelAct.QueueValidate => "QueueValidate"
+            EnhanceModelAct.LoadSafeScript => "LoadSafeScript"
+            EnhanceModelAct.LoadUnsafeScript => "LoadUnsafeScript"
+            EnhanceModelAct.RunMergePipeline => "RunMergePipeline"
+            EnhanceModelAct.ApplyOverride => "ApplyOverride"
+            EnhanceModelAct.Reset => "Reset"
+        }
+    }
+}
+
+test "verify: EnhanceEngineModel exhaustively proves pipeline safety invariants" {
+    let sp = verify.spec<EnhanceEngineModel, EnhanceModelState, EnhanceModelAct>(EnhanceEngineModel {})
+    let explored = sp.explore(.{ name: "enhance_engine_pipeline_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: merge_pipeline_order preserves length, ordering, and idempotence" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let count = t.draw<u64>() % 10u64
+        let ops: Vec<EnhanceOp> = []
+        let i: u64 = 0u64
+        while i < count {
+            let st_tag = t.draw<u64>() % 4u64
+            let rl_tag = t.draw<u64>() % 4u64
+            ops.push(EnhanceOp {
+                stage: tag_to_stage(st_tag),
+                rule: tag_to_rule(rl_tag),
+                key: "k_${i}",
+                value: "v_${i}",
+            })
+            i += 1u64
+        }
+        let once = merge_pipeline_order(ops.clone())
+        let twice = merge_pipeline_order(once.clone())
+        let same_len = once.len() == ops.len()
+        let ordered = is_non_decreasing_stages(once.clone())
+        let idempotent = ops_equal(once, twice)
+        same_len && ordered && idempotent
+    }
+}
+
+test "verify: apply_key_override updates existing key or appends new key" {
+    verify.property(seed: 2027, trials: 200) { mut t =>
+        let count = t.draw<u64>() % 10u64
+        let target = t.draw<u64>() % 14u64
+        let keys: Vec<str> = []
+        let vals: Vec<str> = []
+        let i: u64 = 0u64
+        while i < count {
+            keys.push("k_${i}")
+            vals.push("v_${i}")
+            i += 1u64
+        }
+        let out = apply_key_override(keys, vals, "k_${target}", "updated")
+        if target < count {
+            out.len() == count && out[target] == "updated"
+        } else {
+            out.len() == count + 1u64 && out[count] == "updated"
+        }
+    }
+}
+
+test "verify: is_safe_script_source rejects forbidden tokens and contains_bytes is reflexive" {
+    verify.property(seed: 2028, trials: 200) { mut t =>
+        let idx = t.draw<u64>() % 9u64
+        let tok = forbidden_token(idx)
+        let wrapped = "prefix ${tok} suffix"
+        let rejects_forbidden = !is_safe_script_source(wrapped.clone())
+        let finds_wrapped = contains_bytes(wrapped, tok.clone())
+        let reflexive = contains_bytes(tok.clone(), tok.clone())
+        let empty_needle = contains_bytes(tok, "")
+        rejects_forbidden && finds_wrapped && reflexive && empty_needle
+    }
+}

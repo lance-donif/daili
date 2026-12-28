@@ -1,0 +1,494 @@
+namespace daili_tls12
+
+// Pure Blood (caps: []) TLS 1.2 X.509 certificate chain and validity verifier.
+// Strictly fail-closed; reuses tls12_x509.blood, tls12_p256.blood, and tls12_prf.blood.
+
+@derive(Copy, Eq, Show)
+pub enum VerifyError {
+    EmptyChain
+    InvalidCertificate
+    HostnameMismatch
+    ExpiredCertificate
+    NotYetValid
+    InvalidTimeFormat
+    UntrustedRoot
+    InvalidSignature
+    UnsupportedSignatureAlgorithm
+}
+
+@derive(Eq, Show)
+pub struct TrustedRootCa {
+    pub subject_cn: str
+    pub pub65: Vec<u8>
+}
+
+priv fn verify_slice(bytes: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = start
+    while i < end {
+        out.push(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn verify_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn verify_parse_tlv(bytes: Vec<u8>, offset: u64) -> DerTlv fails { VerifyError } {
+    let tlv: DerTlv = parse_der_tlv(bytes, offset) catch {
+        X509Error.TruncatedDer => fail VerifyError.InvalidCertificate
+        X509Error.InvalidTag => fail VerifyError.InvalidCertificate
+        X509Error.InvalidLength => fail VerifyError.InvalidCertificate
+        X509Error.NonCanonicalLength => fail VerifyError.InvalidCertificate
+        X509Error.InvalidCertificate => fail VerifyError.InvalidCertificate
+        X509Error.HostnameMismatch => fail VerifyError.InvalidCertificate
+        X509Error.ExpiredCertificate => fail VerifyError.InvalidCertificate
+        X509Error.NotYetValid => fail VerifyError.InvalidCertificate
+        X509Error.MissingSanAndCn => fail VerifyError.InvalidCertificate
+    }
+    tlv
+}
+
+priv fn verify_parse_x509(cert_der: Vec<u8>) -> ParsedCertSummary fails { VerifyError } {
+    let summary: ParsedCertSummary = parse_x509_der(cert_der) catch {
+        X509Error.TruncatedDer => fail VerifyError.InvalidCertificate
+        X509Error.InvalidTag => fail VerifyError.InvalidCertificate
+        X509Error.InvalidLength => fail VerifyError.InvalidCertificate
+        X509Error.NonCanonicalLength => fail VerifyError.InvalidCertificate
+        X509Error.InvalidCertificate => fail VerifyError.InvalidCertificate
+        X509Error.HostnameMismatch => fail VerifyError.InvalidCertificate
+        X509Error.ExpiredCertificate => fail VerifyError.InvalidCertificate
+        X509Error.NotYetValid => fail VerifyError.InvalidCertificate
+        X509Error.MissingSanAndCn => fail VerifyError.InvalidCertificate
+    }
+    summary
+}
+
+priv fn verify_hostname(cert: ParsedCertSummary, host: str) -> bool fails { VerifyError } {
+    let ok: bool = verify_cert_hostname(cert, host) catch {
+        X509Error.HostnameMismatch => fail VerifyError.HostnameMismatch
+        X509Error.MissingSanAndCn => fail VerifyError.HostnameMismatch
+        X509Error.ExpiredCertificate => fail VerifyError.ExpiredCertificate
+        X509Error.NotYetValid => fail VerifyError.NotYetValid
+        X509Error.TruncatedDer => fail VerifyError.InvalidCertificate
+        X509Error.InvalidTag => fail VerifyError.InvalidCertificate
+        X509Error.InvalidLength => fail VerifyError.InvalidCertificate
+        X509Error.NonCanonicalLength => fail VerifyError.InvalidCertificate
+        X509Error.InvalidCertificate => fail VerifyError.InvalidCertificate
+    }
+    ok
+}
+
+priv fn verify_ecdsa_sig_raw(
+    pub65: Vec<u8>,
+    digest32: Vec<u8>,
+    r32: Vec<u8>,
+    s32: Vec<u8>
+) -> bool {
+    let ok: bool = p256_ecdsa_verify(pub65, digest32, r32, s32) catch {
+        EcdsaError.InvalidPublicKey => false
+        EcdsaError.InvalidSignature => false
+        EcdsaError.InvalidHashLength => false
+        EcdsaError.VerificationFailed => false
+    }
+    ok
+}
+
+priv fn is_ecdsa_sha256_oid(oid: Vec<u8>) -> bool {
+    // 1.2.840.10045.4.3.2 -> 2A 86 48 CE 3D 04 03 02
+    let expected: Vec<u8> = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x02u8]
+    verify_bytes_eq(oid, expected)
+}
+
+priv fn is_ec_public_key_oid(oid: Vec<u8>) -> bool {
+    // 1.2.840.10045.2.1 -> 2A 86 48 CE 3D 02 01
+    let expected: Vec<u8> = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8]
+    verify_bytes_eq(oid, expected)
+}
+
+priv fn is_prime256v1_oid(oid: Vec<u8>) -> bool {
+    // 1.2.840.10045.3.1.7 -> 2A 86 48 CE 3D 03 01 07
+    let expected: Vec<u8> = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x03u8, 0x01u8, 0x07u8]
+    verify_bytes_eq(oid, expected)
+}
+
+priv fn parse_ascii_digit(b: u8) -> u64 fails { VerifyError } {
+    if b < 48u8 || b > 57u8 {
+        fail VerifyError.InvalidTimeFormat
+    }
+    (b - 48u8).to_u64()
+}
+
+priv fn parse_2digits(s: str, off: u64) -> u64 fails { VerifyError } {
+    let d0: u64 = parse_ascii_digit(s.byte(off))?
+    let d1: u64 = parse_ascii_digit(s.byte(off + 1u64))?
+    d0 * 10u64 + d1
+}
+
+priv fn parse_4digits(s: str, off: u64) -> u64 fails { VerifyError } {
+    let hi: u64 = parse_2digits(s.clone(), off)?
+    let lo: u64 = parse_2digits(s, off + 2u64)?
+    hi * 100u64 + lo
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    ((year % 4u64) == 0u64 && (year % 100u64) != 0u64) || ((year % 400u64) == 0u64)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 1u64 || month == 3u64 || month == 5u64 || month == 7u64 || month == 8u64 || month == 10u64 || month == 12u64 {
+        31u64
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else if month == 2u64 {
+        if is_leap_year(year) {
+            29u64
+        } else {
+            28u64
+        }
+    } else {
+        0u64
+    }
+}
+
+// Parses X.509 UTCTime (YYMMDDHHMMSSZ, YY < 50 => 20xx else 19xx)
+// or GeneralizedTime (YYYYMMDDHHMMSSZ) strictly into Unix epoch seconds (u64).
+pub fn parse_x509_utc_to_unix(s: str) -> u64 fails { VerifyError } {
+    let n: u64 = s.len()
+    let year: u64 = 0u64
+    let pos: u64 = 0u64
+
+    if n == 13u64 {
+        if s.byte(12u64) != 90u8 {
+            fail VerifyError.InvalidTimeFormat
+        }
+        let yy: u64 = parse_2digits(s.clone(), 0u64)?
+        year = if yy < 50u64 {
+            2000u64 + yy
+        } else {
+            1900u64 + yy
+        }
+        pos = 2u64
+    } else if n == 15u64 {
+        if s.byte(14u64) != 90u8 {
+            fail VerifyError.InvalidTimeFormat
+        }
+        year = parse_4digits(s.clone(), 0u64)?
+        pos = 4u64
+    } else {
+        fail VerifyError.InvalidTimeFormat
+    }
+
+    let month: u64 = parse_2digits(s.clone(), pos)?
+    let day: u64 = parse_2digits(s.clone(), pos + 2u64)?
+    let hour: u64 = parse_2digits(s.clone(), pos + 4u64)?
+    let minute: u64 = parse_2digits(s.clone(), pos + 6u64)?
+    let second: u64 = parse_2digits(s, pos + 8u64)?
+
+    if year < 1970u64 {
+        fail VerifyError.InvalidTimeFormat
+    }
+    if month < 1u64 || month > 12u64 {
+        fail VerifyError.InvalidTimeFormat
+    }
+    let dim: u64 = days_in_month(year, month)
+    if day < 1u64 || day > dim {
+        fail VerifyError.InvalidTimeFormat
+    }
+    if hour > 23u64 || minute > 59u64 || second > 59u64 {
+        fail VerifyError.InvalidTimeFormat
+    }
+
+    let days: u64 = 0u64
+    let y: u64 = 1970u64
+    while y < year {
+        days += if is_leap_year(y) { 366u64 } else { 365u64 }
+        y += 1u64
+    }
+
+    let m: u64 = 1u64
+    while m < month {
+        days += days_in_month(year, m)
+        m += 1u64
+    }
+
+    days += day - 1u64
+    days * 86400u64 + hour * 3600u64 + minute * 60u64 + second
+}
+
+// Strict fail-closed certificate validity window check against now_unix.
+pub fn check_cert_validity(cert: ParsedCertSummary, now_unix: u64) -> bool fails { VerifyError } {
+    let not_before: u64 = parse_x509_utc_to_unix(cert.not_before_utc)?
+    let not_after: u64 = parse_x509_utc_to_unix(cert.not_after_utc)?
+    if not_before > not_after {
+        fail VerifyError.InvalidTimeFormat
+    }
+    if now_unix < not_before {
+        fail VerifyError.NotYetValid
+    }
+    if now_unix > not_after {
+        fail VerifyError.ExpiredCertificate
+    }
+    true
+}
+
+priv fn decode_der_int_to_32(val: Vec<u8>) -> Vec<u8> fails { VerifyError } {
+    if val.len() == 0u64 {
+        fail VerifyError.InvalidSignature
+    }
+    // Positive integer in DER must not have sign bit set.
+    if (val[0u64] & 0x80u8) != 0u8 {
+        fail VerifyError.InvalidSignature
+    }
+    // Reject non-canonical leading zero octets.
+    if val.len() > 1u64 && val[0u64] == 0u8 && (val[1u64] & 0x80u8) == 0u8 {
+        fail VerifyError.InvalidSignature
+    }
+
+    let stripped: Vec<u8> = if val[0u64] == 0u8 {
+        verify_slice(val, 1u64, val.len())
+    } else {
+        val
+    }
+
+    if stripped.len() == 0u64 || stripped.len() > 32u64 {
+        fail VerifyError.InvalidSignature
+    }
+
+    let out: Vec<u8> = []
+    let pad: u64 = 32u64 - stripped.len()
+    let p: u64 = 0u64
+    while p < pad {
+        out.push(0u8)
+        p += 1u64
+    }
+    let i: u64 = 0u64
+    while i < stripped.len() {
+        out.push(stripped[i])
+        i += 1u64
+    }
+    out
+}
+
+// Strict ASN.1 DER ECDSA signature decoder:
+// SEQUENCE { r INTEGER, s INTEGER } -> (r32, s32) big-endian 32-byte scalars.
+pub fn parse_ecdsa_sig_der(sig_der: Vec<u8>) -> (Vec<u8>, Vec<u8>) fails { VerifyError } {
+    let seq: DerTlv = verify_parse_tlv(sig_der.clone(), 0u64)?
+    if seq.tag != 0x30u8 || seq.total_len != sig_der.len() {
+        fail VerifyError.InvalidSignature
+    }
+
+    let r_tlv: DerTlv = verify_parse_tlv(seq.value.clone(), 0u64)?
+    if r_tlv.tag != 0x02u8 {
+        fail VerifyError.InvalidSignature
+    }
+
+    let s_tlv: DerTlv = verify_parse_tlv(seq.value.clone(), r_tlv.total_len)?
+    if s_tlv.tag != 0x02u8 {
+        fail VerifyError.InvalidSignature
+    }
+
+    if r_tlv.total_len + s_tlv.total_len != seq.value.len() {
+        fail VerifyError.InvalidSignature
+    }
+
+    let r32: Vec<u8> = decode_der_int_to_32(r_tlv.value)?
+    let s32: Vec<u8> = decode_der_int_to_32(s_tlv.value)?
+    (r32, s32)
+}
+
+// Extracts the uncompressed 65-byte P-256 public key (0x04 || X || Y)
+// from an X.509 DER certificate's TBSCertificate.subjectPublicKeyInfo.
+pub fn extract_p256_spki_pub65(cert_der: Vec<u8>) -> Vec<u8> fails { VerifyError } {
+    let cert_tlv: DerTlv = verify_parse_tlv(cert_der.clone(), 0u64)?
+    if cert_tlv.tag != 0x30u8 || cert_tlv.total_len != cert_der.len() {
+        fail VerifyError.InvalidCertificate
+    }
+
+    let tbs_tlv: DerTlv = verify_parse_tlv(cert_tlv.value, 0u64)?
+    if tbs_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+
+    let tval: Vec<u8> = tbs_tlv.value
+    let tpos: u64 = 0u64
+
+    // Optional [0] EXPLICIT version
+    let first: DerTlv = verify_parse_tlv(tval.clone(), tpos)?
+    if first.tag == 0xA0u8 {
+        tpos += first.total_len
+    }
+
+    // serialNumber (INTEGER)
+    let serial_tlv: DerTlv = verify_parse_tlv(tval.clone(), tpos)?
+    if serial_tlv.tag != 0x02u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    tpos += serial_tlv.total_len
+
+    // signature AlgorithmIdentifier (SEQUENCE)
+    let sig_alg_tlv: DerTlv = verify_parse_tlv(tval.clone(), tpos)?
+    if sig_alg_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    tpos += sig_alg_tlv.total_len
+
+    // issuer Name (SEQUENCE)
+    let issuer_tlv: DerTlv = verify_parse_tlv(tval.clone(), tpos)?
+    if issuer_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    tpos += issuer_tlv.total_len
+
+    // validity Validity (SEQUENCE)
+    let validity_tlv: DerTlv = verify_parse_tlv(tval.clone(), tpos)?
+    if validity_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    tpos += validity_tlv.total_len
+
+    // subject Name (SEQUENCE)
+    let subject_tlv: DerTlv = verify_parse_tlv(tval.clone(), tpos)?
+    if subject_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    tpos += subject_tlv.total_len
+
+    // subjectPublicKeyInfo (SEQUENCE)
+    let spki_tlv: DerTlv = verify_parse_tlv(tval, tpos)?
+    if spki_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+
+    let alg_tlv: DerTlv = verify_parse_tlv(spki_tlv.value.clone(), 0u64)?
+    if alg_tlv.tag != 0x30u8 {
+        fail VerifyError.InvalidCertificate
+    }
+
+    let key_oid_tlv: DerTlv = verify_parse_tlv(alg_tlv.value.clone(), 0u64)?
+    if key_oid_tlv.tag != 0x06u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    if !is_ec_public_key_oid(key_oid_tlv.value) {
+        fail VerifyError.UnsupportedSignatureAlgorithm
+    }
+
+    let curve_oid_tlv: DerTlv = verify_parse_tlv(alg_tlv.value.clone(), key_oid_tlv.total_len)?
+    if curve_oid_tlv.tag != 0x06u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    if key_oid_tlv.total_len + curve_oid_tlv.total_len != alg_tlv.value.len() {
+        fail VerifyError.InvalidCertificate
+    }
+    if !is_prime256v1_oid(curve_oid_tlv.value) {
+        fail VerifyError.UnsupportedSignatureAlgorithm
+    }
+
+    let bitstr_tlv: DerTlv = verify_parse_tlv(spki_tlv.value.clone(), alg_tlv.total_len)?
+    if bitstr_tlv.tag != 0x03u8 {
+        fail VerifyError.InvalidCertificate
+    }
+    if alg_tlv.total_len + bitstr_tlv.total_len != spki_tlv.value.len() {
+        fail VerifyError.InvalidCertificate
+    }
+    if bitstr_tlv.value.len() != 66u64 || bitstr_tlv.value[0u64] != 0u8 {
+        fail VerifyError.InvalidCertificate
+    }
+
+    let pub65: Vec<u8> = verify_slice(bitstr_tlv.value, 1u64, 66u64)
+    if pub65[0u64] != 0x04u8 || !p256_is_on_curve(pub65.clone()) {
+        fail VerifyError.InvalidCertificate
+    }
+    pub65
+}
+
+// Verifies a leaf-to-CA X.509 DER certificate chain against hostname, current UTC time,
+// and a set of trusted P-256 root CAs. Strictly fail-closed.
+pub fn verify_cert_chain(
+    leaf_to_ca_der: Vec<Vec<u8>>,
+    host: str,
+    roots: Vec<TrustedRootCa>,
+    now_unix: u64
+) -> bool fails { VerifyError } {
+    let chain_len: u64 = leaf_to_ca_der.len()
+    if chain_len == 0u64 {
+        fail VerifyError.EmptyChain
+    }
+
+    let parsed_chain: Vec<ParsedCertSummary> = []
+    let idx: u64 = 0u64
+    while idx < chain_len {
+        let cert_sum: ParsedCertSummary = verify_parse_x509(leaf_to_ca_der[idx].clone())?
+        if !is_ecdsa_sha256_oid(cert_sum.sig_alg_oid.clone()) {
+            fail VerifyError.UnsupportedSignatureAlgorithm
+        }
+        let valid_time: bool = check_cert_validity(cert_sum.clone(), now_unix)?
+        if !valid_time {
+            fail VerifyError.ExpiredCertificate
+        }
+        parsed_chain.push(cert_sum)
+        idx += 1u64
+    }
+
+    let host_ok: bool = verify_hostname(parsed_chain[0u64].clone(), host)?
+    if !host_ok {
+        fail VerifyError.HostnameMismatch
+    }
+
+    // Verify each certificate against the next certificate's P-256 SPKI public key.
+    let i: u64 = 0u64
+    while i + 1u64 < chain_len {
+        let subject_cert: ParsedCertSummary = parsed_chain[i].clone()
+        let issuer_pub65: Vec<u8> = extract_p256_spki_pub65(leaf_to_ca_der[i + 1u64].clone())?
+        let sig_pair: (Vec<u8>, Vec<u8>) = parse_ecdsa_sig_der(subject_cert.signature_bytes)?
+        let digest32: Vec<u8> = sha256(subject_cert.tbs_der)
+        let sig_ok: bool = verify_ecdsa_sig_raw(issuer_pub65, digest32, sig_pair.0, sig_pair.1)
+        if !sig_ok {
+            fail VerifyError.InvalidSignature
+        }
+        i += 1u64
+    }
+
+    // The final certificate in the chain must be verified by a trusted root CA.
+    let last_idx: u64 = chain_len - 1u64
+    let last_cert: ParsedCertSummary = parsed_chain[last_idx].clone()
+    let last_sig_pair: (Vec<u8>, Vec<u8>) = parse_ecdsa_sig_der(last_cert.signature_bytes)?
+    let last_digest32: Vec<u8> = sha256(last_cert.tbs_der)
+    let last_pub65: Vec<u8> = extract_p256_spki_pub65(leaf_to_ca_der[last_idx].clone())?
+
+    let matched_trusted_key: bool = false
+    let r_idx: u64 = 0u64
+    while r_idx < roots.len() {
+        let root_pub: Vec<u8> = roots[r_idx].pub65.clone()
+        if verify_bytes_eq(last_pub65.clone(), root_pub.clone()) {
+            matched_trusted_key = true
+        }
+        let verified: bool = verify_ecdsa_sig_raw(
+            root_pub,
+            last_digest32.clone(),
+            last_sig_pair.0.clone(),
+            last_sig_pair.1.clone()
+        )
+        if verified {
+            return true
+        }
+        r_idx += 1u64
+    }
+
+    if matched_trusted_key {
+        fail VerifyError.InvalidSignature
+    }
+    fail VerifyError.UntrustedRoot
+}

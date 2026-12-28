@@ -1,0 +1,226 @@
+namespace daili_cli
+
+// Formal bounded model-checking proofs and property tests for `cli/daili-cli`
+// using official Blood `pkg/verify`.
+// Exhaustively explores CLI command parsing, dispatch, and IPC flag validation
+// transitions via `verify.spec.explore` and checks invariants across real pure
+// functions in `src/main.blood` (and `daili_cli_extra.is_extra_command`).
+
+@derive(Copy, Eq, Show)
+pub enum CliDispatchAct {
+    DispatchHelp
+    DispatchUnknown
+    DispatchRouteValid
+    DispatchRouteBadMode
+    DispatchRouteBadPort
+    DispatchIpcValid
+    DispatchIpcBadPlatform
+    DispatchIpcBadAction
+    DispatchIpcMissingArg
+    DispatchTunMtuValid
+    DispatchTunMtuInvalid
+    DispatchCoreAllowValid
+    DispatchCoreAllowEvil
+    DispatchExtraIpcServe
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct CliDispatchModelState {
+    pub cmd_tag: u64
+    pub arg_valid_tag: u64
+    pub exit_code_tag: u64
+    pub dispatched: bool
+    pub stdout_nonempty: bool
+    pub stderr_nonempty: bool
+}
+
+fn exit_code_to_u64(code: u8) -> u64 {
+    if code == 0u8 {
+        0u64
+    } else if code == 1u8 {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+fn observe_dispatch(cmd_tag: u64, arg_valid_tag: u64, out: CliOutput) -> CliDispatchModelState {
+    CliDispatchModelState {
+        cmd_tag: cmd_tag,
+        arg_valid_tag: arg_valid_tag,
+        exit_code_tag: exit_code_to_u64(out.exit_code),
+        dispatched: true,
+        stdout_nonempty: !out.stdout.is_empty(),
+        stderr_nonempty: !out.stderr.is_empty(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CliDispatchModel {}
+
+impl verify.Model<CliDispatchModelState, CliDispatchAct> for CliDispatchModel {
+    fn init(_m: Self, mut out: Vec<CliDispatchModelState>) {
+        out.push(CliDispatchModelState {
+            cmd_tag: 0u64,
+            arg_valid_tag: 0u64,
+            exit_code_tag: 0u64,
+            dispatched: false,
+            stdout_nonempty: false,
+            stderr_nonempty: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: CliDispatchModelState, mut out: Vec<CliDispatchAct>) {
+        out.push(.DispatchHelp)
+        out.push(.DispatchUnknown)
+        out.push(.DispatchRouteValid)
+        out.push(.DispatchRouteBadMode)
+        out.push(.DispatchRouteBadPort)
+        out.push(.DispatchIpcValid)
+        out.push(.DispatchIpcBadPlatform)
+        out.push(.DispatchIpcBadAction)
+        out.push(.DispatchIpcMissingArg)
+        out.push(.DispatchTunMtuValid)
+        out.push(.DispatchTunMtuInvalid)
+        out.push(.DispatchCoreAllowValid)
+        out.push(.DispatchCoreAllowEvil)
+        out.push(.DispatchExtraIpcServe)
+    }
+
+    fn step(_m: Self, _s: CliDispatchModelState, a: CliDispatchAct) -> Option<CliDispatchModelState> {
+        match a {
+            .DispatchHelp => .Some(observe_dispatch(0u64, 1u64, dispatch(["help"]))),
+            .DispatchUnknown => .Some(observe_dispatch(6u64, 2u64, dispatch(["no-such-cmd"]))),
+            .DispatchRouteValid => .Some(observe_dispatch(1u64, 1u64, dispatch(["route", "rule", "vip.proxy.test", "443"]))),
+            .DispatchRouteBadMode => .Some(observe_dispatch(1u64, 2u64, dispatch(["route", "bogus", "vip.proxy.test", "443"]))),
+            .DispatchRouteBadPort => .Some(observe_dispatch(1u64, 2u64, dispatch(["route", "rule", "vip.proxy.test", "99999"]))),
+            .DispatchIpcValid => .Some(observe_dispatch(2u64, 1u64, dispatch(["ipc", "linux", "version"]))),
+            .DispatchIpcBadPlatform => .Some(observe_dispatch(2u64, 2u64, dispatch(["ipc", "macos", "version"]))),
+            .DispatchIpcBadAction => .Some(observe_dispatch(2u64, 2u64, dispatch(["ipc", "linux", "bogus"]))),
+            .DispatchIpcMissingArg => .Some(observe_dispatch(2u64, 0u64, dispatch(["ipc", "linux"]))),
+            .DispatchTunMtuValid => .Some(observe_dispatch(3u64, 1u64, dispatch(["tun-mtu", "1500"]))),
+            .DispatchTunMtuInvalid => .Some(observe_dispatch(3u64, 2u64, dispatch(["tun-mtu", "64"]))),
+            .DispatchCoreAllowValid => .Some(observe_dispatch(4u64, 1u64, dispatch(["core-allow", "mihomo"]))),
+            .DispatchCoreAllowEvil => .Some(observe_dispatch(4u64, 2u64, dispatch(["core-allow", "evil"]))),
+            .DispatchExtraIpcServe => {
+                let recognized = daili_cli_extra.is_extra_command("ipc-serve")
+                .Some(CliDispatchModelState {
+                    cmd_tag: 7u64,
+                    arg_valid_tag: if recognized { 1u64 } else { 2u64 },
+                    exit_code_tag: if recognized { 0u64 } else { 2u64 },
+                    dispatched: true,
+                    stdout_nonempty: recognized,
+                    stderr_nonempty: !recognized,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: CliDispatchModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.dispatched {
+            return
+        }
+        // Exit code must always be in {0, 1, 2}.
+        if s.exit_code_tag > 2u64 {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("exit_code_out_of_range")))
+        }
+        // Every dispatched command must emit output on either stdout or stderr.
+        if !s.stdout_nonempty && !s.stderr_nonempty {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("silent_dispatch_output")))
+        }
+        // Usage/parse errors (exit code 2) must write to stderr and leave stdout empty.
+        if s.exit_code_tag == 2u64 && (s.stdout_nonempty || !s.stderr_nonempty) {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("usage_error_wrong_stream")))
+        }
+        // Successful dispatches (exit code 0) must write to stdout and leave stderr empty.
+        if s.exit_code_tag == 0u64 && (!s.stdout_nonempty || s.stderr_nonempty) {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("ok_dispatch_wrong_stream")))
+        }
+        // Valid-arg commands (arg_valid_tag == 1) must succeed with exit code 0.
+        if s.arg_valid_tag == 1u64 && s.exit_code_tag != 0u64 {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("valid_command_failed")))
+        }
+        // Unknown commands (cmd_tag == 6) and missing-arg IPC (cmd_tag == 2, arg_valid_tag == 0)
+        // must fail with exit code 2.
+        if s.cmd_tag == 6u64 && s.exit_code_tag != 2u64 {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("unknown_command_not_exit_2")))
+        }
+        if s.cmd_tag == 2u64 && s.arg_valid_tag == 0u64 && s.exit_code_tag != 2u64 {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("ipc_missing_arg_not_exit_2")))
+        }
+        // Policy rejections for invalid tun-mtu (cmd_tag == 3) and disallowed core binary (cmd_tag == 4)
+        // must return exit code 1.
+        if (s.cmd_tag == 3u64 || s.cmd_tag == 4u64) && s.arg_valid_tag == 2u64 && s.exit_code_tag != 1u64 {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("policy_deny_not_exit_1")))
+        }
+        // Extra command `ipc-serve` must be recognized by `daili_cli_extra.is_extra_command`.
+        if s.cmd_tag == 7u64 && s.arg_valid_tag != 1u64 {
+            broken.push(verify.FailureId.invariant("daili_cli", verify.FailureKind.Custom("ipc_serve_not_recognized")))
+        }
+    }
+}
+
+impl verify.Named<CliDispatchAct> for CliDispatchModel {
+    fn action_name(_m: Self, a: CliDispatchAct) -> str {
+        match a {
+            .DispatchHelp => "DispatchHelp"
+            .DispatchUnknown => "DispatchUnknown"
+            .DispatchRouteValid => "DispatchRouteValid"
+            .DispatchRouteBadMode => "DispatchRouteBadMode"
+            .DispatchRouteBadPort => "DispatchRouteBadPort"
+            .DispatchIpcValid => "DispatchIpcValid"
+            .DispatchIpcBadPlatform => "DispatchIpcBadPlatform"
+            .DispatchIpcBadAction => "DispatchIpcBadAction"
+            .DispatchIpcMissingArg => "DispatchIpcMissingArg"
+            .DispatchTunMtuValid => "DispatchTunMtuValid"
+            .DispatchTunMtuInvalid => "DispatchTunMtuInvalid"
+            .DispatchCoreAllowValid => "DispatchCoreAllowValid"
+            .DispatchCoreAllowEvil => "DispatchCoreAllowEvil"
+            .DispatchExtraIpcServe => "DispatchExtraIpcServe"
+        }
+    }
+}
+
+test "verify: CliDispatchModel exhaustively proves command dispatch and IPC flag invariants" {
+    let sp = verify.spec<CliDispatchModel, CliDispatchModelState, CliDispatchAct>(CliDispatchModel {})
+    let explored = sp.explore(.{ name: "daili_cli_dispatch_ipc_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: parse_u64_arg round-trips and fake-ip dispatch succeeds for all u64" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let n = t.draw<u64>()
+        let raw = "$n"
+        let parsed = parse_u64_arg(raw.clone())
+        let out = dispatch(["fake-ip", raw])
+        let round_trips = parsed == Option.Some(n)
+        let ok_dispatch = out.exit_code == 0u8 && !out.stdout.is_empty() && out.stderr.is_empty()
+        round_trips && ok_dispatch
+    }
+}
+
+test "verify: dispatch route enforces valid port range 1..=65535" {
+    verify.property(seed: 4049, trials: 200) { mut t =>
+        let port = t.draw<u64>()
+        let out = dispatch(["route", "rule", "vip.proxy.test", "$port"])
+        let in_range = port >= 1u64 && port <= 65535u64
+        if in_range {
+            out.exit_code == 0u8 && !out.stdout.is_empty() && out.stderr.is_empty()
+        } else {
+            out.exit_code == 2u8 && out.stdout.is_empty() && !out.stderr.is_empty()
+        }
+    }
+}
+
+test "verify: dispatch tun-mtu enforces MTU bounds 1280..=9000" {
+    verify.property(seed: 8081, trials: 200) { mut t =>
+        let mtu = t.draw<u64>()
+        let out = dispatch(["tun-mtu", "$mtu"])
+        let valid_mtu = mtu >= 1280u64 && mtu <= 9000u64
+        if valid_mtu {
+            out.exit_code == 0u8 && out.stdout == "VALID\n" && out.stderr.is_empty()
+        } else {
+            out.exit_code == 1u8 && out.stdout == "INVALID\n" && out.stderr.is_empty()
+        }
+    }
+}

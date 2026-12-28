@@ -1,0 +1,917 @@
+namespace daili_desktop
+
+// Auxiliary modal state models and `pkg/ui` view renderers for Daili Desktop.
+// Covers 7 auxiliary modals:
+//   1. WebdavBackupModal
+//   2. LocalBackupModal
+//   3. HotkeyRecorderModal (ESC exits listening first before closing)
+//   4. ThemeLayoutMiscModal
+//   5. ConnectionDetailModal
+//   6. AboutDiagnosticsModal
+//   7. ConfirmDangerModal (cancel/confirm and honest `restart_core` unavailable annotation)
+
+// ---------------------------------------------------------------------------
+// 1. WebdavBackupModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct WebdavBackupModal {
+    pub endpoint_url: str,
+    pub username: str,
+    pub has_password: bool,
+    pub auto_backup_enabled: bool,
+    pub backup_list: Vec<str>,
+    pub selected_backup: str,
+    pub last_backup_summary: str,
+    pub status: RequestState,
+}
+
+pub fn default_webdav_backup_modal() -> WebdavBackupModal {
+    let backups: Vec<str> = []
+    WebdavBackupModal {
+        endpoint_url: "",
+        username: "",
+        has_password: false,
+        auto_backup_enabled: false,
+        backup_list: backups,
+        selected_backup: "",
+        last_backup_summary: "No backup recorded",
+        status: .Idle,
+    }
+}
+
+pub fn webdav_can_submit(m: WebdavBackupModal) -> bool {
+    m.endpoint_url.len() > 0u64 && m.username.len() > 0u64 && m.has_password
+}
+
+// ---------------------------------------------------------------------------
+// 2. LocalBackupModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LocalBackupModal {
+    pub backup_dir: str,
+    pub snapshot_name: str,
+    pub include_profiles: bool,
+    pub include_settings: bool,
+    pub include_rules: bool,
+    pub entries: Vec<str>,
+    pub selected_entry: str,
+    pub status: RequestState,
+}
+
+pub fn default_local_backup_modal() -> LocalBackupModal {
+    let entries: Vec<str> = []
+    LocalBackupModal {
+        backup_dir: "",
+        snapshot_name: "daili-backup.zip",
+        include_profiles: true,
+        include_settings: true,
+        include_rules: true,
+        entries: entries,
+        selected_entry: "",
+        status: .Idle,
+    }
+}
+
+pub fn local_backup_scope_count(m: LocalBackupModal) -> u64 {
+    let count: u64 = 0u64
+    if m.include_profiles {
+        count += 1u64
+    }
+    if m.include_settings {
+        count += 1u64
+    }
+    if m.include_rules {
+        count += 1u64
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// 3. HotkeyRecorderModal (priority exit listening on ESC)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HotkeyRecorderModal {
+    pub action_label: str,
+    pub current_combo: str,
+    pub captured_combo: str,
+    pub listening: bool,
+    pub conflict_warning: str,
+    pub saved: bool,
+}
+
+pub fn default_hotkey_recorder_modal(action_label: str, current_combo: str) -> HotkeyRecorderModal {
+    HotkeyRecorderModal {
+        action_label: action_label.clone(),
+        current_combo: current_combo.clone(),
+        captured_combo: "",
+        listening: true,
+        conflict_warning: "",
+        saved: false,
+    }
+}
+
+pub fn hotkey_recorder_start_listening(mut m: HotkeyRecorderModal) {
+    m.listening = true
+    m.saved = false
+    m.conflict_warning = ""
+}
+
+pub fn hotkey_recorder_capture(mut m: HotkeyRecorderModal, combo: str) -> bool {
+    if !m.listening {
+        return false
+    }
+    m.captured_combo = combo.clone()
+    m.listening = false
+    m.saved = false
+    true
+}
+
+pub fn hotkey_recorder_save(mut m: HotkeyRecorderModal) -> bool {
+    if m.listening || m.captured_combo.len() == 0u64 {
+        return false
+    }
+    m.current_combo = m.captured_combo.clone()
+    m.saved = true
+    true
+}
+
+// Priority ESC rule: if currently listening, exit listening first and keep the modal open.
+pub fn escape_hotkey_recorder(mut m: HotkeyRecorderModal) -> EscapeOutcome {
+    if m.listening {
+        m.listening = false
+        return .StoppedHotkeyListening
+    }
+    .PoppedModal
+}
+
+// ---------------------------------------------------------------------------
+// 4. ThemeLayoutMiscModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ThemeLayoutMiscModal {
+    pub theme_mode: ThemeMode,
+    pub compact_sidebar: bool,
+    pub font_scale_pct: u64,
+    pub show_tray_icon: bool,
+    pub start_minimized: bool,
+    pub launch_at_login: bool,
+    pub locale: str,
+    pub dirty: bool,
+}
+
+pub fn default_theme_layout_misc_modal() -> ThemeLayoutMiscModal {
+    ThemeLayoutMiscModal {
+        theme_mode: .System,
+        compact_sidebar: false,
+        font_scale_pct: 100u64,
+        show_tray_icon: true,
+        start_minimized: false,
+        launch_at_login: false,
+        locale: "zh",
+        dirty: false,
+    }
+}
+
+pub fn clamp_font_scale_pct(pct: u64) -> u64 {
+    if pct < 75u64 {
+        return 75u64
+    }
+    if pct > 150u64 {
+        return 150u64
+    }
+    pct
+}
+
+// ---------------------------------------------------------------------------
+// 5. ConnectionDetailModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ConnectionDetailModal {
+    pub connection_id: str,
+    pub host: str,
+    pub destination_ip: str,
+    pub port: u16,
+    pub network: str,
+    pub rule: str,
+    pub rule_payload: str,
+    pub chains: Vec<str>,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub process_name: str,
+    pub available: bool,
+    pub unavailable_reason: str,
+}
+
+pub fn default_connection_detail_modal(caps: UiCapabilities) -> ConnectionDetailModal {
+    let chains: Vec<str> = []
+    let avail = caps.connections_ipc_ready
+    let reason = if avail { "" } else { "connections IPC not ready" }
+    ConnectionDetailModal {
+        connection_id: "",
+        host: "",
+        destination_ip: "",
+        port: 0u16,
+        network: "",
+        rule: "",
+        rule_payload: "",
+        chains: chains,
+        upload_bytes: 0u64,
+        download_bytes: 0u64,
+        process_name: "",
+        available: avail,
+        unavailable_reason: reason,
+    }
+}
+
+pub fn connection_chain_summary(m: ConnectionDetailModal) -> str {
+    if m.chains.len() == 0u64 {
+        return "None"
+    }
+    let out = m.chains[0u64].clone()
+    let i: u64 = 1u64
+    while i < m.chains.len() {
+        out = "${out} -> ${m.chains[i]}"
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 6. AboutDiagnosticsModal
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct AboutDiagnosticsModal {
+    pub app_name: str,
+    pub app_version: str,
+    pub blood_version: str,
+    pub platform_label: str,
+    pub core_status_label: str,
+    pub caps: UiCapabilities,
+    pub diag_lines: Vec<str>,
+    pub last_check_summary: str,
+}
+
+pub fn default_about_diagnostics_modal(caps: UiCapabilities) -> AboutDiagnosticsModal {
+    let lines: Vec<str> = []
+    let platform = if std.os.target() is .Windows { "Windows" } else { "Non-Windows (headless)" }
+    let core_status = if caps.core_lifecycle_ipc_ready { "IPC Ready" } else { "Core Lifecycle IPC Unavailable" }
+    AboutDiagnosticsModal {
+        app_name: "Daili Desktop",
+        app_version: "0.1.0-blood",
+        blood_version: "0.0.25",
+        platform_label: platform,
+        core_status_label: core_status,
+        caps: caps,
+        diag_lines: lines,
+        last_check_summary: "Diagnostics ready",
+    }
+}
+
+pub fn ready_capability_count(caps: UiCapabilities) -> u64 {
+    let c: u64 = 0u64
+    if caps.windows_shell_available { c += 1u64 }
+    if caps.core_lifecycle_ipc_ready { c += 1u64 }
+    if caps.proxy_delay_ipc_ready { c += 1u64 }
+    if caps.proxy_chain_ipc_ready { c += 1u64 }
+    if caps.connections_ipc_ready { c += 1u64 }
+    if caps.rules_ipc_ready { c += 1u64 }
+    if caps.traffic_ipc_ready { c += 1u64 }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// 7. ConfirmDangerModal (cancel/confirm + restart_core unavailable annotation)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DangerAction {
+    DeleteProfile
+    ClearLogs
+    ResetSettings
+    CloseAllConnections
+    RestartCore
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfirmDangerOutcome {
+    Pending
+    Cancelled
+    Confirmed
+    BlockedUnavailable
+}
+
+@derive(Eq, Show)
+pub struct ConfirmDangerModal {
+    pub action: DangerAction,
+    pub title: str,
+    pub warning_text: str,
+    pub confirm_label: str,
+    pub cancel_label: str,
+    pub available: bool,
+    pub unavailable_reason: str,
+    pub last_outcome: ConfirmDangerOutcome,
+}
+
+pub fn danger_action_id(action: DangerAction) -> str {
+    match action {
+        .DeleteProfile => "delete_profile"
+        .ClearLogs => "clear_logs"
+        .ResetSettings => "reset_settings"
+        .CloseAllConnections => "close_all_connections"
+        .RestartCore => "restart_core"
+    }
+}
+
+pub fn default_confirm_danger_modal(action: DangerAction, caps: UiCapabilities) -> ConfirmDangerModal {
+    match action {
+        .DeleteProfile => ConfirmDangerModal {
+            action: .DeleteProfile,
+            title: "Delete Profile",
+            warning_text: "This will remove the selected profile from local configuration.",
+            confirm_label: "Confirm Delete",
+            cancel_label: "Cancel",
+            available: true,
+            unavailable_reason: "",
+            last_outcome: .Pending,
+        }
+        .ClearLogs => ConfirmDangerModal {
+            action: .ClearLogs,
+            title: "Clear Runtime Logs",
+            warning_text: "All buffered runtime log lines will be cleared.",
+            confirm_label: "Clear Logs",
+            cancel_label: "Cancel",
+            available: true,
+            unavailable_reason: "",
+            last_outcome: .Pending,
+        }
+        .ResetSettings => ConfirmDangerModal {
+            action: .ResetSettings,
+            title: "Reset Settings",
+            warning_text: "Desktop UI preferences will be restored to default values.",
+            confirm_label: "Reset",
+            cancel_label: "Cancel",
+            available: true,
+            unavailable_reason: "",
+            last_outcome: .Pending,
+        }
+        .CloseAllConnections => {
+            let avail = caps.connections_ipc_ready
+            let reason = if avail { "" } else { "close_all_connections unavailable: connections IPC not ready" }
+            ConfirmDangerModal {
+                action: .CloseAllConnections,
+                title: "Close All Connections",
+                warning_text: "Terminates all active proxied sessions managed by core.",
+                confirm_label: "Close All",
+                cancel_label: "Cancel",
+                available: avail,
+                unavailable_reason: reason,
+                last_outcome: .Pending,
+            }
+        }
+        .RestartCore => {
+            let avail = caps.core_lifecycle_ipc_ready
+            let reason = if avail { "" } else { "restart_core unavailable: core_lifecycle IPC not ready" }
+            ConfirmDangerModal {
+                action: .RestartCore,
+                title: "Restart Core",
+                warning_text: "Restarts the background proxy core and temporarily interrupts active traffic.",
+                confirm_label: "Restart Core",
+                cancel_label: "Cancel",
+                available: avail,
+                unavailable_reason: reason,
+                last_outcome: .Pending,
+            }
+        }
+    }
+}
+
+pub fn confirm_danger_cancel(mut m: ConfirmDangerModal) -> ConfirmDangerOutcome {
+    m.last_outcome = .Cancelled
+    .Cancelled
+}
+
+pub fn confirm_danger_accept(mut m: ConfirmDangerModal) -> ConfirmDangerOutcome {
+    if !m.available {
+        m.last_outcome = .BlockedUnavailable
+        return .BlockedUnavailable
+    }
+    m.last_outcome = .Confirmed
+    .Confirmed
+}
+
+// ---------------------------------------------------------------------------
+// Unified Auxiliary Modal Host & Update Loop
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum AuxModalKind {
+    None
+    WebdavBackup
+    LocalBackup
+    HotkeyRecorder
+    ThemeLayoutMisc
+    ConnectionDetail
+    AboutDiagnostics
+    ConfirmDanger
+}
+
+@derive(Eq, Show)
+pub struct AuxModalHostState {
+    pub active: AuxModalKind,
+    pub theme_mode: ThemeMode,
+    pub last_escape: EscapeOutcome,
+    pub webdav: WebdavBackupModal,
+    pub local_backup: LocalBackupModal,
+    pub hotkey: HotkeyRecorderModal,
+    pub theme_layout: ThemeLayoutMiscModal,
+    pub conn_detail: ConnectionDetailModal,
+    pub about_diag: AboutDiagnosticsModal,
+    pub confirm_danger: ConfirmDangerModal,
+}
+
+pub fn default_aux_modal_host(caps: UiCapabilities) -> AuxModalHostState {
+    AuxModalHostState {
+        active: .None,
+        theme_mode: .Dark,
+        last_escape: .Ignored,
+        webdav: default_webdav_backup_modal(),
+        local_backup: default_local_backup_modal(),
+        hotkey: default_hotkey_recorder_modal("Toggle System Proxy", "Ctrl+Shift+P"),
+        theme_layout: default_theme_layout_misc_modal(),
+        conn_detail: default_connection_detail_modal(caps),
+        about_diag: default_about_diagnostics_modal(caps),
+        confirm_danger: default_confirm_danger_modal(.RestartCore, caps),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuxModalMsg {
+    Open { kind: AuxModalKind }
+    Close
+    PressEscape
+    WebdavToggleAutoBackup
+    WebdavRunBackup
+    LocalToggleProfiles
+    LocalToggleSettings
+    LocalToggleRules
+    LocalCreateSnapshot
+    HotkeyStartListening
+    HotkeyStopListening
+    HotkeySave
+    ThemeToggleMode
+    ThemeToggleCompact
+    ThemeBumpFontUp
+    ThemeBumpFontDown
+    ThemeToggleTray
+    ThemeToggleStartMinimized
+    ThemeToggleAutostart
+    AboutRefreshDiagnostics
+    DangerCancel
+    DangerConfirm
+}
+
+pub fn aux_modal_update(mut st: AuxModalHostState, move msg: AuxModalMsg, move cmds: ui.Cmds<AuxModalMsg>) -> ui.Cmds<AuxModalMsg> {
+    match msg {
+        .Open { kind } => {
+            st.active = kind
+            if kind == .HotkeyRecorder {
+                hotkey_recorder_start_listening(mut st.hotkey)
+            }
+            if kind == .ConfirmDanger {
+                st.confirm_danger.last_outcome = .Pending
+            }
+        }
+        .Close => {
+            st.active = .None
+        }
+        .PressEscape => {
+            if st.active == .None {
+                st.last_escape = .Ignored
+            } else if st.active == .HotkeyRecorder {
+                let outcome = escape_hotkey_recorder(mut st.hotkey)
+                st.last_escape = outcome
+                if outcome == .PoppedModal {
+                    st.active = .None
+                }
+            } else {
+                st.last_escape = .PoppedModal
+                st.active = .None
+            }
+        }
+        .WebdavToggleAutoBackup => {
+            st.webdav.auto_backup_enabled = !st.webdav.auto_backup_enabled
+        }
+        .WebdavRunBackup => {
+            if webdav_can_submit(st.webdav.clone()) {
+                st.webdav.status = .Ready { summary: "WebDAV backup request queued" }
+                st.webdav.last_backup_summary = "Queued backup snapshot"
+            } else {
+                st.webdav.status = .Error { code: 400i64, detail: "endpoint, username, and password required" }
+            }
+        }
+        .LocalToggleProfiles => {
+            st.local_backup.include_profiles = !st.local_backup.include_profiles
+        }
+        .LocalToggleSettings => {
+            st.local_backup.include_settings = !st.local_backup.include_settings
+        }
+        .LocalToggleRules => {
+            st.local_backup.include_rules = !st.local_backup.include_rules
+        }
+        .LocalCreateSnapshot => {
+            let count = local_backup_scope_count(st.local_backup.clone())
+            if count == 0u64 {
+                st.local_backup.status = .Error { code: 400i64, detail: "select at least one backup scope" }
+            } else {
+                st.local_backup.status = .Ready { summary: "Prepared snapshot (${count} scopes)" }
+            }
+        }
+        .HotkeyStartListening => {
+            hotkey_recorder_start_listening(mut st.hotkey)
+        }
+        .HotkeyStopListening => {
+            let _ = escape_hotkey_recorder(mut st.hotkey)
+        }
+        .HotkeySave => {
+            let _ = hotkey_recorder_save(mut st.hotkey)
+        }
+        .ThemeToggleMode => {
+            let next: ThemeMode = match st.theme_layout.theme_mode {
+                .System => .Light
+                .Light => .Dark
+                .Dark => .System
+            }
+            st.theme_layout.theme_mode = next
+            st.theme_mode = next
+            st.theme_layout.dirty = true
+        }
+        .ThemeToggleCompact => {
+            st.theme_layout.compact_sidebar = !st.theme_layout.compact_sidebar
+            st.theme_layout.dirty = true
+        }
+        .ThemeBumpFontUp => {
+            st.theme_layout.font_scale_pct = clamp_font_scale_pct(st.theme_layout.font_scale_pct + 10u64)
+            st.theme_layout.dirty = true
+        }
+        .ThemeBumpFontDown => {
+            let sub = if st.theme_layout.font_scale_pct > 10u64 { st.theme_layout.font_scale_pct - 10u64 } else { 75u64 }
+            st.theme_layout.font_scale_pct = clamp_font_scale_pct(sub)
+            st.theme_layout.dirty = true
+        }
+        .ThemeToggleTray => {
+            st.theme_layout.show_tray_icon = !st.theme_layout.show_tray_icon
+            st.theme_layout.dirty = true
+        }
+        .ThemeToggleStartMinimized => {
+            st.theme_layout.start_minimized = !st.theme_layout.start_minimized
+            st.theme_layout.dirty = true
+        }
+        .ThemeToggleAutostart => {
+            st.theme_layout.launch_at_login = !st.theme_layout.launch_at_login
+            st.theme_layout.dirty = true
+        }
+        .AboutRefreshDiagnostics => {
+            let ready = ready_capability_count(st.about_diag.caps)
+            st.about_diag.last_check_summary = "Checked: ${ready}/7 capabilities ready"
+        }
+        .DangerCancel => {
+            let outcome = confirm_danger_cancel(mut st.confirm_danger)
+            st.confirm_danger.last_outcome = outcome
+            st.active = .None
+        }
+        .DangerConfirm => {
+            let outcome = confirm_danger_accept(mut st.confirm_danger)
+            st.confirm_danger.last_outcome = outcome
+            if outcome == .Confirmed {
+                st.active = .None
+            }
+        }
+    }
+    move cmds
+}
+
+priv fn aux_title_style(t: ui.Theme, mut v: ui.View<AuxModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+}
+
+priv fn aux_body_style(t: ui.Theme, mut v: ui.View<AuxModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+}
+
+priv fn aux_mono_style(t: ui.Theme, mut v: ui.View<AuxModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.text)
+    })
+}
+
+priv fn aux_panel_style(t: ui.Theme, mut v: ui.View<AuxModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+}
+
+priv fn aux_warn_panel_style(t: ui.Theme, mut v: ui.View<AuxModalMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.10))
+        border: .Some(t.accent.with_alpha(0.45))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+}
+
+pub fn draw_webdav_backup_modal(state: WebdavBackupModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let panel_st = aux_panel_style(t, mut v)
+
+    v.col("webdav_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "WebDAV Backup", title_st)
+            if state.auto_backup_enabled {
+                ui.kit.badge(mut v, "auto_badge", "Auto On", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "auto_badge", "Auto Off", .Neutral, tok)
+            }
+        }
+        v.col("info_box", ui.Box { w: .Fill, gap: 4.0, style: panel_st }) { mut v =>
+            let url_lbl = if state.endpoint_url.len() > 0u64 { state.endpoint_url.clone() } else { "(not configured)" }
+            let user_lbl = if state.username.len() > 0u64 { state.username.clone() } else { "(none)" }
+            let pw_lbl = if state.has_password { "configured" } else { "missing" }
+            v.text("endpoint", "Endpoint: ${url_lbl}", mono_st)
+            v.text("user", "Username: ${user_lbl} | Password: ${pw_lbl}", mono_st)
+            v.text("last", "Last: ${state.last_backup_summary}", body_st)
+            v.text("status", "Status: ${request_state_label(state.status.clone())}", body_st)
+        }
+        v.text("count", "Remote snapshots: ${state.backup_list.len()}", body_st)
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_toggle_auto", "Toggle Auto", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .WebdavToggleAutoBackup)
+            ui.kit.button(mut v, "btn_backup", "Backup Now", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .WebdavRunBackup)
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_local_backup_modal(state: LocalBackupModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let panel_st = aux_panel_style(t, mut v)
+
+    v.col("local_backup_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Local Backup", title_st)
+            ui.kit.badge(mut v, "scope_badge", "${local_backup_scope_count(state.clone())} Scopes", .Accent, tok)
+        }
+        v.col("info_box", ui.Box { w: .Fill, gap: 4.0, style: panel_st }) { mut v =>
+            let dir_lbl = if state.backup_dir.len() > 0u64 { state.backup_dir.clone() } else { "(default app data dir)" }
+            v.text("dir", "Directory: ${dir_lbl}", mono_st)
+            v.text("snap", "Snapshot: ${state.snapshot_name}", mono_st)
+            v.text("status", "Status: ${request_state_label(state.status.clone())}", body_st)
+        }
+        v.row("scopes", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            let p_lbl = if state.include_profiles { "Profiles: ON" } else { "Profiles: OFF" }
+            let s_lbl = if state.include_settings { "Settings: ON" } else { "Settings: OFF" }
+            let r_lbl = if state.include_rules { "Rules: ON" } else { "Rules: OFF" }
+            ui.kit.button(mut v, "btn_profiles", p_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .LocalToggleProfiles)
+            ui.kit.button(mut v, "btn_settings", s_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .LocalToggleSettings)
+            ui.kit.button(mut v, "btn_rules", r_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .LocalToggleRules)
+        }
+        v.text("entries", "Local archives: ${state.entries.len()}", body_st)
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_create", "Create Snapshot", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .LocalCreateSnapshot)
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_hotkey_recorder_modal(state: HotkeyRecorderModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let panel_st = aux_panel_style(t, mut v)
+
+    v.col("hotkey_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Hotkey Recorder", title_st)
+            if state.listening {
+                ui.kit.badge(mut v, "listen_badge", "Listening", .Warn, tok)
+            } else {
+                ui.kit.badge(mut v, "listen_badge", "Idle", .Neutral, tok)
+            }
+        }
+        v.text("action_lbl", "Action: ${state.action_label}", body_st)
+        v.col("combo_box", ui.Box { w: .Fill, gap: 4.0, style: panel_st }) { mut v =>
+            let cur = if state.current_combo.len() > 0u64 { state.current_combo.clone() } else { "(unbound)" }
+            let cap = if state.captured_combo.len() > 0u64 { state.captured_combo.clone() } else { "(none)" }
+            v.text("current", "Current: ${cur}", mono_st)
+            v.text("captured", "Captured: ${cap}", mono_st)
+            let hint = if state.listening { "Press a key combo. ESC exits listening first." } else { "Not listening. Press ESC again to close." }
+            v.text("hint", hint, body_st)
+        }
+        if state.conflict_warning.len() > 0u64 {
+            v.text("conflict", "Conflict: ${state.conflict_warning}", body_st)
+        }
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            if state.listening {
+                ui.kit.button(mut v, "btn_stop", "Stop Listening", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .HotkeyStopListening)
+            } else {
+                ui.kit.button(mut v, "btn_listen", "Record", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .HotkeyStartListening)
+            }
+            ui.kit.button(mut v, "btn_esc", "ESC", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .PressEscape)
+            ui.kit.button(mut v, "btn_save", "Save", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .HotkeySave)
+        }
+    }
+}
+
+pub fn draw_theme_layout_misc_modal(state: ThemeLayoutMiscModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let panel_st = aux_panel_style(t, mut v)
+
+    v.col("theme_layout_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Theme, Layout & Misc", title_st)
+            if state.dirty {
+                ui.kit.badge(mut v, "dirty_badge", "Modified", .Warn, tok)
+            } else {
+                ui.kit.badge(mut v, "dirty_badge", "Saved", .Ok, tok)
+            }
+        }
+        v.col("info_box", ui.Box { w: .Fill, gap: 4.0, style: panel_st }) { mut v =>
+            v.text("theme", "Theme: ${theme_mode_label(state.theme_mode)} | Locale: ${state.locale}", mono_st)
+            v.text("layout", "Compact Sidebar: ${state.compact_sidebar} | Font Scale: ${state.font_scale_pct}%", mono_st)
+            v.text("misc", "Tray: ${state.show_tray_icon} | Start Minimized: ${state.start_minimized} | Autostart: ${state.launch_at_login}", body_st)
+        }
+        v.row("toggles_top", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "btn_theme", "Cycle Theme", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ThemeToggleMode)
+            ui.kit.button(mut v, "btn_compact", "Compact", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ThemeToggleCompact)
+            ui.kit.button(mut v, "btn_font_down", "Font -", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .ThemeBumpFontDown)
+            ui.kit.button(mut v, "btn_font_up", "Font +", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .ThemeBumpFontUp)
+        }
+        v.row("toggles_bottom", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "btn_tray", "Tray Icon", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ThemeToggleTray)
+            ui.kit.button(mut v, "btn_minimized", "Start Min", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ThemeToggleStartMinimized)
+            ui.kit.button(mut v, "btn_autostart", "Autostart", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .ThemeToggleAutostart)
+        }
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_connection_detail_modal(state: ConnectionDetailModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let panel_st = aux_panel_style(t, mut v)
+    let warn_st = aux_warn_panel_style(t, mut v)
+
+    v.col("conn_detail_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Connection Detail", title_st)
+            if state.available {
+                ui.kit.badge(mut v, "conn_avail", "Live", .Ok, tok)
+            } else {
+                ui.kit.badge(mut v, "conn_avail", "Unavailable", .Warn, tok)
+            }
+        }
+        if !state.available {
+            v.col("unavail_box", ui.Box { w: .Fill, gap: 4.0, style: warn_st }) { mut v =>
+                v.text("unavail_msg", "Unavailable: ${state.unavailable_reason}", body_st)
+            }
+        }
+        v.col("meta_box", ui.Box { w: .Fill, gap: 4.0, style: panel_st }) { mut v =>
+            let id_lbl = if state.connection_id.len() > 0u64 { state.connection_id.clone() } else { "(none)" }
+            let target_lbl = if state.host.len() > 0u64 { state.host.clone() } else { state.destination_ip.clone() }
+            v.text("conn_id", "ID: ${id_lbl} | Target: ${target_lbl}:${state.port}", mono_st)
+            v.text("net_rule", "Net: ${state.network} | Rule: ${state.rule} (${state.rule_payload})", mono_st)
+            v.text("chain", "Chain: ${connection_chain_summary(state.clone())}", mono_st)
+            v.text("traffic", "Up: ${state.upload_bytes} B | Down: ${state.download_bytes} B | Process: ${state.process_name}", body_st)
+        }
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_about_diagnostics_modal(state: AboutDiagnosticsModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let panel_st = aux_panel_style(t, mut v)
+
+    v.col("about_diag_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "About & Diagnostics", title_st)
+            ui.kit.badge(mut v, "cap_badge", "${ready_capability_count(state.caps)}/7 Ready", .Accent, tok)
+        }
+        v.col("info_box", ui.Box { w: .Fill, gap: 4.0, style: panel_st }) { mut v =>
+            v.text("app", "${state.app_name} ${state.app_version} (Blood ${state.blood_version})", mono_st)
+            v.text("plat", "Platform: ${state.platform_label}", mono_st)
+            v.text("core", "Core: ${state.core_status_label}", body_st)
+            v.text("summary", "Check: ${state.last_check_summary}", body_st)
+        }
+        v.text("diag_count", "Diagnostic lines: ${state.diag_lines.len()}", body_st)
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_refresh", "Run Check", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .AboutRefreshDiagnostics)
+            ui.kit.button(mut v, "btn_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Close)
+        }
+    }
+}
+
+pub fn draw_confirm_danger_modal(state: ConfirmDangerModal, t: ui.Theme, tok: ui.tokens.Theme, mut v: ui.View<AuxModalMsg>) {
+    let title_st = aux_title_style(t, mut v)
+    let body_st = aux_body_style(t, mut v)
+    let mono_st = aux_mono_style(t, mut v)
+    let warn_st = aux_warn_panel_style(t, mut v)
+
+    v.col("confirm_danger_modal", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", state.title.clone(), title_st)
+            if state.available {
+                ui.kit.badge(mut v, "danger_badge", "Danger", .Danger, tok)
+            } else {
+                ui.kit.badge(mut v, "danger_badge", "Unavailable", .Danger, tok)
+            }
+        }
+        v.text("warning", state.warning_text.clone(), body_st)
+        v.text("action_id", "Action: ${danger_action_id(state.action)}", mono_st)
+        if !state.available {
+            v.col("unavail_box", ui.Box { w: .Fill, gap: 4.0, style: warn_st }) { mut v =>
+                v.text("unavail_reason", "Unavailable: ${state.unavailable_reason}", mono_st)
+            }
+        }
+        if state.last_outcome == .BlockedUnavailable {
+            v.text("blocked_note", "Blocked: action cannot execute while backend IPC is unavailable.", body_st)
+        }
+        v.row("actions", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_cancel", state.cancel_label.clone(), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .DangerCancel)
+            let confirm_kind: ui.kit.ButtonKind = if state.available { .Danger } else { .Secondary }
+            ui.kit.button(mut v, "btn_confirm", state.confirm_label.clone(), ui.kit.ButtonStyle { kind: confirm_kind, size: .Sm }, tok, .DangerConfirm)
+        }
+    }
+}
+
+pub fn aux_modal_draw(state: AuxModalHostState, mut v: ui.View<AuxModalMsg>) {
+    let t = active_ui_theme(state.theme_mode)
+    let tok = active_token_theme(state.theme_mode)
+
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .PressEscape)
+
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets.all(24.0)
+    })
+    let dialog_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.35
+    })
+
+    v.stack("aux_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        if state.active != .None {
+            v.col("aux_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+                v.col("aux_card", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 12.0, style: dialog_st }) { mut v =>
+                    match state.active {
+                        .None => {}
+                        .WebdavBackup => draw_webdav_backup_modal(state.webdav.clone(), t, tok, mut v)
+                        .LocalBackup => draw_local_backup_modal(state.local_backup.clone(), t, tok, mut v)
+                        .HotkeyRecorder => draw_hotkey_recorder_modal(state.hotkey.clone(), t, tok, mut v)
+                        .ThemeLayoutMisc => draw_theme_layout_misc_modal(state.theme_layout.clone(), t, tok, mut v)
+                        .ConnectionDetail => draw_connection_detail_modal(state.conn_detail.clone(), t, tok, mut v)
+                        .AboutDiagnostics => draw_about_diagnostics_modal(state.about_diag.clone(), t, tok, mut v)
+                        .ConfirmDanger => draw_confirm_danger_modal(state.confirm_danger.clone(), t, tok, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

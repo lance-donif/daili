@@ -1,0 +1,611 @@
+namespace daili_tls12
+
+// End-to-end Mock HTTPS subscription fetch tests for pure Blood TLS 1.2 client.
+// Uses real Python-generated NIST P-256 ECDSA-SHA256 ServerKeyExchange signatures
+// and RFC 7748 X25519 ephemeral keypairs.
+
+priv fn mock_server_pub65() -> Vec<u8> {
+    [
+        0x04u8, 0x60u8, 0xFEu8, 0xD4u8, 0xBAu8, 0x25u8, 0x5Au8, 0x9Du8,
+        0x31u8, 0xC9u8, 0x61u8, 0xEBu8, 0x74u8, 0xC6u8, 0x35u8, 0x6Du8,
+        0x68u8, 0xC0u8, 0x49u8, 0xB8u8, 0x92u8, 0x3Bu8, 0x61u8, 0xFAu8,
+        0x6Cu8, 0xE6u8, 0x69u8, 0x62u8, 0x2Eu8, 0x60u8, 0xF2u8, 0x9Fu8,
+        0xB6u8, 0x79u8, 0x03u8, 0xFEu8, 0x10u8, 0x08u8, 0xB8u8, 0xBCu8,
+        0x99u8, 0xA4u8, 0x1Au8, 0xE9u8, 0xE9u8, 0x56u8, 0x28u8, 0xBCu8,
+        0x64u8, 0xF2u8, 0xF1u8, 0xB2u8, 0x0Cu8, 0x2Du8, 0x7Eu8, 0x9Fu8,
+        0x51u8, 0x77u8, 0xA3u8, 0xC2u8, 0x94u8, 0xD4u8, 0x46u8, 0x22u8,
+        0x99u8,
+    ]
+}
+
+priv fn mock_ske_r32() -> Vec<u8> {
+    [
+        0x1Cu8, 0xCBu8, 0xE9u8, 0x1Cu8, 0x07u8, 0x5Fu8, 0xC7u8, 0xF4u8,
+        0xF0u8, 0x33u8, 0xBFu8, 0xA2u8, 0x48u8, 0xDBu8, 0x8Fu8, 0xCCu8,
+        0xD3u8, 0x56u8, 0x5Du8, 0xE9u8, 0x4Bu8, 0xBFu8, 0xB1u8, 0x2Fu8,
+        0x3Cu8, 0x59u8, 0xFFu8, 0x46u8, 0xC2u8, 0x71u8, 0xBFu8, 0x83u8,
+    ]
+}
+
+priv fn mock_ske_s32() -> Vec<u8> {
+    [
+        0xCBu8, 0xB7u8, 0x21u8, 0x0Fu8, 0x5Du8, 0x3Fu8, 0xB7u8, 0x4Eu8,
+        0xE0u8, 0x61u8, 0x05u8, 0x86u8, 0x76u8, 0x81u8, 0x95u8, 0x81u8,
+        0x2Au8, 0xDAu8, 0x4Eu8, 0xD1u8, 0x76u8, 0x69u8, 0x9Cu8, 0x86u8,
+        0x62u8, 0x6Fu8, 0x86u8, 0x30u8, 0xA0u8, 0x01u8, 0x4Au8, 0xE8u8,
+    ]
+}
+
+priv fn mock_client_random32() -> Vec<u8> {
+    [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8,
+        0x28u8, 0x29u8, 0x2Au8, 0x2Bu8, 0x2Cu8, 0x2Du8, 0x2Eu8, 0x2Fu8,
+    ]
+}
+
+priv fn mock_server_random32() -> Vec<u8> {
+    [
+        0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8,
+        0xA8u8, 0xA9u8, 0xAAu8, 0xABu8, 0xACu8, 0xADu8, 0xAEu8, 0xAFu8,
+        0xB0u8, 0xB1u8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8,
+        0xB8u8, 0xB9u8, 0xBAu8, 0xBBu8, 0xBCu8, 0xBDu8, 0xBEu8, 0xBFu8,
+    ]
+}
+
+priv fn mock_client_eph_priv32() -> Vec<u8> {
+    [
+        0x77u8, 0x07u8, 0x6Du8, 0x0Au8, 0x73u8, 0x18u8, 0xA5u8, 0x7Du8,
+        0x3Cu8, 0x16u8, 0xC1u8, 0x72u8, 0x51u8, 0xB2u8, 0x66u8, 0x45u8,
+        0xDFu8, 0x4Cu8, 0x2Fu8, 0x87u8, 0xEBu8, 0xC0u8, 0x99u8, 0x2Au8,
+        0xB1u8, 0x77u8, 0xFBu8, 0xA5u8, 0x1Du8, 0xB9u8, 0x2Cu8, 0x2Au8,
+    ]
+}
+
+priv fn mock_server_eph_priv32() -> Vec<u8> {
+    [
+        0x5Du8, 0xABu8, 0x08u8, 0x7Eu8, 0x62u8, 0x4Au8, 0x8Au8, 0x4Bu8,
+        0x79u8, 0xE1u8, 0x7Fu8, 0x8Bu8, 0x83u8, 0x80u8, 0x0Eu8, 0xE6u8,
+        0x6Fu8, 0x3Bu8, 0xB1u8, 0x29u8, 0x26u8, 0x18u8, 0xB6u8, 0xFDu8,
+        0x1Cu8, 0x2Fu8, 0x8Bu8, 0x27u8, 0xFFu8, 0x88u8, 0xE0u8, 0xEBu8,
+    ]
+}
+
+priv fn mock_server_eph_pub32() -> Vec<u8> {
+    [
+        0xDEu8, 0x9Eu8, 0xDBu8, 0x7Du8, 0x7Bu8, 0x7Du8, 0xC1u8, 0xB4u8,
+        0xD3u8, 0x5Bu8, 0x61u8, 0xC2u8, 0xECu8, 0xE4u8, 0x35u8, 0x37u8,
+        0x3Fu8, 0x83u8, 0x43u8, 0xC8u8, 0x5Bu8, 0x78u8, 0x67u8, 0x4Du8,
+        0xADu8, 0xFCu8, 0x7Eu8, 0x14u8, 0x6Fu8, 0x88u8, 0x2Bu8, 0x4Fu8,
+    ]
+}
+
+priv fn mock_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn mock_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mock_append(mut out: Vec<u8>, src: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn mock_swap_keys(keys: TrafficKeys) -> TrafficKeys {
+    TrafficKeys {
+        client_write_key: keys.server_write_key.clone()
+        server_write_key: keys.client_write_key.clone()
+        client_write_iv: keys.server_write_iv.clone()
+        server_write_iv: keys.client_write_iv.clone()
+        client_seq: keys.server_seq
+        server_seq: keys.client_seq
+    }
+}
+
+priv fn mock_build_server_hello(server_random32: Vec<u8>, suite: u16) -> Vec<u8> {
+    let out: Vec<u8> = [TLS12_VERSION_MAJOR, TLS12_VERSION_MINOR]
+    mock_append(mut out, server_random32)
+    // session_id length = 0
+    out.push(0u8)
+    out.push(((suite >> 8u16) & 0xFFu16).to_u8())
+    out.push((suite & 0xFFu16).to_u8())
+    // compression = null
+    out.push(0u8)
+    out
+}
+
+priv fn mock_fail_unreach_result() -> Tls12HandshakeResult {
+    assert false
+    Tls12HandshakeResult {
+        negotiated_suite: 0u16
+        master_secret: []
+        traffic_keys: TrafficKeys {
+            client_write_key: []
+            server_write_key: []
+            client_write_iv: []
+            server_write_iv: []
+            client_seq: 0u64
+            server_seq: 0u64
+        }
+        client_finished_wire: []
+        expected_server_verify: []
+        state: .Failed
+    }
+}
+
+priv fn mock_fail_unreach_bytes() -> Vec<u8> {
+    assert false
+    []
+}
+
+priv fn mock_fail_unreach_sealed() -> (Vec<u8>, TrafficKeys) {
+    assert false
+    (
+        [],
+        TrafficKeys {
+            client_write_key: []
+            server_write_key: []
+            client_write_iv: []
+            server_write_iv: []
+            client_seq: 0u64
+            server_seq: 0u64
+        }
+    )
+}
+
+priv fn mock_fail_unreach_http() -> (u16, Vec<u8>) {
+    assert false
+    (0u16, [])
+}
+
+priv fn mock_must_client_hello(random32: Vec<u8>, host: str) -> Vec<u8> {
+    build_client_hello_body(random32, host) catch {
+        Tls12Error.TruncatedRecord => mock_fail_unreach_bytes()
+        Tls12Error.RecordTooLarge => mock_fail_unreach_bytes()
+        Tls12Error.UnsupportedVersion => mock_fail_unreach_bytes()
+        Tls12Error.UnknownContentType => mock_fail_unreach_bytes()
+        Tls12Error.TruncatedHandshake => mock_fail_unreach_bytes()
+        Tls12Error.InvalidHandshakeLength => mock_fail_unreach_bytes()
+        Tls12Error.UnknownHandshakeType => mock_fail_unreach_bytes()
+        Tls12Error.UnsupportedCipherSuite => mock_fail_unreach_bytes()
+        Tls12Error.CryptoNotImplemented => mock_fail_unreach_bytes()
+    }
+}
+
+priv fn mock_must_encode_hs(msg: HandshakeMessage) -> Vec<u8> {
+    encode_handshake(msg) catch {
+        Tls12Error.TruncatedRecord => mock_fail_unreach_bytes()
+        Tls12Error.RecordTooLarge => mock_fail_unreach_bytes()
+        Tls12Error.UnsupportedVersion => mock_fail_unreach_bytes()
+        Tls12Error.UnknownContentType => mock_fail_unreach_bytes()
+        Tls12Error.TruncatedHandshake => mock_fail_unreach_bytes()
+        Tls12Error.InvalidHandshakeLength => mock_fail_unreach_bytes()
+        Tls12Error.UnknownHandshakeType => mock_fail_unreach_bytes()
+        Tls12Error.UnsupportedCipherSuite => mock_fail_unreach_bytes()
+        Tls12Error.CryptoNotImplemented => mock_fail_unreach_bytes()
+    }
+}
+
+priv fn mock_must_x25519_pub(priv32: Vec<u8>) -> Vec<u8> {
+    x25519_public_key(priv32) catch {
+        X25519Error.InvalidScalarLength => mock_fail_unreach_bytes()
+        X25519Error.InvalidPointLength => mock_fail_unreach_bytes()
+        X25519Error.LowOrderPoint => mock_fail_unreach_bytes()
+    }
+}
+
+priv fn mock_must_x25519_shared(priv32: Vec<u8>, peer_pub32: Vec<u8>) -> Vec<u8> {
+    x25519_shared_secret(priv32, peer_pub32) catch {
+        X25519Error.InvalidScalarLength => mock_fail_unreach_bytes()
+        X25519Error.InvalidPointLength => mock_fail_unreach_bytes()
+        X25519Error.LowOrderPoint => mock_fail_unreach_bytes()
+    }
+}
+
+priv fn mock_must_derive_keys(ms: Vec<u8>, sr: Vec<u8>, cr: Vec<u8>) -> TrafficKeys {
+    derive_chacha_traffic_keys(ms, sr, cr) catch {
+        SessionError.UnexpectedState => mock_fail_unreach_sealed().1
+        SessionError.InvalidServerHello => mock_fail_unreach_sealed().1
+        SessionError.UnsupportedCipherSuite => mock_fail_unreach_sealed().1
+        SessionError.InvalidVerifyData => mock_fail_unreach_sealed().1
+        SessionError.SequenceOverflow => mock_fail_unreach_sealed().1
+        SessionError.RecordCodecError => mock_fail_unreach_sealed().1
+        SessionError.AeadRecordError => mock_fail_unreach_sealed().1
+    }
+}
+
+priv fn mock_must_complete_handshake(
+    cfg: Tls12ClientConfig,
+    sr: Vec<u8>,
+    sh: Vec<u8>,
+    srv_eph_pub: Vec<u8>,
+    srv_cert_pub: Vec<u8>,
+    r32: Vec<u8>,
+    s32: Vec<u8>,
+    th32: Vec<u8>
+) -> Tls12HandshakeResult {
+    complete_client_handshake(cfg, sr, sh, srv_eph_pub, srv_cert_pub, r32, s32, th32) catch {
+        ClientError.InvalidState => mock_fail_unreach_result()
+        ClientError.HandshakeError => mock_fail_unreach_result()
+        ClientError.VerifyFailed => mock_fail_unreach_result()
+        ClientError.KeyExchangeFailed => mock_fail_unreach_result()
+        ClientError.BadVerifyData => mock_fail_unreach_result()
+        ClientError.RecordError => mock_fail_unreach_result()
+        ClientError.SessionFailed => mock_fail_unreach_result()
+        ClientError.HttpError => mock_fail_unreach_result()
+    }
+}
+
+priv fn mock_must_verify_finished(expected: Vec<u8>, received: Vec<u8>) -> bool {
+    verify_server_finished(expected, received) catch {
+        ClientError.InvalidState => false
+        ClientError.HandshakeError => false
+        ClientError.VerifyFailed => false
+        ClientError.KeyExchangeFailed => false
+        ClientError.BadVerifyData => false
+        ClientError.RecordError => false
+        ClientError.SessionFailed => false
+        ClientError.HttpError => false
+    }
+}
+
+priv fn mock_must_seal(keys: TrafficKeys, pt: Vec<u8>) -> (Vec<u8>, TrafficKeys) {
+    seal_app_record(keys, pt) catch {
+        SessionError.UnexpectedState => mock_fail_unreach_sealed()
+        SessionError.InvalidServerHello => mock_fail_unreach_sealed()
+        SessionError.UnsupportedCipherSuite => mock_fail_unreach_sealed()
+        SessionError.InvalidVerifyData => mock_fail_unreach_sealed()
+        SessionError.SequenceOverflow => mock_fail_unreach_sealed()
+        SessionError.RecordCodecError => mock_fail_unreach_sealed()
+        SessionError.AeadRecordError => mock_fail_unreach_sealed()
+    }
+}
+
+priv fn mock_must_open(keys: TrafficKeys, wire: Vec<u8>) -> (Vec<u8>, TrafficKeys) {
+    open_app_record(keys, wire) catch {
+        SessionError.UnexpectedState => mock_fail_unreach_sealed()
+        SessionError.InvalidServerHello => mock_fail_unreach_sealed()
+        SessionError.UnsupportedCipherSuite => mock_fail_unreach_sealed()
+        SessionError.InvalidVerifyData => mock_fail_unreach_sealed()
+        SessionError.SequenceOverflow => mock_fail_unreach_sealed()
+        SessionError.RecordCodecError => mock_fail_unreach_sealed()
+        SessionError.AeadRecordError => mock_fail_unreach_sealed()
+    }
+}
+
+priv fn mock_must_parse_http(raw: Vec<u8>) -> (u16, Vec<u8>) {
+    parse_http_response_body(raw) catch {
+        ClientError.InvalidState => mock_fail_unreach_http()
+        ClientError.HandshakeError => mock_fail_unreach_http()
+        ClientError.VerifyFailed => mock_fail_unreach_http()
+        ClientError.KeyExchangeFailed => mock_fail_unreach_http()
+        ClientError.BadVerifyData => mock_fail_unreach_http()
+        ClientError.RecordError => mock_fail_unreach_http()
+        ClientError.SessionFailed => mock_fail_unreach_http()
+        ClientError.HttpError => mock_fail_unreach_http()
+    }
+}
+
+priv fn mock_client_config() -> Tls12ClientConfig {
+    Tls12ClientConfig {
+        sni_host: "mock-sub.daili.test"
+        client_random32: mock_client_random32()
+        client_ephemeral_priv32: mock_client_eph_priv32()
+        now_unix: 1735400000u64
+    }
+}
+
+priv fn mock_transcript_hash(sh_body: Vec<u8>, server_params: Vec<u8>) -> Vec<u8> {
+    let ch_body: Vec<u8> = mock_must_client_hello(mock_client_random32(), "mock-sub.daili.test")
+    let ch_wire: Vec<u8> = mock_must_encode_hs(HandshakeMessage { msg_type: .ClientHello, body: ch_body })
+    let sh_wire: Vec<u8> = mock_must_encode_hs(HandshakeMessage { msg_type: .ServerHello, body: sh_body.clone() })
+    let ske_wire: Vec<u8> = mock_must_encode_hs(HandshakeMessage { msg_type: .ServerKeyExchange, body: server_params.clone() })
+    let transcript: Vec<u8> = []
+    mock_append(mut transcript, ch_wire)
+    mock_append(mut transcript, sh_wire)
+    mock_append(mut transcript, ske_wire)
+    sha256(transcript)
+}
+
+test "client e2e mock https subscription fetch" {
+    let cfg: Tls12ClientConfig = mock_client_config()
+    let sr: Vec<u8> = mock_server_random32()
+    let sh_body: Vec<u8> = mock_build_server_hello(
+        sr.clone(),
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    )
+    let srv_eph_pub: Vec<u8> = mock_server_eph_pub32()
+    let srv_params: Vec<u8> = build_server_key_exchange_params(srv_eph_pub.clone())
+    assert srv_params.len() == 36u64
+    assert srv_params[0u64] == 0x03u8
+    assert srv_params[1u64] == 0x00u8
+    assert srv_params[2u64] == 0x1Du8
+    assert srv_params[3u64] == 0x20u8
+
+    let th32: Vec<u8> = mock_transcript_hash(sh_body.clone(), srv_params)
+
+    // Client completes full TLS 1.2 handshake.
+    let hs: Tls12HandshakeResult = mock_must_complete_handshake(
+        cfg,
+        sr.clone(),
+        sh_body,
+        srv_eph_pub,
+        mock_server_pub65(),
+        mock_ske_r32(),
+        mock_ske_s32(),
+        th32.clone()
+    )
+    assert hs.negotiated_suite == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    assert hs.master_secret.len() == TLS12_MASTER_SECRET_LEN
+    assert hs.expected_server_verify.len() == TLS12_FINISHED_VERIFY_LEN
+    assert hs.client_finished_wire.len() == TLS12_HANDSHAKE_HEADER_LEN + TLS12_FINISHED_VERIFY_LEN
+    let state_ok: bool = match hs.state {
+        .ClientFinishedSent => true
+        .Initial => false
+        .ClientHelloSent => false
+        .ServerHelloReceived => false
+        .CertificateReceived => false
+        .ServerKeyExchangeReceived => false
+        .ServerHelloDoneReceived => false
+        .KeysDerived => false
+        .Established => false
+        .Failed => false
+    }
+    assert state_ok
+
+    // Server independently computes X25519 shared secret, master_secret, keys, and Finished.
+    let cli_eph_pub: Vec<u8> = mock_must_x25519_pub(mock_client_eph_priv32())
+    let srv_pms: Vec<u8> = mock_must_x25519_shared(mock_server_eph_priv32(), cli_eph_pub)
+    let srv_ms: Vec<u8> = derive_master_secret(srv_pms, mock_client_random32(), sr.clone())
+    assert mock_bytes_eq(hs.master_secret.clone(), srv_ms.clone())
+
+    let srv_client_view_keys: TrafficKeys = mock_must_derive_keys(
+        srv_ms.clone(),
+        sr,
+        mock_client_random32()
+    )
+    let srv_keys: TrafficKeys = mock_swap_keys(srv_client_view_keys)
+
+    // Verify mutual Finished verify_data agreement.
+    let srv_fin_verify: Vec<u8> = compute_finished_verify_data(srv_ms.clone(), false, th32.clone())
+    assert mock_must_verify_finished(hs.expected_server_verify.clone(), srv_fin_verify)
+
+    let cli_fin_verify: Vec<u8> = compute_finished_verify_data(srv_ms, true, th32)
+    let expected_cli_fin_wire: Vec<u8> = mock_must_encode_hs(
+        HandshakeMessage { msg_type: .Finished, body: cli_fin_verify }
+    )
+    assert mock_bytes_eq(hs.client_finished_wire, expected_cli_fin_wire)
+
+    // Client encrypts HTTP GET subscription request.
+    let http_req: Vec<u8> = build_http_get_request("mock-sub.daili.test", "/sub?token=abc")
+    let cli_sealed: (Vec<u8>, TrafficKeys) = mock_must_seal(hs.traffic_keys, http_req.clone())
+    let req_wire: Vec<u8> = cli_sealed.0
+    let cli_keys_after_send: TrafficKeys = cli_sealed.1
+
+    // Mock server decrypts HTTP GET request.
+    let srv_opened: (Vec<u8>, TrafficKeys) = mock_must_open(srv_keys, req_wire)
+    assert mock_bytes_eq(srv_opened.0, http_req)
+    let srv_keys_after_recv: TrafficKeys = srv_opened.1
+
+    // Mock server encrypts Clash YAML subscription response.
+    let yaml_body: str = "proxies:\n  - name: mock-hk-1\n    type: ss\n    server: hk.daili.test\n    port: 443\n"
+    let http_resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nConnection: close\r\n\r\n"
+    let resp_bytes: Vec<u8> = mock_str_bytes(http_resp)
+    mock_append(mut resp_bytes, mock_str_bytes(yaml_body))
+
+    let srv_sealed: (Vec<u8>, TrafficKeys) = mock_must_seal(srv_keys_after_recv, resp_bytes)
+    let resp_wire: Vec<u8> = srv_sealed.0
+
+    // Client decrypts and parses HTTP 200 + Clash YAML body.
+    let cli_opened: (Vec<u8>, TrafficKeys) = mock_must_open(cli_keys_after_send, resp_wire)
+    let parsed: (u16, Vec<u8>) = mock_must_parse_http(cli_opened.0)
+    assert parsed.0 == 200u16
+    assert mock_bytes_eq(parsed.1, mock_str_bytes(yaml_body))
+}
+
+test "client rejects tampered ske signature" {
+    let cfg: Tls12ClientConfig = mock_client_config()
+    let sr: Vec<u8> = mock_server_random32()
+    let sh_body: Vec<u8> = mock_build_server_hello(
+        sr.clone(),
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    )
+    let srv_eph_pub: Vec<u8> = mock_server_eph_pub32()
+    let srv_params: Vec<u8> = build_server_key_exchange_params(srv_eph_pub.clone())
+    let th32: Vec<u8> = mock_transcript_hash(sh_body.clone(), srv_params)
+
+    // Flip 1 bit in SKE signature r component.
+    let bad_r: Vec<u8> = mock_ske_r32()
+    bad_r[0u64] = bad_r[0u64] ^ 0x01u8
+
+    let got_verify_failed: bool = false
+    let failed_as_expected: bool = false
+    let res: Tls12HandshakeResult = complete_client_handshake(
+        cfg,
+        sr,
+        sh_body,
+        srv_eph_pub,
+        mock_server_pub65(),
+        bad_r,
+        mock_ske_s32(),
+        th32
+    ) catch {
+        ClientError.VerifyFailed => {
+            got_verify_failed = true
+            failed_as_expected = true
+            Tls12HandshakeResult {
+                negotiated_suite: 0u16
+                master_secret: []
+                traffic_keys: TrafficKeys {
+                    client_write_key: []
+                    server_write_key: []
+                    client_write_iv: []
+                    server_write_iv: []
+                    client_seq: 0u64
+                    server_seq: 0u64
+                }
+                client_finished_wire: []
+                expected_server_verify: []
+                state: .Failed
+            }
+        }
+        ClientError.InvalidState => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+        ClientError.HandshakeError => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+        ClientError.KeyExchangeFailed => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+        ClientError.BadVerifyData => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+        ClientError.RecordError => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+        ClientError.SessionFailed => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+        ClientError.HttpError => {
+            failed_as_expected = false
+            mock_fail_unreach_result()
+        }
+    }
+    assert got_verify_failed
+    assert failed_as_expected
+    assert res.negotiated_suite == 0u16
+}
+
+test "client rejects tampered server finished" {
+    let expected: Vec<u8> = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8,
+        0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8,
+    ]
+    let tampered: Vec<u8> = expected.clone()
+    tampered[11u64] = tampered[11u64] ^ 0x01u8
+
+    let got_bad_verify: bool = false
+    let ok: bool = verify_server_finished(expected, tampered) catch {
+        ClientError.BadVerifyData => {
+            got_bad_verify = true
+            false
+        }
+        ClientError.InvalidState => false
+        ClientError.HandshakeError => false
+        ClientError.VerifyFailed => false
+        ClientError.KeyExchangeFailed => false
+        ClientError.RecordError => false
+        ClientError.SessionFailed => false
+        ClientError.HttpError => false
+    }
+    assert !ok
+    assert got_bad_verify
+}
+
+test "client rejects tampered encrypted yaml ciphertext" {
+    let pms: Vec<u8> = mock_must_x25519_shared(mock_client_eph_priv32(), mock_server_eph_pub32())
+    let ms: Vec<u8> = derive_master_secret(pms, mock_client_random32(), mock_server_random32())
+    let cli_keys: TrafficKeys = mock_must_derive_keys(
+        ms,
+        mock_server_random32(),
+        mock_client_random32()
+    )
+    let srv_keys: TrafficKeys = mock_swap_keys(cli_keys.clone())
+
+    let resp: Vec<u8> = mock_str_bytes("HTTP/1.1 200 OK\r\n\r\nproxies:\n  - name: n1\n")
+    let sealed: (Vec<u8>, TrafficKeys) = mock_must_seal(srv_keys, resp)
+    let tampered_wire: Vec<u8> = sealed.0
+    // Flip 1 bit in the encrypted YAML payload (after 5-byte TLS record header).
+    tampered_wire[10u64] = tampered_wire[10u64] ^ 0x01u8
+
+    let got_aead_err: bool = false
+    let opened: (Vec<u8>, TrafficKeys) = open_app_record(cli_keys.clone(), tampered_wire) catch {
+        SessionError.AeadRecordError => {
+            got_aead_err = true
+            ([], cli_keys.clone())
+        }
+        SessionError.UnexpectedState => ([], cli_keys.clone())
+        SessionError.InvalidServerHello => ([], cli_keys.clone())
+        SessionError.UnsupportedCipherSuite => ([], cli_keys.clone())
+        SessionError.InvalidVerifyData => ([], cli_keys.clone())
+        SessionError.SequenceOverflow => ([], cli_keys.clone())
+        SessionError.RecordCodecError => ([], cli_keys.clone())
+    }
+    assert got_aead_err
+    assert opened.0.len() == 0u64
+}
+
+test "client http non 200 and malformed response" {
+    // Non-200 status (404) parses status code cleanly.
+    let resp_404: Vec<u8> = mock_str_bytes("HTTP/1.1 404 Not Found\r\n\r\nmissing")
+    let parsed_404: (u16, Vec<u8>) = mock_must_parse_http(resp_404)
+    assert parsed_404.0 == 404u16
+    assert mock_bytes_eq(parsed_404.1, mock_str_bytes("missing"))
+
+    // Malformed HTTP response (missing \r\n\r\n) fails with HttpError.
+    let bad_no_sep: Vec<u8> = mock_str_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/yaml")
+    let got_http_err_1: bool = false
+    let p1: (u16, Vec<u8>) = parse_http_response_body(bad_no_sep) catch {
+        ClientError.HttpError => {
+            got_http_err_1 = true
+            (0u16, [])
+        }
+        ClientError.InvalidState => (0u16, [])
+        ClientError.HandshakeError => (0u16, [])
+        ClientError.VerifyFailed => (0u16, [])
+        ClientError.KeyExchangeFailed => (0u16, [])
+        ClientError.BadVerifyData => (0u16, [])
+        ClientError.RecordError => (0u16, [])
+        ClientError.SessionFailed => (0u16, [])
+    }
+    assert got_http_err_1
+    assert p1.0 == 0u16
+
+    // Malformed HTTP response (bad prefix) fails with HttpError.
+    let bad_prefix: Vec<u8> = mock_str_bytes("JUNK 200 OK\r\n\r\nbody")
+    let got_http_err_2: bool = false
+    let p2: (u16, Vec<u8>) = parse_http_response_body(bad_prefix) catch {
+        ClientError.HttpError => {
+            got_http_err_2 = true
+            (0u16, [])
+        }
+        ClientError.InvalidState => (0u16, [])
+        ClientError.HandshakeError => (0u16, [])
+        ClientError.VerifyFailed => (0u16, [])
+        ClientError.KeyExchangeFailed => (0u16, [])
+        ClientError.BadVerifyData => (0u16, [])
+        ClientError.RecordError => (0u16, [])
+        ClientError.SessionFailed => (0u16, [])
+    }
+    assert got_http_err_2
+    assert p2.0 == 0u16
+}

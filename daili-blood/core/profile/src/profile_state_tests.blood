@@ -67,3 +67,98 @@ test "pbt profile validation rejects empty and forbidden definitions" (seed: u64
     assert(id == 1)
     validate_profile_store(store) catch { _ => assert false }
 }
+
+test "sync schedule lifecycle and collect due profiles" {
+    let base: u64 = 1700000000
+    let disabled = new_sync_schedule("disabled", 0, base)
+    assert(!disabled.enabled)
+    assert(disabled.next_sync_unix == 0)
+    assert(next_sync_deadline_unix(disabled.clone()) == 0)
+    assert(!is_sync_due(disabled.clone(), base))
+    assert(!is_sync_due(disabled.clone(), base + 100000))
+
+    let s1 = new_sync_schedule("sub-a", 300, base)
+    assert(s1.enabled)
+    assert(s1.last_sync_unix == base)
+    assert(s1.next_sync_unix == base + 300)
+    assert(next_sync_deadline_unix(s1.clone()) == base + 300)
+    assert(!is_sync_due(s1.clone(), base + 299))
+    assert(is_sync_due(s1.clone(), base + 300))
+
+    let s1_f1 = record_sync_failure(s1.clone(), base + 300)
+    assert(s1_f1.consecutive_failures == 1)
+    assert(s1_f1.last_sync_unix == base)
+    assert(s1_f1.next_sync_unix == base + 300 + 600)
+
+    let s1_f2 = record_sync_failure(s1_f1.clone(), base + 900)
+    assert(s1_f2.consecutive_failures == 2)
+    assert(s1_f2.next_sync_unix == base + 900 + 1200)
+
+    let s1_ok = record_sync_success(s1_f2.clone(), base + 2100)
+    assert(s1_ok.consecutive_failures == 0)
+    assert(s1_ok.last_sync_unix == base + 2100)
+    assert(s1_ok.next_sync_unix == base + 2100 + 300)
+
+    let s2 = new_sync_schedule("sub-b", 60, base)
+    let schedules: Vec<ProfileSyncSchedule> = [disabled, s1_ok, s2]
+    let due_early = collect_due_profiles(schedules.clone(), base + 60)
+    assert(due_early.len() == 1)
+    assert(due_early[0] == "sub-b")
+
+    let due_later = collect_due_profiles(schedules.clone(), base + 2400)
+    assert(due_later.len() == 2)
+    assert(due_later[0] == "sub-a")
+    assert(due_later[1] == "sub-b")
+}
+
+test "pbt sync schedule zero interval never due" (seed: u64, mut t: std.Tape) {
+    let base: u64 = 1700000000 + (seed % 1000) + t.pick(100000)
+    let now_ts: u64 = sat_add_u64(base, t.pick(10000000))
+    let s = new_sync_schedule("zero-${t.pick(1000)}", 0, base)
+    assert(!s.enabled)
+    assert(s.next_sync_unix == 0)
+    assert(next_sync_deadline_unix(s.clone()) == 0)
+    assert(!is_sync_due(s.clone(), now_ts))
+
+    let after_fail = record_sync_failure(s.clone(), now_ts)
+    assert(!after_fail.enabled)
+    assert(after_fail.consecutive_failures == 1)
+    assert(after_fail.next_sync_unix == 0)
+    assert(!is_sync_due(after_fail.clone(), sat_add_u64(now_ts, 7200)))
+
+    let after_ok = record_sync_success(after_fail.clone(), sat_add_u64(now_ts, 100))
+    assert(!after_ok.enabled)
+    assert(after_ok.consecutive_failures == 0)
+    assert(after_ok.next_sync_unix == 0)
+    assert(!is_sync_due(after_ok.clone(), sat_add_u64(now_ts, 7200)))
+
+    let due = collect_due_profiles([s, after_fail, after_ok], sat_add_u64(now_ts, 7200))
+    assert(due.len() == 0)
+}
+
+test "pbt sync failure backoff monotonic capped and success resets" (seed: u64, mut t: std.Tape) {
+    let base: u64 = 1700000000 + (seed % 1000) + t.pick(50000)
+    let interval: u64 = 1 + t.pick(3600)
+    let max_backoff: u64 = 3600
+    let s = new_sync_schedule("sub-${t.pick(1000)}", interval, base)
+    let prev_delay: u64 = interval
+    let fail_step: u64 = 0
+    while fail_step < 14 {
+        let next_s = record_sync_failure(s.clone(), base)
+        let delay: u64 = next_s.next_sync_unix - base
+        assert(next_s.consecutive_failures == fail_step + 1)
+        assert(delay >= prev_delay)
+        assert(delay <= max_backoff)
+        assert(next_sync_deadline_unix(next_s.clone()) == next_s.next_sync_unix)
+        prev_delay = delay
+        s = next_s
+        fail_step = fail_step + 1
+    }
+
+    let ok_now: u64 = base + 5000
+    let reset_s = record_sync_success(s.clone(), ok_now)
+    assert(reset_s.consecutive_failures == 0)
+    assert(reset_s.last_sync_unix == ok_now)
+    assert(reset_s.next_sync_unix == sat_add_u64(ok_now, interval))
+    assert(next_sync_deadline_unix(reset_s.clone()) == reset_s.next_sync_unix)
+}

@@ -1,5 +1,31 @@
 namespace daili_desktop
 
+// Native Blood desktop shell state machine and entry point.
+// Dependency note: `ui`, `ui.app`, `ui.desktop`, `ui.tokens`, `color`,
+// `motion`, `syntax`, `fuzzy`, and `qr` are all locked in `package.lock`
+// (30 verified dependencies). On headless Linux without a display /
+// `wgpu-native` window, this shell runs as a pure Blood state machine
+// with the Win32 native window fallback in `daili_platform_win32`.
+
+@derive(Copy, Eq, Show)
+pub enum DesktopPage {
+    Home
+    Proxies
+    Profiles
+    Connections
+    Rules
+    Logs
+    Tests
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    System
+    Light
+    Dark
+}
+
 pub struct DesktopState {
     pub locale: str,
     pub mode: str,
@@ -7,6 +33,95 @@ pub struct DesktopState {
     pub system_proxy_enabled: bool,
     pub tun_enabled: bool,
     pub tun_mtu: u64,
+    pub active_page: DesktopPage,
+    pub theme: ThemeMode,
+}
+
+pub fn all_pages() -> Vec<DesktopPage> {
+    let out: Vec<DesktopPage> = []
+    out.push(.Home)
+    out.push(.Proxies)
+    out.push(.Profiles)
+    out.push(.Connections)
+    out.push(.Rules)
+    out.push(.Logs)
+    out.push(.Tests)
+    out.push(.Settings)
+    out
+}
+
+pub fn page_id(page: DesktopPage) -> str {
+    match page {
+        .Home => "home"
+        .Proxies => "proxies"
+        .Profiles => "profiles"
+        .Connections => "connections"
+        .Rules => "rules"
+        .Logs => "logs"
+        .Tests => "tests"
+        .Settings => "settings"
+    }
+}
+
+pub fn page_name(page: DesktopPage) -> str {
+    page_id(page)
+}
+
+pub fn parse_page(raw: str) -> DesktopPage {
+    match raw.trim().lower() {
+        "home" | "overview" | "dashboard" | "首页" => .Home
+        "proxies" | "proxy" | "代理" => .Proxies
+        "profiles" | "profile" | "subscriptions" | "订阅" => .Profiles
+        "connections" | "connection" | "conn" | "连接" => .Connections
+        "rules" | "rule" | "规则" => .Rules
+        "logs" | "log" | "日志" => .Logs
+        "tests" | "test" | "测试" => .Tests
+        "settings" | "setting" | "设置" => .Settings
+        _ => .Proxies
+    }
+}
+
+pub fn page_label(locale: str, page: DesktopPage) -> str {
+    let lang = daili_i18n_v2.current_language(locale)
+    let is_zh = lang == "zh" || lang == "zhtw"
+    match page {
+        .Home => if is_zh { "首页" } else { daili_i18n_v2.translate(lang, "nav.home") }
+        .Proxies => if is_zh { "代理" } else { daili_i18n_v2.translate(lang, "nav.proxies") }
+        .Profiles => if is_zh { "订阅" } else { daili_i18n_v2.translate(lang, "nav.profiles") }
+        .Connections => if is_zh { "连接" } else { daili_i18n_v2.translate(lang, "nav.connections") }
+        .Rules => if is_zh { "规则" } else { daili_i18n_v2.translate(lang, "nav.rules") }
+        .Logs => if is_zh { "日志" } else { daili_i18n_v2.translate(lang, "nav.logs") }
+        .Tests => if is_zh { "测试" } else { daili_i18n_v2.translate(lang, "nav.tests") }
+        .Settings => if is_zh { "设置" } else { daili_i18n_v2.translate(lang, "nav.settings") }
+    }
+}
+
+pub fn all_themes() -> Vec<ThemeMode> {
+    let out: Vec<ThemeMode> = []
+    out.push(.System)
+    out.push(.Light)
+    out.push(.Dark)
+    out
+}
+
+pub fn theme_id(theme: ThemeMode) -> str {
+    match theme {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn parse_theme(raw: str) -> ThemeMode {
+    match raw.trim().lower() {
+        "light" => .Light
+        "dark" => .Dark
+        _ => .System
+    }
+}
+
+pub fn supported_languages() -> Vec<str> {
+    daili_i18n_v2.supported_locales()
 }
 
 pub fn default_state() -> DesktopState {
@@ -17,6 +132,8 @@ pub fn default_state() -> DesktopState {
         system_proxy_enabled: false,
         tun_enabled: false,
         tun_mtu: 1500,
+        active_page: .Proxies,
+        theme: .System,
     }
 }
 
@@ -29,6 +146,8 @@ pub fn set_mode(st: DesktopState, raw_mode: str) -> DesktopState {
         system_proxy_enabled: st.system_proxy_enabled,
         tun_enabled: st.tun_enabled,
         tun_mtu: st.tun_mtu,
+        active_page: st.active_page,
+        theme: st.theme,
     }
 }
 
@@ -41,6 +160,34 @@ pub fn set_locale(st: DesktopState, raw_lang: str) -> DesktopState {
         system_proxy_enabled: st.system_proxy_enabled,
         tun_enabled: st.tun_enabled,
         tun_mtu: st.tun_mtu,
+        active_page: st.active_page,
+        theme: st.theme,
+    }
+}
+
+pub fn set_page(st: DesktopState, page: DesktopPage) -> DesktopState {
+    DesktopState {
+        locale: st.locale.clone(),
+        mode: st.mode.clone(),
+        mixed_port: st.mixed_port,
+        system_proxy_enabled: st.system_proxy_enabled,
+        tun_enabled: st.tun_enabled,
+        tun_mtu: st.tun_mtu,
+        active_page: page,
+        theme: st.theme,
+    }
+}
+
+pub fn set_theme(st: DesktopState, theme: ThemeMode) -> DesktopState {
+    DesktopState {
+        locale: st.locale.clone(),
+        mode: st.mode.clone(),
+        mixed_port: st.mixed_port,
+        system_proxy_enabled: st.system_proxy_enabled,
+        tun_enabled: st.tun_enabled,
+        tun_mtu: st.tun_mtu,
+        active_page: st.active_page,
+        theme: theme,
     }
 }
 
@@ -52,6 +199,8 @@ pub fn toggle_system_proxy(st: DesktopState) -> DesktopState {
         system_proxy_enabled: !st.system_proxy_enabled,
         tun_enabled: st.tun_enabled,
         tun_mtu: st.tun_mtu,
+        active_page: st.active_page,
+        theme: st.theme,
     }
 }
 
@@ -63,6 +212,8 @@ pub fn toggle_tun(st: DesktopState) -> DesktopState {
         system_proxy_enabled: st.system_proxy_enabled,
         tun_enabled: !st.tun_enabled,
         tun_mtu: st.tun_mtu,
+        active_page: st.active_page,
+        theme: st.theme,
     }
 }
 
@@ -75,30 +226,448 @@ pub fn render_dashboard(st: DesktopState) -> str {
     let proxy_plan = daili_platform_win32.make_proxy_plan(st.system_proxy_enabled, st.mixed_port)
     let mtu_ok = daili_sysproxy_tun.validate_tun_mtu(st.tun_mtu)
     let routes = daili_ipc_router.all_core_routes().len()
-    "daili-desktop [100% Blood]\n  title=$title\n  locale=${st.locale}\n  mode=${st.mode}\n  $sys_lbl=${proxy_plan.enabled} (127.0.0.1:${proxy_plan.port})\n  $tun_lbl=${st.tun_enabled} (mtu=${st.tun_mtu}, valid=$mtu_ok)\n  pipe=$pipe\n  ipc_routes=$routes\n  action=$exit_lbl"
+    let page = page_id(st.active_page)
+    let theme = theme_id(st.theme)
+    let lang_count = supported_languages().len()
+    "daili-desktop [100% Blood]\n  title=$title\n  locale=${st.locale} (supported=$lang_count)\n  theme=$theme\n  page=$page\n  mode=${st.mode}\n  $sys_lbl=${proxy_plan.enabled} (127.0.0.1:${proxy_plan.port})\n  $tun_lbl=${st.tun_enabled} (mtu=${st.tun_mtu}, valid=$mtu_ok)\n  pipe=$pipe\n  ipc_routes=$routes\n  action=$exit_lbl"
 }
 
 pub fn preview_text(st: DesktopState) -> str {
     let mode = st.mode
     let port = st.mixed_port
     let mtu = st.tun_mtu
+    let page = page_id(st.active_page)
+    let theme = theme_id(st.theme)
     let routes = daili_ipc_router.all_core_routes().len()
-    "默认配置预览 · 未启动代理内核\n\n代理模式    $mode\n混合端口    $port\nTUN MTU    $mtu\n本地命令    $routes 项\n\n此窗口只读，未更改系统代理。"
+    "默认配置预览 · 未启动代理内核\n\n当前页面    $page\n主题模式    $theme\n代理模式    $mode\n混合端口    $port\nTUN MTU    $mtu\n本地命令    $routes 项\n\n此窗口只读，未更改系统代理。"
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
+// IPC self-check wiring `default_ipc_config`, `validate_ipc_config`,
+// `build_rpc_request`, and `parse_rpc_response` into the desktop shell.
+pub fn ipc_probe_self_check(port: u64) -> str {
+    let cfg = default_ipc_config(port, "check-token")
+    let cfg_ok = validate_ipc_config(cfg.clone()) is .None
+    let req = build_rpc_request(1u64, "get_verge_config", cfg.token.clone(), "")
+    let req_ok = req.contains("\"jsonrpc\":\"2.0\"") && req.contains("\"token\":\"check-token\"")
+    let ok_res = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"language\":\"zh\"}}")
+    let ok_parsed = ok_res is .Ok { id: 1u64, .. }
+    let stub_res = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":true}")
+    let stub_rejected = stub_res is .Err { err: .BareBoolStub }
+    "cfg_ok=$cfg_ok req_ok=$req_ok ok_parsed=$ok_parsed stub_rejected=$stub_rejected"
+}
+
+pub fn call_daemon_rpc(
+    port: u64,
+    token: str,
+    method: str,
+    params_json: str,
+) -> IpcCallOutcome needs { std.sys.Net } {
+    let cfg = default_ipc_config(port, token)
+    ipc_call(cfg, 1u64, method, params_json)
+}
+
+// Toolkit self-check wiring `fuzzy_search_nodes`, `count_yaml_syntax_spans`,
+// and `encode_node_qr_size` from `search_qr.blood`.
+pub fn toolkit_self_check() -> str {
+    let nodes: Vec<str> = ["JP Tokyo 01", "US Oregon 02", "SG Direct 03"]
+    let hits = fuzzy_search_nodes("tokyo", nodes)
+    let spans = count_yaml_syntax_spans("mixed-port: 7897")
+    let qr_sz = match encode_node_qr_size("vless://user@example.com:443?security=tls#JP-01") {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    "fuzzy=${hits.len()} yaml_spans=$spans qr_size=$qr_sz"
+}
+
+pub fn window_theme_colors(theme: ThemeMode) -> daili_platform_win32.GdiPaintTheme {
+    daili_platform_win32.default_paint_theme(theme == ThemeMode.Dark)
+}
+
+priv fn win32_window_error_message(err: daili_platform_win32.Win32WindowError) -> str {
+    match err {
+        daili_platform_win32.Win32WindowError.UnsupportedOs => "unsupported_os: win32 native window requires Windows",
+        daili_platform_win32.Win32WindowError.InvalidUtf8 => "win32_window_error: invalid UTF-8 text",
+        daili_platform_win32.Win32WindowError.InvalidName => "win32_window_error: invalid window class name",
+        daili_platform_win32.Win32WindowError.InvalidWndProc => "win32_window_error: WndProc callback address and class_name_ptr must be bound",
+        daili_platform_win32.Win32WindowError.ClassRegisterFailed => "win32_window_error: RegisterClassExW failed",
+        daili_platform_win32.Win32WindowError.WindowCreateFailed => "win32_window_error: CreateWindowExW failed",
+        daili_platform_win32.Win32WindowError.PaintFailed => "win32_window_error: GDI paint failed",
+        daili_platform_win32.Win32WindowError.MessageLoopFailed => "win32_window_error: GetMessageW loop failed",
+    }
+}
+
+priv fn win32_error_message(err: daili_platform_win32.Win32Error) -> str {
+    match err {
+        daili_platform_win32.Win32Error.UnsupportedOs => "unsupported_os: win32 service/tray API requires Windows",
+        daili_platform_win32.Win32Error.InvalidPort { port } => "win32_error: invalid port $port",
+        daili_platform_win32.Win32Error.InvalidUtf8 => "win32_error: invalid UTF-8 string",
+        daili_platform_win32.Win32Error.InvalidName => "win32_error: invalid path or service name",
+        daili_platform_win32.Win32Error.RegistryFailed { code } => "win32_error: registry operation failed (code=$code)",
+        daili_platform_win32.Win32Error.WinInetFailed => "win32_error: WinINet refresh failed",
+        daili_platform_win32.Win32Error.TrayFailed => "win32_error: Shell_NotifyIconW failed",
+        daili_platform_win32.Win32Error.HotKeyFailed => "win32_error: RegisterHotKey/UnregisterHotKey failed",
+        daili_platform_win32.Win32Error.ServiceFailed { code } => "win32_error: SCM service call failed (code=$code)",
+        daili_platform_win32.Win32Error.ElevationFailed { code } => "win32_error: ShellExecuteW runas failed (code=$code)",
+        daili_platform_win32.Win32Error.TokenFailed { code } => "win32_error: token membership check failed (code=$code)",
+        daili_platform_win32.Win32Error.AlreadyRunning => "win32_error: single-instance mutex already held",
+        daili_platform_win32.Win32Error.MutexFailed { code } => "win32_error: CreateMutexW failed (code=$code)",
+    }
+}
+
+// Pure contract self-check for `platform/win32/src/service_autostart_ffi.blood`
+// and service-state classification in `platform_hooks.blood`.
+pub fn win32_service_autostart_self_check() -> str {
+    let exe = "C:\\Program Files\\Daili\\daili-desktop.exe"
+    let reg_val = daili_platform_win32.autostart_registry_value(exe)
+    let path_ok = daili_platform_win32.is_valid_autostart_exe_path(exe)
+        && !daili_platform_win32.is_valid_autostart_exe_path("\"bad\"")
+        && !daili_platform_win32.is_valid_autostart_exe_path("")
+    let autostart_ok = path_ok
+        && reg_val.contains(exe)
+        && reg_val.contains("--silent")
+
+    let svc_name_ok = daili_platform_win32.is_valid_service_name("DailiService")
+        && !daili_platform_win32.is_valid_service_name("bad/service")
+    let svc_stopped = daili_platform_win32.classify_service_state(daili_platform_win32.SERVICE_STOPPED)
+        == daili_platform_win32.ServiceRunState.Stopped
+    let svc_start = daili_platform_win32.classify_service_state(daili_platform_win32.SERVICE_START_PENDING)
+        == daili_platform_win32.ServiceRunState.StartPending
+    let svc_stop = daili_platform_win32.classify_service_state(daili_platform_win32.SERVICE_STOP_PENDING)
+        == daili_platform_win32.ServiceRunState.StopPending
+    let svc_running = daili_platform_win32.classify_service_state(daili_platform_win32.SERVICE_RUNNING)
+        == daili_platform_win32.ServiceRunState.Running
+    let svc_unknown = daili_platform_win32.classify_service_state(99u32)
+        == daili_platform_win32.ServiceRunState.Other { raw: 99u32 }
+    let mutex_ok = daili_platform_win32.is_valid_mutex_name(daili_platform_win32.default_mutex_name())
+    let svc_ok = svc_name_ok && svc_stopped && svc_start && svc_stop && svc_running && svc_unknown && mutex_ok
+
+    let sid = daili_platform_win32.security_nt_authority()
+    let sid_ok = sid.value[5] == 5u8
+    "svc_ok=$svc_ok autostart_ok=$autostart_ok sid_ok=$sid_ok"
+}
+
+// Pure contract self-check for `platform/win32/src/tray_hotkey_ffi.blood`
+// plus tray lifecycle state machine, menu IDs, and WM_HOTKEY decoding.
+pub fn win32_tray_hotkey_self_check() -> str {
+    let nid = daili_platform_win32.empty_notify_icon_data(0u64, 1u32, daili_platform_win32.WM_TRAYICON)
+    let tip_len = daili_platform_win32.write_tip_utf16(mut nid.sz_tip, "Daili Desktop") catch {
+        daili_platform_win32.Win32Error.UnsupportedOs => 0u64,
+        daili_platform_win32.Win32Error.InvalidPort { .. } => 0u64,
+        daili_platform_win32.Win32Error.InvalidUtf8 => 0u64,
+        daili_platform_win32.Win32Error.InvalidName => 0u64,
+        daili_platform_win32.Win32Error.RegistryFailed { .. } => 0u64,
+        daili_platform_win32.Win32Error.WinInetFailed => 0u64,
+        daili_platform_win32.Win32Error.TrayFailed => 0u64,
+        daili_platform_win32.Win32Error.HotKeyFailed => 0u64,
+        daili_platform_win32.Win32Error.ServiceFailed { .. } => 0u64,
+        daili_platform_win32.Win32Error.ElevationFailed { .. } => 0u64,
+        daili_platform_win32.Win32Error.TokenFailed { .. } => 0u64,
+        daili_platform_win32.Win32Error.AlreadyRunning => 0u64,
+        daili_platform_win32.Win32Error.MutexFailed { .. } => 0u64,
+    }
+    let st0 = daili_platform_win32.new_tray_lifecycle_state(1u32, daili_platform_win32.WM_TRAYICON)
+    let st1 = daili_platform_win32.tray_state_on_add(st0) catch {
+        daili_platform_win32.Win32Error.UnsupportedOs => st0,
+        daili_platform_win32.Win32Error.InvalidPort { .. } => st0,
+        daili_platform_win32.Win32Error.InvalidUtf8 => st0,
+        daili_platform_win32.Win32Error.InvalidName => st0,
+        daili_platform_win32.Win32Error.RegistryFailed { .. } => st0,
+        daili_platform_win32.Win32Error.WinInetFailed => st0,
+        daili_platform_win32.Win32Error.TrayFailed => st0,
+        daili_platform_win32.Win32Error.HotKeyFailed => st0,
+        daili_platform_win32.Win32Error.ServiceFailed { .. } => st0,
+        daili_platform_win32.Win32Error.ElevationFailed { .. } => st0,
+        daili_platform_win32.Win32Error.TokenFailed { .. } => st0,
+        daili_platform_win32.Win32Error.AlreadyRunning => st0,
+        daili_platform_win32.Win32Error.MutexFailed { .. } => st0,
+    }
+    let st2 = daili_platform_win32.tray_state_on_update(st1) catch {
+        daili_platform_win32.Win32Error.UnsupportedOs => st1,
+        daili_platform_win32.Win32Error.InvalidPort { .. } => st1,
+        daili_platform_win32.Win32Error.InvalidUtf8 => st1,
+        daili_platform_win32.Win32Error.InvalidName => st1,
+        daili_platform_win32.Win32Error.RegistryFailed { .. } => st1,
+        daili_platform_win32.Win32Error.WinInetFailed => st1,
+        daili_platform_win32.Win32Error.TrayFailed => st1,
+        daili_platform_win32.Win32Error.HotKeyFailed => st1,
+        daili_platform_win32.Win32Error.ServiceFailed { .. } => st1,
+        daili_platform_win32.Win32Error.ElevationFailed { .. } => st1,
+        daili_platform_win32.Win32Error.TokenFailed { .. } => st1,
+        daili_platform_win32.Win32Error.AlreadyRunning => st1,
+        daili_platform_win32.Win32Error.MutexFailed { .. } => st1,
+    }
+    let st3 = daili_platform_win32.tray_state_on_delete(st2) catch {
+        daili_platform_win32.Win32Error.UnsupportedOs => st2,
+        daili_platform_win32.Win32Error.InvalidPort { .. } => st2,
+        daili_platform_win32.Win32Error.InvalidUtf8 => st2,
+        daili_platform_win32.Win32Error.InvalidName => st2,
+        daili_platform_win32.Win32Error.RegistryFailed { .. } => st2,
+        daili_platform_win32.Win32Error.WinInetFailed => st2,
+        daili_platform_win32.Win32Error.TrayFailed => st2,
+        daili_platform_win32.Win32Error.HotKeyFailed => st2,
+        daili_platform_win32.Win32Error.ServiceFailed { .. } => st2,
+        daili_platform_win32.Win32Error.ElevationFailed { .. } => st2,
+        daili_platform_win32.Win32Error.TokenFailed { .. } => st2,
+        daili_platform_win32.Win32Error.AlreadyRunning => st2,
+        daili_platform_win32.Win32Error.MutexFailed { .. } => st2,
+    }
+    let tray_ok = nid.cb_size.to_u64() == daili_platform_win32.NOTIFYICONDATAW_X64_SIZE
+        && tip_len > 0u64
+        && daili_platform_win32.is_valid_callback_message(daili_platform_win32.WM_TRAYICON)
+        && st1.active
+        && st2.active
+        && st2.updates == 1u64
+        && !st3.active
+
+    let mods = daili_platform_win32.build_hotkey_modifiers(true, true, false, false, true)
+    let vk: u32 = 0x44u32
+    let lp = daili_platform_win32.pack_hotkey_lparam(mods, vk)
+    let decoded = daili_platform_win32.decode_wm_hotkey(daili_platform_win32.WM_HOTKEY, 1u64, lp)
+    let hotkey_ok = daili_platform_win32.is_valid_app_hotkey_id(1i32)
+        && daili_platform_win32.is_valid_virtual_key(vk)
+        && daili_platform_win32.is_valid_hotkey_modifiers(mods)
+        && match decoded {
+            .Some(ev) => ev.id == 1i32 && ev.modifiers == mods && ev.vk == vk,
+            .None => false,
+        }
+
+    let items = daili_platform_win32.default_tray_menu_items(true, false)
+    let menu_ok = daili_platform_win32.is_valid_menu_command_id(daili_platform_win32.CMD_TOGGLE_DASHBOARD)
+        && daili_platform_win32.dispatch_tray_menu_command(daili_platform_win32.CMD_TOGGLE_SYSPROXY)
+            == daili_platform_win32.TrayMenuAction.ToggleSystemProxy
+        && daili_platform_win32.dispatch_tray_menu_command(daili_platform_win32.CMD_QUIT)
+            == daili_platform_win32.TrayMenuAction.Quit
+        && items.len() > 0u64
+    "tray_ok=$tray_ok hotkey_ok=$hotkey_ok menu_ok=$menu_ok"
+}
+
+// Pure contract self-check for `platform/win32/src/job_pipe_token_ffi.blood`.
+pub fn win32_job_pipe_token_self_check() -> bool {
+    let pipe_ok = daili_platform_win32.is_valid_pipe_name("\\\\.\\pipe\\daili")
+        && !daili_platform_win32.is_valid_pipe_name("pipe\\daili")
+        && !daili_platform_win32.is_valid_pipe_name("\\\\.\\pipe\\dai/li")
+        && !daili_platform_win32.is_valid_pipe_name("\\\\.\\pipe\\")
+    let metric_ok = daili_platform_win32.is_valid_metric_index(0i32)
+        && daili_platform_win32.is_valid_metric_index(daili_platform_win32.SM_MAX_KNOWN_INDEX)
+        && !daili_platform_win32.is_valid_metric_index(-1i32)
+        && !daili_platform_win32.is_valid_metric_index(daili_platform_win32.SM_MAX_KNOWN_INDEX + 1i32)
+    let job_h_ok = daili_platform_win32.is_valid_job_handle(1u64)
+        && !daili_platform_win32.is_valid_job_handle(0u64)
+        && !daili_platform_win32.is_valid_job_handle(daili_platform_win32.INVALID_HANDLE_VALUE)
+    let io_h_ok = daili_platform_win32.is_valid_io_handle(1u64)
+        && !daili_platform_win32.is_valid_io_handle(0u64)
+        && !daili_platform_win32.is_valid_io_handle(daili_platform_win32.INVALID_HANDLE_VALUE)
+    let buf_ok = daili_platform_win32.is_valid_io_buffer_len(1u32)
+        && daili_platform_win32.is_valid_io_buffer_len(daili_platform_win32.MAX_IO_BUFFER_BYTES)
+        && !daili_platform_win32.is_valid_io_buffer_len(0u32)
+        && !daili_platform_win32.is_valid_io_buffer_len(daili_platform_win32.MAX_IO_BUFFER_BYTES + 1u32)
+    let inst_ok = daili_platform_win32.is_valid_pipe_instances(1u32)
+        && daili_platform_win32.is_valid_pipe_instances(daili_platform_win32.PIPE_UNLIMITED_INSTANCES)
+        && !daili_platform_win32.is_valid_pipe_instances(0u32)
+        && !daili_platform_win32.is_valid_pipe_instances(daili_platform_win32.PIPE_UNLIMITED_INSTANCES + 1u32)
+    let job_cls_ok = daili_platform_win32.is_valid_job_info_class(daili_platform_win32.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION)
+        && daili_platform_win32.is_valid_job_info_class(1i32)
+        && daili_platform_win32.is_valid_job_info_class(48i32)
+        && !daili_platform_win32.is_valid_job_info_class(0i32)
+        && !daili_platform_win32.is_valid_job_info_class(49i32)
+    let tok_acc_ok = daili_platform_win32.is_valid_token_access(daili_platform_win32.TOKEN_QUERY)
+        && !daili_platform_win32.is_valid_token_access(0u32)
+    let tok_cls_ok = daili_platform_win32.is_valid_token_info_class(daili_platform_win32.TOKEN_ELEVATION_CLASS)
+        && daili_platform_win32.is_valid_token_info_class(daili_platform_win32.MAX_TOKEN_INFO_CLASS)
+        && !daili_platform_win32.is_valid_token_info_class(0u32)
+        && !daili_platform_win32.is_valid_token_info_class(daili_platform_win32.MAX_TOKEN_INFO_CLASS + 1u32)
+    let win_q_ok = daili_platform_win32.is_valid_find_window_query("DailiClass", "")
+        && daili_platform_win32.is_valid_find_window_query("", "Daili Desktop")
+        && daili_platform_win32.is_valid_find_window_query("DailiClass", "Daili Desktop")
+        && !daili_platform_win32.is_valid_find_window_query("", "")
+    pipe_ok && metric_ok && job_h_ok && io_h_ok && buf_ok && inst_ok && job_cls_ok && tok_acc_ok && tok_cls_ok && win_q_ok
+}
+
+// Windows-only integration entry for `service_autostart_ffi.blood`.
+// Always fails with `Win32Error.UnsupportedOs` on non-Windows targets.
+pub fn run_win32_service_autostart_hooks(
+    enable_autostart: bool,
+    exe_path: str,
+    service_name: str,
+    elevate_args: str,
+) -> bool needs {
+    daili_platform_win32.Win32TokenSys,
+    daili_platform_win32.Win32RegSys,
+    daili_platform_win32.Win32ScmSys,
+    daili_platform_win32.Win32MutexSys,
+    daili_platform_win32.Win32ShellExecSys,
+} fails { daili_platform_win32.Win32Error } {
+    if !(std.os.target() is .Windows) {
+        fail daili_platform_win32.Win32Error.UnsupportedOs
+    }
+    let is_admin = daili_platform_win32.is_current_process_administrator()?
+    let _ = daili_platform_win32.acquire_single_instance_mutex(daili_platform_win32.default_mutex_name())?
+    daili_platform_win32.set_autostart_enabled(enable_autostart, exe_path)?
+    if service_name.len() > 0u64 {
+        daili_platform_win32.start_windows_service(service_name)?
+    }
+    if elevate_args.len() > 0u64 {
+        daili_platform_win32.elevate_launch(exe_path, elevate_args)?
+    }
+    is_admin
+}
+
+// Windows-only integration entry for `tray_hotkey_ffi.blood`.
+// Always fails with `Win32Error.UnsupportedOs` on non-Windows targets.
+pub fn run_win32_tray_hotkey_hooks(
+    hwnd: u64,
+    icon_id: u32,
+    hotkey_id: i32,
+    tip: str,
+) -> bool needs {
+    daili_platform_win32.Win32ShellTraySys,
+    daili_platform_win32.Win32HotKeySys,
+} fails { daili_platform_win32.Win32Error } {
+    if !(std.os.target() is .Windows) {
+        fail daili_platform_win32.Win32Error.UnsupportedOs
+    }
+    if hwnd == 0u64 {
+        fail daili_platform_win32.Win32Error.TrayFailed
+    }
+    let mods = daili_platform_win32.build_hotkey_modifiers(true, true, false, false, true)
+    daili_platform_win32.tray_add(hwnd, icon_id, daili_platform_win32.WM_TRAYICON, 0u64, tip)?
+    daili_platform_win32.tray_update_tip(hwnd, icon_id, tip)?
+    daili_platform_win32.register_global_hotkey(hwnd, hotkey_id, mods, 0x44u32)?
+    daili_platform_win32.unregister_global_hotkey(hwnd, hotkey_id)?
+    daili_platform_win32.tray_delete(hwnd, icon_id)?
+    true
+}
+
+pub fn launch_native_window(
+    st: DesktopState,
+    wnd_proc: u64,
+    class_name_ptr: u64,
+) -> i32 needs { daili_platform_win32.Win32Window, daili_platform_win32.Win32Gdi, daili_platform_win32.Win32MsgLoopSys } fails { daili_platform_win32.Win32WindowError } {
+    if !(std.os.target() is .Windows) {
+        fail daili_platform_win32.Win32WindowError.UnsupportedOs
+    }
+    if wnd_proc == 0u64 || class_name_ptr == 0u64 {
+        fail daili_platform_win32.Win32WindowError.InvalidWndProc
+    }
+    let spec = daili_platform_win32.normalize_window_spec(
+        daili_platform_win32.default_window_spec("Daili Desktop"),
+    )
+    let theme = window_theme_colors(st.theme)
+    daili_platform_win32.run_native_window_session(
+        spec,
+        wnd_proc,
+        class_name_ptr,
+        "Daili Desktop",
+        preview_text(st),
+        theme,
+    )?
+}
+
+// Headless smoke check used by `daili-desktop --check` (and Wave 2 integration tests).
+// Never creates a window, never blocks, and never mutates system state.
+pub fn run_headless_check() -> str {
     let st = default_state()
-    if (std.os.target() is .Windows && args.len() == 0) {
-        provide { daili_platform_win32.Win32Dialog } {
-            if daili_platform_win32.show_preview("Daili", preview_text(st)) {
+    let pages_count = all_pages().len()
+    let themes_count = all_themes().len()
+    let locales_count = supported_languages().len()
+    let routes_count = daili_ipc_router.all_core_routes().len()
+    let mtu_ok = daili_sysproxy_tun.validate_tun_mtu(st.tun_mtu)
+    let ipc_ok = is_loopback_host(IPC_LOOPBACK_HOST)
+    let ipc_probe = ipc_probe_self_check(17890u64)
+    let toolkit = toolkit_self_check()
+    let win_spec = daili_platform_win32.normalize_window_spec(
+        daili_platform_win32.default_window_spec("Daili Desktop"),
+    )
+    let light_theme = window_theme_colors(ThemeMode.Light)
+    let dark_theme = window_theme_colors(ThemeMode.Dark)
+    let theme_ok = light_theme.bg_color != 0u32
+        && dark_theme.bg_color != 0u32
+        && light_theme.bg_color != dark_theme.bg_color
+        && light_theme.accent_color != 0u32
+        && dark_theme.accent_color != 0u32
+    let svc_check = win32_service_autostart_self_check()
+    let tray_check = win32_tray_hotkey_self_check()
+    let jpt_ok = win32_job_pipe_token_self_check()
+    "ok daili-desktop pages=$pages_count themes=$themes_count locales=$locales_count routes=$routes_count mtu_valid=$mtu_ok loopback_only=$ipc_ok win=${win_spec.width}x${win_spec.height} theme_ok=$theme_ok $ipc_probe $toolkit $svc_check $tray_check jpt_ok=$jpt_ok"
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_u64_basic(raw: str) -> u64 {
+    let s = raw.trim()
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        out = out * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let args = std.os.args()
+    // Headless smoke check MUST run before any Win32 window/dialog invocation.
+    if has_flag(args, "--check") {
+        let report = run_headless_check()
+        std.sys.Stdio.write_out("${report}\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    if args.len() >= 3 && args[0] == "--ipc-ping" {
+        let port = parse_u64_basic(args[1])
+        let token = args[2]
+        let outcome = call_daemon_rpc(port, token, "get_verge_config", "")
+        match outcome {
+            .Ok { id, result_json } => {
+                std.sys.Stdio.write_out("ok ipc id=$id result=$result_json\n") catch {
+                    std.sys.IoError { .. } => return 1,
+                }
                 return 0
             }
-            return 1
+            .Err { err } => {
+                std.sys.Stdio.write_out("err ipc $err\n") catch {
+                    std.sys.IoError { .. } => return 1,
+                }
+                return 1
+            }
         }
     }
+
+    let st = default_state()
+    if has_flag(args, "--window") || (std.os.target() is .Windows && args.len() == 0) {
+        if !(std.os.target() is .Windows) {
+            std.sys.Stdio.write_out("unsupported_os: win32 native window requires Windows\n") catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 2
+        }
+        // Real WndProc callback address binding is not yet exposed by the runtime.
+        // Fail fast with an explicit diagnostic instead of passing hardcoded 0 pointers.
+        std.sys.Stdio.eprintln(
+            win32_window_error_message(daili_platform_win32.Win32WindowError.InvalidWndProc),
+        )
+        return 1
+    }
+
     let st = if args.len() >= 1 { set_locale(st, args[0]) } else { st }
     let st = if args.len() >= 2 { set_mode(st, args[1]) } else { st }
+    let st = if args.len() >= 3 { set_page(st, parse_page(args[2])) } else { st }
+    let st = if args.len() >= 4 { set_theme(st, parse_theme(args[3])) } else { st }
     let out = render_dashboard(st)
     std.sys.Stdio.write_out("${out}\n") catch {
         std.sys.IoError { .. } => return 1,

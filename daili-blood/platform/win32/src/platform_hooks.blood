@@ -1,0 +1,680 @@
+namespace daili_platform_win32
+
+// =============================================================================
+// External binary / driver boundary declarations (NOT rewritten in Blood).
+// - mihomo: external proxy core binary communicated with via Named Pipe / IPC.
+// - xray:   external proxy core binary communicated with via gRPC / CLI / IPC.
+// - wintun.dll: external signed Windows TUN driver binary loaded by the core.
+// =============================================================================
+pub const EXTERNAL_CORE_MIHOMO: str = "mihomo"
+pub const EXTERNAL_CORE_XRAY: str = "xray"
+pub const EXTERNAL_DRIVER_WINTUN: str = "wintun.dll"
+
+pub fn is_external_boundary_component(name: str) -> bool {
+    name == EXTERNAL_CORE_MIHOMO || name == EXTERNAL_CORE_XRAY || name == EXTERNAL_DRIVER_WINTUN
+}
+
+// =============================================================================
+// Win32 x64 (LLP64) constants for Tray Menu, Message Loop / WM_HOTKEY,
+// SCM extended control, Known Folders, and Single-Instance Mutex.
+// All FFI calls remain guarded by `if (std.os.target() is .Windows)` so
+// Linux/macOS `blood check` and `blood test` succeed without linking Win32 libs.
+// =============================================================================
+
+// Menu item flags (winuser.h)
+pub const MF_STRING: u32 = 0x00000000u32
+pub const MF_GRAYED: u32 = 0x00000001u32
+pub const MF_DISABLED: u32 = 0x00000002u32
+pub const MF_CHECKED: u32 = 0x00000008u32
+pub const MF_SEPARATOR: u32 = 0x00000800u32
+
+// TrackPopupMenu flags (winuser.h)
+pub const TPM_LEFTALIGN: u32 = 0x0000u32
+pub const TPM_RIGHTBUTTON: u32 = 0x0002u32
+pub const TPM_BOTTOMALIGN: u32 = 0x0020u32
+pub const TPM_NONOTIFY: u32 = 0x0080u32
+pub const TPM_RETURNCMD: u32 = 0x0100u32
+
+// Window messages (winuser.h)
+pub const WM_NULL: u32 = 0x0000u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const WM_HOTKEY: u32 = 0x0312u32
+pub const WM_USER: u32 = 0x0400u32
+pub const WM_TRAYICON: u32 = 0x8001u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_RBUTTONUP: u32 = 0x0205u32
+
+// PeekMessageW flags
+pub const PM_NOREMOVE: u32 = 0x0000u32
+pub const PM_REMOVE: u32 = 0x0001u32
+
+// Service status & control constants (winsvc.h)
+pub const SERVICE_STOPPED: u32 = 0x00000001u32
+pub const SERVICE_START_PENDING: u32 = 0x00000002u32
+pub const SERVICE_STOP_PENDING: u32 = 0x00000003u32
+pub const SERVICE_RUNNING: u32 = 0x00000004u32
+pub const SERVICE_CONTROL_STOP: u32 = 0x00000001u32
+pub const SERVICE_CONTROL_INTERROGATE: u32 = 0x00000004u32
+pub const SERVICE_STOP: u32 = 0x0020u32
+pub const SERVICE_DELETE_ACCESS: u32 = 0x00010000u32
+pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x00000010u32
+pub const SERVICE_AUTO_START: u32 = 0x00000002u32
+pub const SERVICE_DEMAND_START: u32 = 0x00000003u32
+pub const SERVICE_ERROR_NORMAL: u32 = 0x00000001u32
+
+// Known folder flags (shlobj_core.h)
+pub const KF_FLAG_CREATE: u32 = 0x00008000u32
+
+// WaitForSingleObject constants (synchapi.h)
+pub const WAIT_OBJECT_0: u32 = 0x00000000u32
+pub const WAIT_TIMEOUT: u32 = 0x00000102u32
+pub const WAIT_FAILED: u32 = 0xFFFFFFFFu32
+
+// Limits for parameter safety validation
+pub const MAX_MUTEX_NAME_BYTES: u64 = 260u64
+pub const MAX_LAUNCH_ARGS_BYTES: u64 = 32767u64
+pub const MAX_MENU_COMMAND_ID: u32 = 65535u32
+
+// Win32 POINT (8 bytes, align 4)
+@repr(C) @derive(Copy)
+pub struct WinPoint {
+    pub x: i32
+    pub y: i32
+}
+
+// Win32 MSG (Windows x64 LLP64 layout: 48 bytes, align 8)
+@repr(C) @derive(Copy)
+pub struct WinMsg {
+    pub hwnd: u64
+    pub message: u32
+    pub _pad0: u32
+    pub w_param: u64
+    pub l_param: i64
+    pub time: u32
+    pub pt: WinPoint
+    pub l_private: u32
+}
+
+// Win32 SERVICE_STATUS (28 bytes, align 4)
+@repr(C) @derive(Copy)
+pub struct WinServiceStatus {
+    pub dw_service_type: u32
+    pub dw_current_state: u32
+    pub dw_controls_accepted: u32
+    pub dw_win32_exit_code: u32
+    pub dw_service_specific_exit_code: u32
+    pub dw_check_point: u32
+    pub dw_wait_hint: u32
+}
+
+pub fn empty_win_msg() -> WinMsg {
+    WinMsg {
+        hwnd: 0u64,
+        message: 0u32,
+        _pad0: 0u32,
+        w_param: 0u64,
+        l_param: 0i64,
+        time: 0u32,
+        pt: WinPoint { x: 0i32, y: 0i32 },
+        l_private: 0u32,
+    }
+}
+
+pub fn empty_service_status() -> WinServiceStatus {
+    WinServiceStatus {
+        dw_service_type: 0u32,
+        dw_current_state: 0u32,
+        dw_controls_accepted: 0u32,
+        dw_win32_exit_code: 0u32,
+        dw_service_specific_exit_code: 0u32,
+        dw_check_point: 0u32,
+        dw_wait_hint: 0u32,
+    }
+}
+
+// =============================================================================
+// Known Folder GUIDs (shlobj_core.h / KnownFolders.h)
+// =============================================================================
+@derive(Copy, Eq, Show)
+pub enum KnownFolderKind {
+    RoamingAppData
+    LocalAppData
+    ProgramData
+}
+
+pub fn known_folder_guid(kind: KnownFolderKind) -> WinGuid {
+    match kind {
+        // {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}
+        .RoamingAppData => WinGuid {
+            data1: 0x3EB685DBu32,
+            data2: 0x65F9u16,
+            data3: 0x4CF6u16,
+            data4: [0xA0u8, 0x3Au8, 0xE3u8, 0xEFu8, 0x65u8, 0x72u8, 0x9Fu8, 0x3Du8],
+        }
+        // {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
+        .LocalAppData => WinGuid {
+            data1: 0xF1B32785u32,
+            data2: 0x6FBAu16,
+            data3: 0x4FCFu16,
+            data4: [0x9Du8, 0x55u8, 0x7Bu8, 0x8Eu8, 0x7Fu8, 0x15u8, 0x70u8, 0x91u8],
+        }
+        // {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+        .ProgramData => WinGuid {
+            data1: 0x62AB5D82u32,
+            data2: 0xFDC1u16,
+            data3: 0x4DC3u16,
+            data4: [0xA9u8, 0xDDu8, 0x07u8, 0x0Du8, 0x1Du8, 0x49u8, 0x5Du8, 0x97u8],
+        }
+    }
+}
+
+// =============================================================================
+// Tray lifecycle state machine (cross-platform pure model)
+// =============================================================================
+@derive(Copy, Eq, Show)
+pub struct TrayLifecycleState {
+    pub active: bool
+    pub icon_id: u32
+    pub callback_msg: u32
+    pub updates: u64
+}
+
+pub fn new_tray_lifecycle_state(icon_id: u32, callback_msg: u32) -> TrayLifecycleState {
+    TrayLifecycleState {
+        active: false,
+        icon_id: icon_id,
+        callback_msg: callback_msg,
+        updates: 0u64,
+    }
+}
+
+pub fn is_valid_callback_message(msg: u32) -> bool {
+    msg >= WM_USER && msg <= 0xBFFF_FFFFu32
+}
+
+pub fn tray_state_on_add(s: TrayLifecycleState) -> TrayLifecycleState fails { Win32Error } {
+    if (s.active || !is_valid_callback_message(s.callback_msg)) {
+        fail Win32Error.TrayFailed
+    }
+    TrayLifecycleState {
+        active: true,
+        icon_id: s.icon_id,
+        callback_msg: s.callback_msg,
+        updates: s.updates,
+    }
+}
+
+pub fn tray_state_on_update(s: TrayLifecycleState) -> TrayLifecycleState fails { Win32Error } {
+    if (!s.active) {
+        fail Win32Error.TrayFailed
+    }
+    TrayLifecycleState {
+        active: true,
+        icon_id: s.icon_id,
+        callback_msg: s.callback_msg,
+        updates: s.updates + 1u64,
+    }
+}
+
+pub fn tray_state_on_delete(s: TrayLifecycleState) -> TrayLifecycleState fails { Win32Error } {
+    if (!s.active) {
+        fail Win32Error.TrayFailed
+    }
+    TrayLifecycleState {
+        active: false,
+        icon_id: s.icon_id,
+        callback_msg: s.callback_msg,
+        updates: s.updates,
+    }
+}
+
+// =============================================================================
+// Tray popup menu & command dispatch
+// =============================================================================
+@derive(Copy, Eq, Show)
+pub enum TrayMenuAction {
+    Cancelled
+    ToggleDashboard
+    ToggleSystemProxy
+    ToggleTunMode
+    ReloadCore
+    OpenLogs
+    Quit
+    Unknown { cmd_id: u32 }
+}
+
+pub const CMD_TOGGLE_DASHBOARD: u32 = 1001u32
+pub const CMD_TOGGLE_SYSPROXY: u32 = 1002u32
+pub const CMD_TOGGLE_TUN: u32 = 1003u32
+pub const CMD_RELOAD_CORE: u32 = 1004u32
+pub const CMD_OPEN_LOGS: u32 = 1005u32
+pub const CMD_QUIT: u32 = 1099u32
+
+pub fn is_valid_menu_command_id(cmd_id: u32) -> bool {
+    cmd_id >= 1u32 && cmd_id <= MAX_MENU_COMMAND_ID
+}
+
+pub fn dispatch_tray_menu_command(cmd_id: u32) -> TrayMenuAction {
+    match cmd_id {
+        0u32 => .Cancelled
+        CMD_TOGGLE_DASHBOARD => .ToggleDashboard
+        CMD_TOGGLE_SYSPROXY => .ToggleSystemProxy
+        CMD_TOGGLE_TUN => .ToggleTunMode
+        CMD_RELOAD_CORE => .ReloadCore
+        CMD_OPEN_LOGS => .OpenLogs
+        CMD_QUIT => .Quit
+        _ => .Unknown { cmd_id: cmd_id }
+    }
+}
+
+pub struct TrayMenuItemSpec {
+    pub id: u32
+    pub flags: u32
+    pub label: str
+}
+
+pub fn default_tray_menu_items(sysproxy_on: bool, tun_on: bool) -> Vec<TrayMenuItemSpec> {
+    let sp_flags = if (sysproxy_on) { MF_STRING | MF_CHECKED } else { MF_STRING }
+    let tun_flags = if (tun_on) { MF_STRING | MF_CHECKED } else { MF_STRING }
+    let items: Vec<TrayMenuItemSpec> = []
+    items.push(TrayMenuItemSpec { id: CMD_TOGGLE_DASHBOARD, flags: MF_STRING, label: "Open Dashboard" })
+    items.push(TrayMenuItemSpec { id: 0u32, flags: MF_SEPARATOR, label: "" })
+    items.push(TrayMenuItemSpec { id: CMD_TOGGLE_SYSPROXY, flags: sp_flags, label: "System Proxy" })
+    items.push(TrayMenuItemSpec { id: CMD_TOGGLE_TUN, flags: tun_flags, label: "TUN Mode" })
+    items.push(TrayMenuItemSpec { id: CMD_RELOAD_CORE, flags: MF_STRING, label: "Reload Core" })
+    items.push(TrayMenuItemSpec { id: CMD_OPEN_LOGS, flags: MF_STRING, label: "Open Logs" })
+    items.push(TrayMenuItemSpec { id: 0u32, flags: MF_SEPARATOR, label: "" })
+    items.push(TrayMenuItemSpec { id: CMD_QUIT, flags: MF_STRING, label: "Quit" })
+    items
+}
+
+// =============================================================================
+// WM_HOTKEY decoding & dispatch
+// =============================================================================
+@derive(Copy, Eq, Show)
+pub struct HotkeyEvent {
+    pub id: i32
+    pub modifiers: u32
+    pub vk: u32
+}
+
+pub fn pack_hotkey_lparam(modifiers: u32, vk: u32) -> i64 {
+    ((modifiers & 0xFFFFu32).to_u64() | ((vk & 0xFFFFu32).to_u64() << 16)).to_i64()
+}
+
+pub fn decode_wm_hotkey(msg: u32, w_param: u64, l_param: i64) -> Option<HotkeyEvent> {
+    if (msg != WM_HOTKEY) {
+        return .None
+    }
+    if (w_param > 0xBFFFu64) {
+        return .None
+    }
+    let id: i32 = w_param.to_i32()
+    let raw: u64 = l_param.to_u64()
+    let modifiers: u32 = (raw & 0xFFFFu64).to_u32()
+    let vk: u32 = ((raw >> 16) & 0xFFFFu64).to_u32()
+    if (!is_valid_app_hotkey_id(id) || !is_valid_hotkey_modifiers(modifiers) || !is_valid_virtual_key(vk)) {
+        return .None
+    }
+    .Some(HotkeyEvent { id: id, modifiers: modifiers, vk: vk })
+}
+
+// =============================================================================
+// Parameter safety validators (mutex, launch args, service status)
+// =============================================================================
+pub fn is_valid_mutex_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if (n == 0 || n > MAX_MUTEX_NAME_BYTES) {
+        return false
+    }
+    let start: u64 = 0
+    if (n > 7 && name.byte(0) == 71u8 && name.byte(1) == 108u8 && name.byte(2) == 111u8
+        && name.byte(3) == 98u8 && name.byte(4) == 97u8 && name.byte(5) == 108u8 && name.byte(6) == 92u8) {
+        // "Global\"
+        start = 7
+    } else if (n > 6 && name.byte(0) == 76u8 && name.byte(1) == 111u8 && name.byte(2) == 99u8
+        && name.byte(3) == 97u8 && name.byte(4) == 108u8 && name.byte(5) == 92u8) {
+        // "Local\"
+        start = 6
+    }
+    if (start >= n) {
+        return false
+    }
+    let i: u64 = start
+    while (i < n) {
+        let b: u8 = name.byte(i)
+        if (b == 0u8 || b == 92u8 || b == 47u8) { // NUL, '\', '/' disallowed in kernel object name
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_valid_launch_args(args: str) -> bool {
+    let n: u64 = args.len()
+    if (n > MAX_LAUNCH_ARGS_BYTES) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < n) {
+        let b: u8 = args.byte(i)
+        if (b == 0u8 || b == 10u8 || b == 13u8) { // NUL, LF, CR
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServiceRunState {
+    Stopped
+    StartPending
+    StopPending
+    Running
+    Other { raw: u32 }
+}
+
+pub fn classify_service_state(raw: u32) -> ServiceRunState {
+    match raw {
+        SERVICE_STOPPED => .Stopped
+        SERVICE_START_PENDING => .StartPending
+        SERVICE_STOP_PENDING => .StopPending
+        SERVICE_RUNNING => .Running
+        _ => .Other { raw: raw }
+    }
+}
+
+// =============================================================================
+// Newly bound extern service declarations (covering previously unbound symbols)
+// =============================================================================
+
+extern service Win32MenuSys {
+    fn create_popup_menu() -> u64 = "CreatePopupMenu"
+
+    fn append_menu_w(
+        h_menu: u64,
+        u_flags: u32,
+        u_id_new_item: u64,
+        @ptr lp_new_item: Option<[u16]>,
+    ) -> i32 = "AppendMenuW"
+
+    fn track_popup_menu(
+        h_menu: u64,
+        u_flags: u32,
+        x: i32,
+        y: i32,
+        n_reserved: i32,
+        h_wnd: u64,
+        prc_rect: u64,
+    ) -> u32 = "TrackPopupMenu"
+
+    fn destroy_menu(h_menu: u64) -> i32 = "DestroyMenu"
+    fn get_cursor_pos(mut lp_point: WinPoint) -> i32 = "GetCursorPos"
+    fn set_foreground_window(h_wnd: u64) -> i32 = "SetForegroundWindow"
+}
+
+extern service Win32MsgLoopSys {
+    fn get_message_w(
+        mut lp_msg: WinMsg,
+        h_wnd: u64,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+    ) -> i32 = "GetMessageW"
+
+    fn peek_message_w(
+        mut lp_msg: WinMsg,
+        h_wnd: u64,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+        w_remove_msg: u32,
+    ) -> i32 = "PeekMessageW"
+
+    fn translate_message(lp_msg: WinMsg) -> i32 = "TranslateMessage"
+    fn dispatch_message_w(lp_msg: WinMsg) -> i64 = "DispatchMessageW"
+    fn post_quit_message(n_exit_code: i32) = "PostQuitMessage"
+
+    fn send_message_w(h_wnd: u64, msg: u32, w_param: u64, l_param: i64) -> i64 = "SendMessageW"
+    fn post_message_w(h_wnd: u64, msg: u32, w_param: u64, l_param: i64) -> i32 = "PostMessageW"
+    fn set_timer(h_wnd: u64, n_id_event: u64, u_elapse: u32, lp_timer_func: u64) -> u64 = "SetTimer"
+    fn kill_timer(h_wnd: u64, u_id_event: u64) -> i32 = "KillTimer"
+}
+
+extern service Win32ScmExtSys {
+    fn query_service_status(
+        h_service: u64,
+        mut lp_service_status: WinServiceStatus,
+    ) -> i32 = "QueryServiceStatus"
+
+    fn control_service(
+        h_service: u64,
+        dw_control: u32,
+        mut lp_service_status: WinServiceStatus,
+    ) -> i32 = "ControlService"
+
+    fn create_service_w(
+        h_sc_manager: u64,
+        @ptr lp_service_name: [u16],
+        @ptr lp_display_name: [u16],
+        dw_desired_access: u32,
+        dw_service_type: u32,
+        dw_start_type: u32,
+        dw_error_control: u32,
+        @ptr lp_binary_path_name: [u16],
+        @ptr lp_load_order_group: Option<[u16]>,
+        lpdw_tag_id: u64,
+        @ptr lp_dependencies: Option<[u16]>,
+        @ptr lp_service_start_name: Option<[u16]>,
+        @ptr lp_password: Option<[u16]>,
+    ) -> u64 = "CreateServiceW"
+
+    fn delete_service(h_service: u64) -> i32 = "DeleteService"
+}
+
+extern service Win32ShellKnownFolderSys {
+    // SHGetKnownFolderPath allocates `*ppsz_path` via COM CoTaskMemAlloc.
+    // Release the returned buffer with `Win32Ole32Sys.co_task_mem_free` / `free_known_folder_ptr`
+    // (`ole32.dll!CoTaskMemFree`), NOT `kernel32.dll!LocalFree`.
+    fn sh_get_known_folder_path(
+        rfid: WinGuid,
+        dw_flags: u32,
+        h_token: u64,
+        mut ppsz_path: u64,
+    ) -> i32 = "SHGetKnownFolderPath"
+}
+
+extern service Win32Ole32Sys {
+    fn co_task_mem_free(pv: u64) = "CoTaskMemFree"
+}
+
+extern service Win32ShellExecExtSys {
+    fn shell_execute_ex_w(p_exec_info: u64) -> i32 = "ShellExecuteExW"
+}
+
+extern service Win32KernelUtilSys {
+    fn wait_for_single_object(h_handle: u64, dw_milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn get_tick_count_64() -> u64 = "GetTickCount64"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn local_free(h_mem: u64) -> u64 = "LocalFree"
+
+    fn format_message_w(
+        dw_flags: u32,
+        lp_source: u64,
+        dw_message_id: u32,
+        dw_language_id: u32,
+        @ptr mut lp_buffer: [u16],
+        n_size: u32,
+        arguments: u64,
+    ) -> u32 = "FormatMessageW"
+}
+
+// =============================================================================
+// High-level safe production wrappers (guarded for cross-platform safety)
+// =============================================================================
+
+pub fn show_tray_context_menu(hwnd: u64, sysproxy_on: bool, tun_on: bool) -> TrayMenuAction needs { Win32MenuSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let h_menu = Win32MenuSys.create_popup_menu()
+        if (h_menu == 0u64) {
+            fail Win32Error.TrayFailed
+        }
+        defer { let _ = Win32MenuSys.destroy_menu(h_menu) }
+
+        let items = default_tray_menu_items(sysproxy_on, tun_on)
+        for item in items {
+            if ((item.flags & MF_SEPARATOR) != 0u32) {
+                let ok = Win32MenuSys.append_menu_w(h_menu, item.flags, 0u64, .None)
+                if (ok == 0i32) {
+                    fail Win32Error.TrayFailed
+                }
+            } else {
+                if (!is_valid_menu_command_id(item.id)) {
+                    fail Win32Error.TrayFailed
+                }
+                let text_w = encode_utf16_z(item.label)?
+                let ok = Win32MenuSys.append_menu_w(h_menu, item.flags, item.id.to_u64(), .Some(text_w))
+                if (ok == 0i32) {
+                    fail Win32Error.TrayFailed
+                }
+            }
+        }
+
+        let pt = WinPoint { x: 0i32, y: 0i32 }
+        if (Win32MenuSys.get_cursor_pos(mut pt) == 0i32) {
+            fail Win32Error.TrayFailed
+        }
+        let _ = Win32MenuSys.set_foreground_window(hwnd)
+        let cmd = Win32MenuSys.track_popup_menu(
+            h_menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0i32,
+            hwnd,
+            0u64,
+        )
+        let _ = Win32MenuSys.set_foreground_window(hwnd)
+        dispatch_tray_menu_command(cmd)
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn poll_hotkey_event(hwnd: u64) -> Option<HotkeyEvent> needs { Win32MsgLoopSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let msg = empty_win_msg()
+        let has_msg = Win32MsgLoopSys.peek_message_w(mut msg, hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)
+        if (has_msg == 0i32) {
+            return .None
+        }
+        decode_wm_hotkey(msg.message, msg.w_param, msg.l_param)
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn query_windows_service_state(service_name: str) -> ServiceRunState needs { Win32ScmSys, Win32ScmExtSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_service_name(service_name)) {
+            fail Win32Error.InvalidName
+        }
+        let h_scm = Win32ScmSys.open_sc_manager_w(.None, .None, SC_MANAGER_CONNECT)
+        if (h_scm == 0u64) {
+            fail Win32Error.ServiceFailed { code: Win32MutexSys.get_last_error().to_i32() }
+        }
+        defer { let _ = Win32ScmSys.close_service_handle(h_scm) }
+
+        let svc_w = encode_utf16_z(service_name)?
+        let h_svc = Win32ScmSys.open_service_w(h_scm, svc_w, SERVICE_QUERY_STATUS)
+        if (h_svc == 0u64) {
+            fail Win32Error.ServiceFailed { code: Win32MutexSys.get_last_error().to_i32() }
+        }
+        defer { let _ = Win32ScmSys.close_service_handle(h_svc) }
+
+        let status = empty_service_status()
+        let ok = Win32ScmExtSys.query_service_status(h_svc, mut status)
+        if (ok == 0i32) {
+            fail Win32Error.ServiceFailed { code: Win32MutexSys.get_last_error().to_i32() }
+        }
+        classify_service_state(status.dw_current_state)
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn stop_windows_service(service_name: str) -> ServiceRunState needs { Win32ScmSys, Win32ScmExtSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_service_name(service_name)) {
+            fail Win32Error.InvalidName
+        }
+        let h_scm = Win32ScmSys.open_sc_manager_w(.None, .None, SC_MANAGER_CONNECT)
+        if (h_scm == 0u64) {
+            fail Win32Error.ServiceFailed { code: Win32MutexSys.get_last_error().to_i32() }
+        }
+        defer { let _ = Win32ScmSys.close_service_handle(h_scm) }
+
+        let svc_w = encode_utf16_z(service_name)?
+        let h_svc = Win32ScmSys.open_service_w(h_scm, svc_w, SERVICE_STOP | SERVICE_QUERY_STATUS)
+        if (h_svc == 0u64) {
+            fail Win32Error.ServiceFailed { code: Win32MutexSys.get_last_error().to_i32() }
+        }
+        defer { let _ = Win32ScmSys.close_service_handle(h_svc) }
+
+        let status = empty_service_status()
+        let ok = Win32ScmExtSys.control_service(h_svc, SERVICE_CONTROL_STOP, mut status)
+        if (ok == 0i32) {
+            fail Win32Error.ServiceFailed { code: Win32MutexSys.get_last_error().to_i32() }
+        }
+        classify_service_state(status.dw_current_state)
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn acquire_single_instance_mutex_checked(name: str) -> u64 needs { Win32MutexSys } fails { Win32Error } {
+    if (!is_valid_mutex_name(name)) {
+        fail Win32Error.InvalidName
+    }
+    acquire_single_instance_mutex(name)?
+}
+
+pub fn elevate_launch_checked(exe_path: str, args: str) needs { Win32ShellExecSys } fails { Win32Error } {
+    if (!is_valid_autostart_exe_path(exe_path) || !is_valid_launch_args(args)) {
+        fail Win32Error.InvalidName
+    }
+    elevate_launch(exe_path, args)?
+}
+
+pub fn resolve_known_folder_raw_ptr(kind: KnownFolderKind, create: bool) -> u64 needs { Win32ShellKnownFolderSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let flags: u32 = if (create) { KF_FLAG_CREATE } else { 0u32 }
+        let out_ptr: u64 = 0u64
+        let hr = Win32ShellKnownFolderSys.sh_get_known_folder_path(
+            known_folder_guid(kind),
+            flags,
+            0u64,
+            mut out_ptr,
+        )
+        if (hr != 0i32 || out_ptr == 0u64) {
+            fail Win32Error.InvalidName
+        }
+        out_ptr
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn free_known_folder_ptr(ptr: u64) needs { Win32Ole32Sys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (ptr != 0u64) {
+            Win32Ole32Sys.co_task_mem_free(ptr)
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}

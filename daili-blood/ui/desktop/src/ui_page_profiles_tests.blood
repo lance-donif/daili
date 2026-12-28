@@ -1,0 +1,132 @@
+namespace daili_desktop
+
+// Tests for `ui_page_profiles.blood` covering quota/expiry formatting, update logic,
+// and headless `ui.Scene` interactions.
+
+fn sample_profiles_page_state() -> ProfilesPageState {
+    let slice = new_profiles_slice()
+    let _ = apply_profiles_msg(mut slice, .AddProfile {
+        profile: ProfileSummary {
+            id: "sub-jp",
+            name: "Japan Sub",
+            is_remote: true,
+            used_bytes: 5368709120u64,
+            total_bytes: 10737418240u64,
+            expire_unix: 1798761600u64,
+        },
+    })
+    let _ = apply_profiles_msg(mut slice, .AddProfile {
+        profile: ProfileSummary {
+            id: "local-dev",
+            name: "Local Dev",
+            is_remote: false,
+            used_bytes: 0u64,
+            total_bytes: 0u64,
+            expire_unix: 0u64,
+        },
+    })
+    new_profiles_page_state(slice)
+}
+
+test "profiles page formats quota and expiry accurately" {
+    assert format_bytes_compact(512u64) == "512 B"
+    assert format_bytes_compact(2048u64) == "2 KB"
+    assert format_profile_quota(5368709120u64, 10737418240u64) == "5.0 GB / 10.0 GB (50%)"
+    assert format_profile_quota(0u64, 0u64) == "0 B / Unlimited"
+    assert format_profile_expiry(0u64) == "Never expires"
+    assert format_profile_expiry(1798761600u64) == "Expires @ 1798761600"
+}
+
+test "profiles_page_update handles select, updating flag, qr, editor, and delete cleanup" {
+    let st = sample_profiles_page_state()
+
+    let _ = profiles_page_update(mut st, .SelectProfile { id: "sub-jp" }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.slice.active_id == "sub-jp"
+
+    let _ = profiles_page_update(mut st, .MarkUpdating { updating: true }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.slice.updating
+
+    let _ = profiles_page_update(mut st, .OpenQr { id: "sub-jp" }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.qr_profile_id == .Some("sub-jp")
+    assert match st.last_qr_size {
+        .Some(sz) => sz >= 21u64,
+        .None => false,
+    }
+
+    let _ = profiles_page_update(mut st, .OpenEditor { id: "sub-jp" }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.editor_profile_id == .Some("sub-jp")
+
+    // Deleting active profile clears active_id, QR preview, and editor entry.
+    let _ = profiles_page_update(mut st, .DeleteProfile { id: "sub-jp" }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.slice.items.len() == 1u64
+    assert st.slice.active_id == ""
+    assert st.qr_profile_id == .None
+    assert st.last_qr_size == .None
+    assert st.editor_profile_id == .None
+}
+
+test "profiles_page_update reports error on opening missing profile" {
+    let st = sample_profiles_page_state()
+    let _ = profiles_page_update(mut st, .OpenQr { id: "missing" }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.qr_profile_id == .None
+    assert match st.slice.last_error {
+        .Some(e) => e.contains("missing"),
+        .None => false,
+    }
+
+    let _ = profiles_page_update(mut st, .SetError { error: .None }, ui.Cmds.new<ProfilesPageUiMsg>())
+    assert st.slice.last_error == .None
+}
+
+test "ui.Scene selects profile, toggles updating, and deletes row" {
+    let st = sample_profiles_page_state()
+    let scene = ui.Scene.open<ProfilesPageUiMsg>(128, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_profiles_page)
+
+    // Select first profile row.
+    let row_jp = ui.key("profiles_root").child("profiles_list").child("row_sub-jp")
+    scene.input_with(mut st, .Activate { id: row_jp }, draw_profiles_page, profiles_page_update)
+    assert st.slice.active_id == "sub-jp"
+
+    // Toggle updating state via header button.
+    let upd_btn = ui.key("profiles_root").child("profiles_header").child("btn_mark_updating")
+    scene.input_with(mut st, .Activate { id: upd_btn }, draw_profiles_page, profiles_page_update)
+    assert st.slice.updating
+
+    // Delete second profile row via its action button.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_profiles_page)
+    let del_local = ui.key("profiles_root").child("profiles_list").child("row_local-dev").child("actions").child("btn_del")
+    scene.input_with(mut st, .Activate { id: del_local }, draw_profiles_page, profiles_page_update)
+    assert st.slice.items.len() == 1u64
+    assert st.slice.items[0].id == "sub-jp"
+}
+
+test "ui.Scene opens and closes QR and editor panels" {
+    let st = sample_profiles_page_state()
+    let scene = ui.Scene.open<ProfilesPageUiMsg>(128, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_profiles_page)
+
+    // Open QR entry panel.
+    let qr_btn = ui.key("profiles_root").child("profiles_list").child("row_sub-jp").child("actions").child("btn_qr")
+    scene.input_with(mut st, .Activate { id: qr_btn }, draw_profiles_page, profiles_page_update)
+    assert st.qr_profile_id == .Some("sub-jp")
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_profiles_page)
+    let close_qr_btn = ui.key("profiles_root").child("qr_panel").child("btn_close_qr")
+    scene.input_with(mut st, .Activate { id: close_qr_btn }, draw_profiles_page, profiles_page_update)
+    assert st.qr_profile_id == .None
+
+    // Open Editor entry panel.
+    let edit_btn = ui.key("profiles_root").child("profiles_list").child("row_local-dev").child("actions").child("btn_edit")
+    scene.input_with(mut st, .Activate { id: edit_btn }, draw_profiles_page, profiles_page_update)
+    assert st.editor_profile_id == .Some("local-dev")
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_profiles_page)
+    let close_ed_btn = ui.key("profiles_root").child("editor_panel").child("btn_close_editor")
+    scene.input_with(mut st, .Activate { id: close_ed_btn }, draw_profiles_page, profiles_page_update)
+    assert st.editor_profile_id == .None
+}

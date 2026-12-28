@@ -1,0 +1,307 @@
+namespace daili_webdav_backup
+
+// Formal bounded model-checking proofs using official Blood `pkg/verify`.
+// Exhaustively explores reachable backup URL/filename validation & sync states
+// via `verify.spec.explore` and checks invariants with `verify.property`.
+
+@derive(Copy, Eq, Show)
+pub enum WebDavModelAct {
+    SelectUrlValidHttps
+    SelectUrlLoopback
+    SelectUrlEmptyHost
+    SelectUrlBadScheme
+    SelectFileValid
+    SelectFileTraversal
+    SelectFileSlash
+    SelectFileBackslash
+    TogglePassword
+    CycleKeep
+    BeginUpload
+    CompleteUpload
+    PruneRemote
+    ResetSync
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct WebDavModelState {
+    pub url_tag: u64
+    pub file_tag: u64
+    pub has_password: bool
+    pub keep: u64
+    pub remote_count: u64
+    pub sync_phase: u64
+}
+
+priv fn tag_to_url(tag: u64) -> str {
+    if tag == 0u64 {
+        "https://dav.example.com/dav"
+    } else if tag == 1u64 {
+        "http://127.0.0.1:8080/dav/"
+    } else if tag == 2u64 {
+        "https://"
+    } else {
+        "ftp://dav.example.com"
+    }
+}
+
+priv fn tag_to_filename(tag: u64) -> str {
+    if tag == 0u64 {
+        "daili-1700000000.zip"
+    } else if tag == 1u64 {
+        "../evil.zip"
+    } else if tag == 2u64 {
+        "dir/evil.zip"
+    } else {
+        "dir\\evil.zip"
+    }
+}
+
+priv fn state_to_config(s: WebDavModelState) -> WebDavConfig {
+    WebDavConfig {
+        url: tag_to_url(s.url_tag),
+        username: "alice",
+        has_password: s.has_password,
+        retention_count: s.keep,
+    }
+}
+
+priv fn resolve_tag(url: str) -> str {
+    try {
+        let _ = webdav_resolve_loopback(url)?
+        "ok"
+    } catch {
+        WebDavError.TlsUnavailable => "tls",
+        WebDavError.UnsupportedScheme => "scheme",
+        WebDavError.UnsupportedHost => "host",
+        _ => "other",
+    }
+}
+
+priv fn join_ok(base_url: str, filename: str) -> bool {
+    try {
+        let _ = webdav_join_url(base_url, filename)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WebDavBackupModel {}
+
+impl verify.Model<WebDavModelState, WebDavModelAct> for WebDavBackupModel {
+    fn init(_m: Self, mut out: Vec<WebDavModelState>) {
+        out.push(WebDavModelState {
+            url_tag: 0u64,
+            file_tag: 0u64,
+            has_password: true,
+            keep: 1u64,
+            remote_count: 0u64,
+            sync_phase: 0u64,
+        })
+        out.push(WebDavModelState {
+            url_tag: 2u64,
+            file_tag: 1u64,
+            has_password: false,
+            keep: 0u64,
+            remote_count: 2u64,
+            sync_phase: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: WebDavModelState, mut out: Vec<WebDavModelAct>) {
+        out.push(.SelectUrlValidHttps)
+        out.push(.SelectUrlLoopback)
+        out.push(.SelectUrlEmptyHost)
+        out.push(.SelectUrlBadScheme)
+        out.push(.SelectFileValid)
+        out.push(.SelectFileTraversal)
+        out.push(.SelectFileSlash)
+        out.push(.SelectFileBackslash)
+        out.push(.TogglePassword)
+        out.push(.CycleKeep)
+        out.push(.BeginUpload)
+        out.push(.CompleteUpload)
+        out.push(.PruneRemote)
+        out.push(.ResetSync)
+    }
+
+    fn step(_m: Self, s: WebDavModelState, a: WebDavModelAct) -> Option<WebDavModelState> {
+        match a {
+            .SelectUrlValidHttps => .Some(WebDavModelState { url_tag: 0u64, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectUrlLoopback => .Some(WebDavModelState { url_tag: 1u64, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectUrlEmptyHost => .Some(WebDavModelState { url_tag: 2u64, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectUrlBadScheme => .Some(WebDavModelState { url_tag: 3u64, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectFileValid => .Some(WebDavModelState { url_tag: s.url_tag, file_tag: 0u64, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectFileTraversal => .Some(WebDavModelState { url_tag: s.url_tag, file_tag: 1u64, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectFileSlash => .Some(WebDavModelState { url_tag: s.url_tag, file_tag: 2u64, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .SelectFileBackslash => .Some(WebDavModelState { url_tag: s.url_tag, file_tag: 3u64, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .TogglePassword => .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: !s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+            .CycleKeep => {
+                let next_keep = if s.keep >= 2u64 { 0u64 } else { s.keep + 1u64 }
+                .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: s.has_password, keep: next_keep, remote_count: s.remote_count, sync_phase: 0u64 })
+            }
+            .BeginUpload => {
+                let cfg = state_to_config(s)
+                let fname = tag_to_filename(s.file_tag)
+                if is_config_ready(cfg) && is_valid_backup_filename(fname) {
+                    .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 1u64 })
+                } else {
+                    .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 3u64 })
+                }
+            }
+            .CompleteUpload => {
+                if s.sync_phase != 1u64 {
+                    .None
+                } else {
+                    let next_count = if s.remote_count >= 3u64 { 3u64 } else { s.remote_count + 1u64 }
+                    .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: next_count, sync_phase: 2u64 })
+                }
+            }
+            .PruneRemote => {
+                let prune = plan_prune_count(s.remote_count, s.keep)
+                let next_count = s.remote_count - prune
+                .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: next_count, sync_phase: s.sync_phase })
+            }
+            .ResetSync => .Some(WebDavModelState { url_tag: s.url_tag, file_tag: s.file_tag, has_password: s.has_password, keep: s.keep, remote_count: s.remote_count, sync_phase: 0u64 }),
+        }
+    }
+
+    fn check(_m: Self, s: WebDavModelState, mut broken: Vec<verify.FailureId>) {
+        let url = tag_to_url(s.url_tag)
+        let fname = tag_to_filename(s.file_tag)
+        let cfg = state_to_config(s)
+
+        if s.sync_phase == 1u64 || s.sync_phase == 2u64 {
+            if !is_config_ready(cfg) {
+                broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("unready_sync_active")))
+            }
+            if !is_valid_webdav_url(url.clone()) {
+                broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("invalid_url_active")))
+            }
+            if !is_valid_backup_filename(fname.clone()) {
+                broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("invalid_filename_active")))
+            }
+            if !join_ok(url.clone(), fname.clone()) {
+                broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("join_failed_when_active")))
+            }
+        }
+
+        if (s.url_tag == 2u64 || s.url_tag == 3u64) && is_valid_webdav_url(url.clone()) {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("bad_url_accepted")))
+        }
+        if s.file_tag >= 1u64 && is_valid_backup_filename(fname.clone()) {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("bad_filename_accepted")))
+        }
+        if s.url_tag == 0u64 && resolve_tag(url.clone()) != "tls" {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("https_not_tls_unavailable")))
+        }
+        if s.url_tag == 3u64 && resolve_tag(url.clone()) != "scheme" {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("bad_scheme_not_rejected")))
+        }
+
+        let prune = plan_prune_count(s.remote_count, s.keep)
+        if prune > s.remote_count {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("prune_exceeds_total")))
+        }
+        if s.remote_count >= s.keep && s.remote_count - prune != s.keep {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("prune_breaks_retention")))
+        }
+        if s.remote_count < s.keep && prune != 0u64 {
+            broken.push(verify.FailureId.invariant("webdav_backup", verify.FailureKind.Custom("prune_when_below_keep")))
+        }
+    }
+}
+
+impl verify.Named<WebDavModelAct> for WebDavBackupModel {
+    fn action_name(_m: Self, a: WebDavModelAct) -> str {
+        match a {
+            .SelectUrlValidHttps => "SelectUrlValidHttps"
+            .SelectUrlLoopback => "SelectUrlLoopback"
+            .SelectUrlEmptyHost => "SelectUrlEmptyHost"
+            .SelectUrlBadScheme => "SelectUrlBadScheme"
+            .SelectFileValid => "SelectFileValid"
+            .SelectFileTraversal => "SelectFileTraversal"
+            .SelectFileSlash => "SelectFileSlash"
+            .SelectFileBackslash => "SelectFileBackslash"
+            .TogglePassword => "TogglePassword"
+            .CycleKeep => "CycleKeep"
+            .BeginUpload => "BeginUpload"
+            .CompleteUpload => "CompleteUpload"
+            .PruneRemote => "PruneRemote"
+            .ResetSync => "ResetSync"
+        }
+    }
+}
+
+test "verify: WebDavBackupModel exhaustively proves validation and sync invariants" {
+    let sp = verify.spec<WebDavBackupModel, WebDavModelState, WebDavModelAct>(WebDavBackupModel {})
+    let explored = sp.explore(.{ name: "webdav_backup_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: is_valid_backup_filename rejects traversal slashes and backslashes" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let kind = t.draw<u64>() % 5u64
+        let n = t.draw<u64>() % 100000u64
+        let bad = if kind == 0u64 {
+            "../backup-${n}.zip"
+        } else if kind == 1u64 {
+            "backup..${n}.zip"
+        } else if kind == 2u64 {
+            "sub/backup-${n}.zip"
+        } else if kind == 3u64 {
+            "sub\\backup-${n}.zip"
+        } else {
+            ".zip"
+        }
+        !is_valid_backup_filename(bad.clone()) && !join_ok("http://127.0.0.1:8080/dav", bad)
+    }
+}
+
+test "verify: is_valid_webdav_url rejects non-http schemes and empty hosts" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let kind = t.draw<u64>() % 6u64
+        let n = t.draw<u64>() % 10000u64
+        let bad = if kind == 0u64 {
+            "ftp://dav-${n}.example.com/path"
+        } else if kind == 1u64 {
+            "file:///tmp/backup-${n}.zip"
+        } else if kind == 2u64 {
+            "https://"
+        } else if kind == 3u64 {
+            "http://"
+        } else if kind == 4u64 {
+            "https:///path-${n}"
+        } else {
+            "http://:8080/dav-${n}"
+        }
+        !is_valid_webdav_url(bad.clone()) && !is_config_ready(WebDavConfig {
+            url: bad,
+            username: "alice",
+            has_password: true,
+            retention_count: 5u64,
+        })
+    }
+}
+
+test "verify: plan_prune_count preserves retention and stays bounded" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let total = t.draw<u64>() % 500u64
+        let keep = t.draw<u64>() % 500u64
+        let p = plan_prune_count(total, keep)
+        let bounded = p <= total
+        let exact = if total >= keep { total - p == keep } else { p == 0u64 }
+        bounded && exact
+    }
+}
+
+test "verify: format_backup_filename always yields a valid backup filename" {
+    verify.property(seed: 9001, trials: 200) { mut t =>
+        let pick = t.draw<u64>() % 3u64
+        let prefix = if pick == 0u64 { "daili" } else if pick == 1u64 { "snap" } else { "   " }
+        let ts = t.draw<u64>() % 1000000u64
+        let fname = format_backup_filename(prefix, ts)
+        is_valid_backup_filename(fname.clone()) && join_ok("http://127.0.0.1:8080/dav/", fname)
+    }
+}

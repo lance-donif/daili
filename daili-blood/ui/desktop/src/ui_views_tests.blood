@@ -1,0 +1,174 @@
+namespace daili_desktop
+
+// Tests for `ui_views.blood` covering pure update logic, theme switching,
+// capability gating, modal stack ESC handling, and headless `ui.Scene` rendering.
+
+test "app_update navigates across all 8 DesktopPage items and gates unavailable IPC pages" {
+    let st = initial_shell_state()
+    let pages = all_pages()
+    assert pages.len() == 8u64
+
+    let i: u64 = 0u64
+    while i < pages.len() {
+        let p = pages[i]
+        let cmds = ui.Cmds.new<AppUiMsg>()
+        let _ = app_update(mut st, .Nav { page: p }, move cmds)
+        assert st.active_page == p
+        i += 1u64
+    }
+    assert st.active_page == .Settings
+
+    let cmds2 = ui.Cmds.new<AppUiMsg>()
+    let _ = app_update(mut st, .Nav { page: .Connections }, move cmds2)
+    assert match st.request_state {
+        .Unavailable { reason } => reason.contains("connections"),
+        _ => false,
+    }
+
+    let cmds3 = ui.Cmds.new<AppUiMsg>()
+    let _ = app_update(mut st, .Nav { page: .Rules }, move cmds3)
+    assert match st.request_state {
+        .Unavailable { reason } => reason.contains("rules"),
+        _ => false,
+    }
+}
+
+test "app_update toggles theme and lightweight mode" {
+    let st = initial_shell_state()
+    assert st.theme == .System
+    assert active_ui_theme(st.theme) == ui.Theme.dark()
+
+    let _ = app_update(mut st, .ToggleTheme, ui.Cmds.new<AppUiMsg>())
+    assert st.theme == .Light
+    assert active_ui_theme(st.theme) == ui.Theme.light()
+
+    let _ = app_update(mut st, .ToggleTheme, ui.Cmds.new<AppUiMsg>())
+    assert st.theme == .Dark
+    assert active_ui_theme(st.theme) == ui.Theme.dark()
+
+    assert st.app_mode == .Normal
+    let _ = app_update(mut st, .ToggleLightweight, ui.Cmds.new<AppUiMsg>())
+    assert st.app_mode == .Lightweight
+    let _ = app_update(mut st, .ToggleLightweight, ui.Cmds.new<AppUiMsg>())
+    assert st.app_mode == .Normal
+}
+
+test "app_update handles modal open, close, and tiered escape" {
+    let st = initial_shell_state()
+    assert modal_depth(st.modal_stack.clone()) == 0u64
+
+    // Dirty profile editor pushes DiscardConfirm on first Escape.
+    let _ = app_update(mut st, .OpenModal { kind: .ProfileEditor }, ui.Cmds.new<AppUiMsg>())
+    assert modal_depth(st.modal_stack.clone()) == 1u64
+    let _ = app_update(mut st, .PressEscape, ui.Cmds.new<AppUiMsg>())
+    assert modal_depth(st.modal_stack.clone()) == 2u64
+    assert match top_modal(st.modal_stack.clone()) {
+        .Some(f) => f.kind == .DiscardConfirm,
+        .None => false,
+    }
+
+    // CloseModal pops top confirm, then CloseModal pops editor.
+    let _ = app_update(mut st, .CloseModal, ui.Cmds.new<AppUiMsg>())
+    assert modal_depth(st.modal_stack.clone()) == 1u64
+    let _ = app_update(mut st, .CloseModal, ui.Cmds.new<AppUiMsg>())
+    assert modal_depth(st.modal_stack.clone()) == 0u64
+
+    // HotkeyRecorder stops listening on first Escape, pops on second Escape.
+    let _ = app_update(mut st, .OpenModal { kind: .HotkeyRecorder }, ui.Cmds.new<AppUiMsg>())
+    assert match top_modal(st.modal_stack.clone()) {
+        .Some(f) => f.kind == .HotkeyRecorder && f.listening,
+        .None => false,
+    }
+    let _ = app_update(mut st, .PressEscape, ui.Cmds.new<AppUiMsg>())
+    assert modal_depth(st.modal_stack.clone()) == 1u64
+    assert match top_modal(st.modal_stack.clone()) {
+        .Some(f) => f.kind == .HotkeyRecorder && !f.listening,
+        .None => false,
+    }
+    let _ = app_update(mut st, .PressEscape, ui.Cmds.new<AppUiMsg>())
+    assert modal_depth(st.modal_stack.clone()) == 0u64
+}
+
+test "headless ui.Scene renders sidebar, page switching, theme toggle, and modal overlay" {
+    let st = initial_shell_state()
+    let scene = ui.Scene.open<AppUiMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_draw)
+
+    // Click Proxies nav item in the sidebar.
+    let proxies_id = ui.key("root").child("shell").child("sidebar").child("proxies")
+    scene.input_with(mut st, .Activate { id: proxies_id }, app_draw, app_update)
+    assert st.active_page == .Proxies
+
+    // Click Theme toggle button in sidebar.
+    let theme_btn = ui.key("root").child("shell").child("sidebar").child("sidebar_actions").child("btn_theme")
+    scene.input_with(mut st, .Activate { id: theme_btn }, app_draw, app_update)
+    assert st.theme == .Light
+
+    // Navigate to Profiles and step so `act_edit` is committed in the scene before clicking it.
+    let profiles_id = ui.key("root").child("shell").child("sidebar").child("profiles")
+    scene.input_with(mut st, .Activate { id: profiles_id }, app_draw, app_update)
+    assert st.active_page == .Profiles
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_draw)
+    let edit_btn = ui.key("root").child("shell").child("main").child("actions_card").child("action_buttons").child("act_edit")
+    scene.input_with(mut st, .Activate { id: edit_btn }, app_draw, app_update)
+    assert modal_depth(st.modal_stack.clone()) == 1u64
+
+    // Step once with modal open, then click Close on modal footer.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_draw)
+    let close_btn = ui.key("root").child("modal_backdrop").child("modal_card").child("modal_footer").child("modal_close")
+    scene.input_with(mut st, .Activate { id: close_btn }, app_draw, app_update)
+    assert modal_depth(st.modal_stack.clone()) == 0u64
+}
+
+test "headless ui.Scene renders AppRoot across all 8 pages, core modals, and aux modals" {
+    let st = initial_app_root_state()
+    let scene = ui.Scene.open<AppRootMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    // Render initial Home page.
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_root_draw)
+    assert st.shell.active_page == .Home
+
+    // Click through all 8 sidebar nav items and verify active_page updates.
+    let pages = all_pages()
+    let i: u64 = 0u64
+    while i < pages.len() {
+        let p = pages[i]
+        let nav_id = ui.key("root").child("shell").child("sidebar").child(page_id(p))
+        scene.input_with(mut st, .Activate { id: nav_id }, app_root_draw, app_root_update)
+        assert st.shell.active_page == p
+        let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_root_draw)
+        i += 1u64
+    }
+
+    // On Settings, open Core DnsConfig modal and close via modal_close button.
+    let dns_btn = ui.key("root").child("shell").child("main").child("settings_panel").child("settings_actions_1").child("btn_dns")
+    scene.input_with(mut st, .Activate { id: dns_btn }, app_root_draw, app_root_update)
+    assert match st.core_modals.active_modal { .Some(.DnsConfig) => true, _ => false }
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_root_draw)
+    let close_core = ui.key("root").child("modal_backdrop").child("modal_card").child("modal_footer").child("modal_close")
+    scene.input_with(mut st, .Activate { id: close_core }, app_root_draw, app_root_update)
+    assert match st.core_modals.active_modal { .None => true, _ => false }
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, app_root_draw)
+
+    // Open Aux HotkeyRecorder modal and verify tiered ESC (stop listening -> close).
+    let hk_btn = ui.key("root").child("shell").child("main").child("settings_panel").child("settings_actions_2").child("act_hotkey")
+    scene.input_with(mut st, .Activate { id: hk_btn }, app_root_draw, app_root_update)
+    assert st.aux_modals.active == .HotkeyRecorder
+    assert st.aux_modals.hotkey.listening
+    let _ = app_root_update(mut st, .PressEscape, ui.Cmds.new<AppRootMsg>())
+    assert st.aux_modals.active == .HotkeyRecorder
+    assert !st.aux_modals.hotkey.listening
+    let _ = app_root_update(mut st, .PressEscape, ui.Cmds.new<AppRootMsg>())
+    assert st.aux_modals.active == .None
+
+    // Toggle theme propagates across shell, profiles, core_modals, and aux_modals.
+    let _ = app_root_update(mut st, .ToggleTheme, ui.Cmds.new<AppRootMsg>())
+    assert st.shell.theme == .Light
+    assert st.profiles.theme == .Light
+    assert st.core_modals.theme == .Light
+    assert st.aux_modals.theme_mode == .Light
+}

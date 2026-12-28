@@ -2,7 +2,7 @@ Package {
     name: "daili_cli"
     version: "0.1.0"
     entry: "daili_cli.main"
-    caps: [.Stdio, .Env, .Fs, .Clock, .Random, .Net, .Process]
+    caps: [.Stdio, .Env, .Fs, .Clock, .Random, .Net, .Process, .Scheduler]
     windows: Windows {
         product: "daili-cli"
         description: "Daili Pure Blood CLI"
@@ -10,18 +10,18 @@ Package {
         copyright: "MIT"
     }
     deps: [
-        Dep { name: "daili_runtime", source: .Path { path: "../../core/runtime" }, caps: [.Fs, .Env, .Clock, .Stdio, .Random, .Net, .Process] },
+        Dep { name: "daili_runtime", source: .Path { path: "../../core/runtime" }, caps: [.Fs, .Env, .Clock, .Stdio, .Random, .Net, .Process, .Scheduler] },
         Dep { name: "daili_types", source: .Path { path: "../../core/types" }, caps: [] },
         Dep { name: "daili_config", source: .Path { path: "../../core/config" }, caps: [] },
         Dep { name: "daili_dns_policy", source: .Path { path: "../../core/dns-policy" }, caps: [] },
-        Dep { name: "daili_proxy_ipc", source: .Path { path: "../../core/proxy-ipc" }, caps: [] },
+        Dep { name: "daili_proxy_ipc", source: .Path { path: "../../core/proxy-ipc" }, caps: [.Net, .Random, .Clock] },
         Dep { name: "daili_enhance", source: .Path { path: "../../core/enhance" }, caps: [] },
         Dep { name: "daili_observability", source: .Path { path: "../../core/observability" }, caps: [.Fs] },
         Dep { name: "daili_backup", source: .Path { path: "../../core/backup" }, caps: [] },
         Dep { name: "daili_limiter", source: .Path { path: "../../core/limiter" }, caps: [] },
         Dep { name: "daili_i18n_v2", source: .Path { path: "../../core/i18n-v2" }, caps: [] },
         Dep { name: "daili_logging", source: .Path { path: "../../core/logging" }, caps: [.Clock, .Env, .Fs, .Stdio] },
-        Dep { name: "daili_ipc_router", source: .Path { path: "../../core/ipc-router" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] },
+        Dep { name: "daili_ipc_router", source: .Path { path: "../../core/ipc-router" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
         Dep { name: "daili_enhance_engine", source: .Path { path: "../../core/enhance-engine" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
         Dep { name: "daili_sysinfo_paths", source: .Path { path: "../../core/sysinfo-paths" }, caps: [] },
         Dep { name: "daili_core_lifecycle", source: .Path { path: "../../core/core-lifecycle" }, caps: [.Process, .Clock] },
@@ -31,10 +31,14 @@ Package {
         Dep { name: "daili_runtime_utils", source: .Path { path: "../../core/runtime-utils" }, caps: [] },
         Dep { name: "daili_media_unlock", source: .Path { path: "../../core/media-unlock" }, caps: [.Net] },
         Dep { name: "daili_config_render", source: .Path { path: "../../core/config-render" }, caps: [] },
-        Dep { name: "daili_profile", source: .Path { path: "../../core/profile" }, caps: [.Fs] },
+        Dep { name: "daili_profile", source: .Path { path: "../../core/profile" }, caps: [.Fs, .Clock, .Env, .Random, .Stdio] },
         Dep { name: "daili_proxy_view", source: .Path { path: "../../core/proxy-view" }, caps: [.Net] },
         Dep { name: "daili_runtime_bundle", source: .Path { path: "../../core/runtime-bundle" }, caps: [] },
-        Dep { name: "daili_subscription", source: .Path { path: "../../core/subscription" }, caps: [.Net] },
+        Dep { name: "daili_subscription", source: .Path { path: "../../core/subscription" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "daili_task", source: .Path { path: "../../core/task" }, caps: [.Clock] },
+        Dep { name: "daili_tls12", source: .Path { path: "../../core/tls12" }, caps: [] },
     ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
 }

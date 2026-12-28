@@ -1,0 +1,361 @@
+namespace daili_desktop
+
+// JSON-RPC 2.0 loopback client for communicating with `daili-cli ipc-serve`.
+// Hard constraints:
+//   - Only connects to `127.0.0.1` (non-loopback hosts are rejected before I/O).
+//   - Attaches a top-level `"token"` field on every request.
+//   - Explicit timeout (ms) and bounded retry limit (`max_retries <= 3`).
+//   - Structured response/error parsing via `std.json.Doc`.
+//   - Bare boolean stub responses (`"result": true` / `"result": false`) are
+//     strictly forbidden and rejected with `IpcClientError.BareBoolStub`.
+
+pub const IPC_LOOPBACK_HOST: str = "127.0.0.1"
+pub const IPC_DEFAULT_TIMEOUT_MS: u64 = 5_000u64
+pub const IPC_MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const IPC_DEFAULT_MAX_RETRIES: u64 = 1u64
+pub const IPC_HARD_MAX_RETRIES: u64 = 3u64
+pub const IPC_MAX_FRAME_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub struct IpcClientConfig {
+    pub host: str,
+    pub port: u64,
+    pub token: str,
+    pub timeout_ms: u64,
+    pub max_retries: u64,
+}
+
+@derive(Eq, Show)
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub enum IpcClientError {
+    NonLoopbackHost { host: str },
+    InvalidPort { port: u64 },
+    EmptyToken,
+    EmptyMethod,
+    InvalidTimeout { timeout_ms: u64 },
+    InvalidRetryLimit { max_retries: u64 },
+    ConnectFailed { attempts: u64 },
+    SendFailed { attempts: u64 },
+    EmptyResponse,
+    ResponseTooLarge { size: u64, limit: u64 },
+    MalformedJson,
+    InvalidEnvelope,
+    BareBoolStub,
+    RpcFailed { code: i64, message: str },
+}
+
+@derive(Eq, Show)
+pub enum IpcCallOutcome {
+    Ok { id: u64, result_json: str },
+    Err { err: IpcClientError },
+}
+
+// Monotonic JSON-RPC request id allocator so concurrent calls never collide on `id: 1`.
+@derive(Copy, Eq, Show)
+pub struct RpcIdCounter {
+    pub next_id: u64,
+}
+
+pub fn new_rpc_id_counter(start_id: u64) -> RpcIdCounter {
+    let initial = if start_id == 0u64 { 1u64 } else { start_id }
+    RpcIdCounter { next_id: initial }
+}
+
+pub fn next_rpc_id(mut counter: RpcIdCounter) -> u64 {
+    let id = if counter.next_id == 0u64 { 1u64 } else { counter.next_id }
+    counter.next_id = id + 1u64
+    id
+}
+
+pub fn default_ipc_config(port: u64, token: str) -> IpcClientConfig {
+    IpcClientConfig {
+        host: IPC_LOOPBACK_HOST.clone(),
+        port: port,
+        token: token.clone(),
+        timeout_ms: IPC_DEFAULT_TIMEOUT_MS,
+        max_retries: IPC_DEFAULT_MAX_RETRIES,
+    }
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1"
+}
+
+pub fn validate_ipc_config(cfg: IpcClientConfig) -> Option<IpcClientError> {
+    if !is_loopback_host(cfg.host.clone()) {
+        return .Some(IpcClientError.NonLoopbackHost { host: cfg.host.clone() })
+    }
+    if cfg.port == 0u64 || cfg.port > 65535u64 {
+        return .Some(IpcClientError.InvalidPort { port: cfg.port })
+    }
+    if cfg.token.trim().is_empty() {
+        return .Some(IpcClientError.EmptyToken)
+    }
+    if cfg.timeout_ms == 0u64 || cfg.timeout_ms > IPC_MAX_TIMEOUT_MS {
+        return .Some(IpcClientError.InvalidTimeout { timeout_ms: cfg.timeout_ms })
+    }
+    if cfg.max_retries > IPC_HARD_MAX_RETRIES {
+        return .Some(IpcClientError.InvalidRetryLimit { max_retries: cfg.max_retries })
+    }
+    .None
+}
+
+priv fn ipc_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn build_rpc_request_with_id(req_id: u64, method: str, token: str, params_json: str) -> str {
+    let trimmed_params = params_json.trim()
+    let params_part = if trimmed_params.is_empty() {
+        "".clone()
+    } else {
+        ",\"params\":${trimmed_params}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":${ipc_json_escape(method)},\"token\":${ipc_json_escape(token)}${params_part}}"
+}
+
+pub fn build_rpc_request(id: u64, method: str, token: str, params_json: str) -> str {
+    build_rpc_request_with_id(id, method, token, params_json)
+}
+
+priv fn find_object_field(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> {
+    node.get(key)
+}
+
+pub fn parse_rpc_response(raw_line: str) -> IpcCallOutcome {
+    if raw_line.len() > IPC_MAX_FRAME_BYTES {
+        return .Err { err: .ResponseTooLarge { size: raw_line.len(), limit: IPC_MAX_FRAME_BYTES } }
+    }
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return .Err { err: .EmptyResponse }
+    }
+    let doc = std.json.Doc.parse(trimmed.clone()) catch {
+        std.json.Bad { .. } => return .Err { err: .MalformedJson },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err { err: .InvalidEnvelope }
+    }
+    match find_object_field(root.clone(), "jsonrpc") {
+        .Some(ver) => {
+            match ver.as_str() {
+                .Some(vs) => {
+                    if vs != "2.0" {
+                        return .Err { err: .InvalidEnvelope }
+                    }
+                }
+                .None => return .Err { err: .InvalidEnvelope },
+            }
+        }
+        .None => return .Err { err: .InvalidEnvelope },
+    }
+    let req_id: u64 = match find_object_field(root.clone(), "id") {
+        .Some(id_node) => id_node.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    match find_object_field(root.clone(), "error") {
+        .Some(err_node) => {
+            if !err_node.is_object() {
+                return .Err { err: .InvalidEnvelope }
+            }
+            let code: i64 = match find_object_field(err_node.clone(), "code") {
+                .Some(c_node) => match c_node.as_i64() {
+                    .Some(c) => c,
+                    .None => return .Err { err: .InvalidEnvelope },
+                },
+                .None => return .Err { err: .InvalidEnvelope },
+            }
+            let msg: str = match find_object_field(err_node, "message") {
+                .Some(m_node) => m_node.as_str() ?? "rpc error",
+                .None => "rpc error",
+            }
+            return .Err { err: .RpcFailed { code: code, message: msg.clone() } }
+        }
+        .None => {},
+    }
+    match find_object_field(root, "result") {
+        .Some(res_node) => {
+            // Strictly forbid bare boolean stub responses (`true` / `false`).
+            if res_node.is_bool() {
+                return .Err { err: .BareBoolStub }
+            }
+            .Ok { id: req_id, result_json: trimmed.clone() }
+        }
+        .None => .Err { err: .InvalidEnvelope },
+    }
+}
+
+pub fn ipc_call(
+    cfg: IpcClientConfig,
+    id: u64,
+    method: str,
+    params_json: str,
+) -> IpcCallOutcome needs { std.sys.Net } {
+    if validate_ipc_config(cfg.clone()) is .Some(v_err) {
+        return .Err { err: v_err }
+    }
+    if method.trim().is_empty() {
+        return .Err { err: .EmptyMethod }
+    }
+    let req_line = "${build_rpc_request(id, method, cfg.token.clone(), params_json)}\n"
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, cfg.port.to_u16())
+    let timeout_ns: u64 = cfg.timeout_ms * 1_000_000u64
+    let timeout = std.sys.poll_timespec(.Some(timeout_ns))
+    let max_attempts: u64 = cfg.max_retries + 1u64
+
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        attempt += 1u64
+        let conn = std.sys.Net.connect(addr, timeout) catch {
+            std.sys.IoError { .. } => {
+                if attempt >= max_attempts {
+                    return .Err { err: .ConnectFailed { attempts: attempt } }
+                }
+                continue
+            },
+        }
+        let sent_ok = true
+        std.sys.Net.send(conn, req_line.clone()) catch {
+            std.sys.IoError { .. } => {
+                sent_ok = false
+            },
+        }
+        if !sent_ok {
+            std.sys.Net.close_quiet(conn)
+            if attempt >= max_attempts {
+                return .Err { err: .SendFailed { attempts: attempt } }
+            }
+            continue
+        }
+        let acc = std.bytes.Bytes.new()
+        let have_line = false
+        let reads: u64 = 0u64
+        while !have_line && reads < 2048u64 {
+            let got = std.sys.Net.recv_upto(conn, mut acc, IPC_MAX_FRAME_BYTES) catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0u64 {
+                have_line = true
+            } else {
+                let text = acc.to_str() catch { std.Malformed { .. } => "" }
+                let hit: Option<u64> = try { .Some(text.find("\n")?) } catch { NotFound => .None }
+                if hit is .Some(_) {
+                    have_line = true
+                }
+            }
+            reads += 1u64
+        }
+        std.sys.Net.close_quiet(conn)
+        let text = acc.to_str() catch { std.Malformed { .. } => "" }
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            return parse_rpc_response(trimmed)
+        }
+        if attempt >= max_attempts {
+            return .Err { err: .EmptyResponse }
+        }
+    }
+    .Err { err: .ConnectFailed { attempts: max_attempts } }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests & Property-Based Tests (PBT)
+
+test "ipc client config rejects non-loopback hosts and invalid bounds" {
+    let ok_cfg = default_ipc_config(17890u64, "tok-123")
+    assert validate_ipc_config(ok_cfg.clone()) is .None
+
+    let bad_host = IpcClientConfig {
+        host: "0.0.0.0",
+        port: 17890u64,
+        token: "tok-123",
+        timeout_ms: 5000u64,
+        max_retries: 1u64,
+    }
+    assert validate_ipc_config(bad_host) is .Some(.NonLoopbackHost { .. })
+
+    let bad_host2 = IpcClientConfig {
+        host: "localhost",
+        port: 17890u64,
+        token: "tok-123",
+        timeout_ms: 5000u64,
+        max_retries: 1u64,
+    }
+    assert validate_ipc_config(bad_host2) is .Some(.NonLoopbackHost { .. })
+
+    let bad_port = default_ipc_config(0u64, "tok-123")
+    assert validate_ipc_config(bad_port) is .Some(.InvalidPort { .. })
+
+    let bad_tok = default_ipc_config(17890u64, "   ")
+    assert validate_ipc_config(bad_tok) is .Some(.EmptyToken)
+
+    let bad_retries = IpcClientConfig {
+        host: "127.0.0.1",
+        port: 17890u64,
+        token: "tok-123",
+        timeout_ms: 5000u64,
+        max_retries: 4u64,
+    }
+    assert validate_ipc_config(bad_retries) is .Some(.InvalidRetryLimit { .. })
+}
+
+test "ipc request builder attaches top-level token and jsonrpc 2.0" {
+    let req = build_rpc_request(7u64, "get_verge_config", "secret-tok", "")
+    assert req.contains("\"jsonrpc\":\"2.0\"")
+    assert req.contains("\"id\":7")
+    assert req.contains("\"method\":\"get_verge_config\"")
+    assert req.contains("\"token\":\"secret-tok\"")
+    assert !req.contains("\"params\"")
+
+    let with_params = build_rpc_request(8u64, "patch_clash_mode", "tok-8", "{\"mode\":\"global\"}")
+    assert with_params.contains("\"params\":{\"mode\":\"global\"}")
+    assert with_params.contains("\"token\":\"tok-8\"")
+}
+
+test "ipc response parser rejects bare boolean stubs and parses structured errors" {
+    let stub_true = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}")
+    assert stub_true is .Err { err: .BareBoolStub }
+
+    let stub_false = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":false}")
+    assert stub_false is .Err { err: .BareBoolStub }
+
+    let err_resp = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+    assert err_resp is .Err { err: .RpcFailed { code: -32601i64, .. } }
+
+    let ok_obj = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"language\":\"zh\"}}")
+    assert ok_obj is .Ok { id: 3u64, .. }
+
+    let ok_str = parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":\"pong\"}")
+    assert ok_str is .Ok { id: 4u64, .. }
+
+    let bad_json = parse_rpc_response("not valid json")
+    assert bad_json is .Err { err: .MalformedJson }
+}
+
+test "pbt validate_ipc_config never allows retries above hard limit" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let port = random.pick(65535u64) + 1u64
+    let timeout_ms = random.pick(IPC_MAX_TIMEOUT_MS) + 1u64
+    let retries = random.pick(10u64)
+    let cfg = IpcClientConfig {
+        host: IPC_LOOPBACK_HOST.clone(),
+        port: port,
+        token: "pbt-token",
+        timeout_ms: timeout_ms,
+        max_retries: retries,
+    }
+    let res = validate_ipc_config(cfg)
+    if retries <= IPC_HARD_MAX_RETRIES {
+        assert res is .None
+    } else {
+        assert res is .Some(.InvalidRetryLimit { .. })
+    }
+}

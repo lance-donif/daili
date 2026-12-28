@@ -1,0 +1,339 @@
+namespace daili_subscription
+
+// Formal bounded model-checking proofs and property-based checks using official Blood `pkg/verify`.
+// Exhaustively explores reachable SubscriptionModelState transitions via `verify.spec.explore`
+// and verifies quota, expiry, URL normalization, and redaction invariants.
+
+@derive(Copy, Eq, Show)
+pub enum SubscriptionModelAct {
+    AddUpload
+    AddDownload
+    SetQuotaLimited
+    SetQuotaExpanded
+    AdvanceClock
+    ResetUsage
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct SubscriptionModelState {
+    pub upload_units: u64
+    pub download_units: u64
+    pub total_units: u64
+    pub expire_tag: u64
+    pub now_tag: u64
+}
+
+fn units_to_bytes(u: u64) -> u64 {
+    if u == 0u64 {
+        0u64
+    } else if u == 1u64 {
+        50u64
+    } else {
+        100u64
+    }
+}
+
+fn total_units_to_bytes(u: u64) -> u64 {
+    if u == 0u64 {
+        0u64
+    } else if u == 1u64 {
+        100u64
+    } else {
+        150u64
+    }
+}
+
+fn expire_tag_to_unix(tag: u64) -> u64 {
+    if tag == 0u64 {
+        0u64
+    } else {
+        1000u64
+    }
+}
+
+fn now_tag_to_unix(tag: u64) -> u64 {
+    if tag == 0u64 {
+        999u64
+    } else {
+        1000u64
+    }
+}
+
+fn model_to_info(s: SubscriptionModelState) -> SubscriptionInfo {
+    SubscriptionInfo {
+        upload: units_to_bytes(s.upload_units),
+        download: units_to_bytes(s.download_units),
+        total: total_units_to_bytes(s.total_units),
+        expire: expire_tag_to_unix(s.expire_tag),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SubscriptionQuotaModel {}
+
+impl verify.Model<SubscriptionModelState, SubscriptionModelAct> for SubscriptionQuotaModel {
+    fn init(_m: Self, mut out: Vec<SubscriptionModelState>) {
+        out.push(SubscriptionModelState {
+            upload_units: 0u64,
+            download_units: 0u64,
+            total_units: 0u64,
+            expire_tag: 0u64,
+            now_tag: 0u64,
+        })
+        out.push(SubscriptionModelState {
+            upload_units: 0u64,
+            download_units: 0u64,
+            total_units: 0u64,
+            expire_tag: 1u64,
+            now_tag: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: SubscriptionModelState, mut out: Vec<SubscriptionModelAct>) {
+        out.push(.AddUpload)
+        out.push(.AddDownload)
+        out.push(.SetQuotaLimited)
+        out.push(.SetQuotaExpanded)
+        out.push(.AdvanceClock)
+        out.push(.ResetUsage)
+    }
+
+    fn step(_m: Self, s: SubscriptionModelState, a: SubscriptionModelAct) -> Option<SubscriptionModelState> {
+        match a {
+            .AddUpload => {
+                if s.upload_units >= 2u64 {
+                    .None
+                } else {
+                    .Some(SubscriptionModelState {
+                        upload_units: s.upload_units + 1u64,
+                        download_units: s.download_units,
+                        total_units: s.total_units,
+                        expire_tag: s.expire_tag,
+                        now_tag: s.now_tag,
+                    })
+                }
+            }
+            .AddDownload => {
+                if s.download_units >= 2u64 {
+                    .None
+                } else {
+                    .Some(SubscriptionModelState {
+                        upload_units: s.upload_units,
+                        download_units: s.download_units + 1u64,
+                        total_units: s.total_units,
+                        expire_tag: s.expire_tag,
+                        now_tag: s.now_tag,
+                    })
+                }
+            }
+            .SetQuotaLimited => {
+                if s.total_units == 1u64 {
+                    .None
+                } else {
+                    .Some(SubscriptionModelState {
+                        upload_units: s.upload_units,
+                        download_units: s.download_units,
+                        total_units: 1u64,
+                        expire_tag: s.expire_tag,
+                        now_tag: s.now_tag,
+                    })
+                }
+            }
+            .SetQuotaExpanded => {
+                if s.total_units == 2u64 {
+                    .None
+                } else {
+                    .Some(SubscriptionModelState {
+                        upload_units: s.upload_units,
+                        download_units: s.download_units,
+                        total_units: 2u64,
+                        expire_tag: s.expire_tag,
+                        now_tag: s.now_tag,
+                    })
+                }
+            }
+            .AdvanceClock => {
+                if s.now_tag >= 1u64 {
+                    .None
+                } else {
+                    .Some(SubscriptionModelState {
+                        upload_units: s.upload_units,
+                        download_units: s.download_units,
+                        total_units: s.total_units,
+                        expire_tag: s.expire_tag,
+                        now_tag: s.now_tag + 1u64,
+                    })
+                }
+            }
+            .ResetUsage => {
+                if s.upload_units == 0u64 && s.download_units == 0u64 {
+                    .None
+                } else {
+                    .Some(SubscriptionModelState {
+                        upload_units: 0u64,
+                        download_units: 0u64,
+                        total_units: s.total_units,
+                        expire_tag: s.expire_tag,
+                        now_tag: s.now_tag,
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SubscriptionModelState, mut broken: Vec<verify.FailureId>) {
+        let info = model_to_info(s)
+        let now = now_tag_to_unix(s.now_tag)
+        let used = used_bytes(info)
+        let rem = remaining_bytes(info)
+        let pct = usage_percent(info)
+
+        if used < info.upload || used < info.download {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("used_below_component")))
+        }
+        if pct > 100u64 {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("usage_percent_overflow")))
+        }
+        if rem > info.total {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("remaining_exceeds_total")))
+        }
+        if info.total == 0u64 && (pct != 0u64 || rem != 0u64) {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("unlimited_nonzero_percent_or_rem")))
+        }
+        if info.total > 0u64 && used <= info.total && used + rem != info.total {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("quota_conservation_violated")))
+        }
+        if info.total > 0u64 && used >= info.total && (rem != 0u64 || pct != 100u64) {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("exhausted_quota_not_saturated")))
+        }
+        if info.expire == 0u64 && is_expired(info, now) {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("zero_expire_sentinel_violated")))
+        }
+        if is_expired(info, now) && !is_expired(info, now + 1u64) {
+            broken.push(verify.FailureId.invariant("subscription", verify.FailureKind.Custom("expiry_not_monotonic")))
+        }
+    }
+}
+
+impl verify.Named<SubscriptionModelAct> for SubscriptionQuotaModel {
+    fn action_name(_m: Self, a: SubscriptionModelAct) -> str {
+        match a {
+            .AddUpload => "AddUpload"
+            .AddDownload => "AddDownload"
+            .SetQuotaLimited => "SetQuotaLimited"
+            .SetQuotaExpanded => "SetQuotaExpanded"
+            .AdvanceClock => "AdvanceClock"
+            .ResetUsage => "ResetUsage"
+        }
+    }
+}
+
+test "verify: SubscriptionQuotaModel exhaustively proves quota and expiry invariants" {
+    let sp = verify.spec<SubscriptionQuotaModel, SubscriptionModelState, SubscriptionModelAct>(SubscriptionQuotaModel {})
+    let explored = sp.explore(.{ name: "subscription_quota_expiry_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: used_bytes remaining_bytes and usage_percent satisfy bounds and conservation" {
+    verify.property(seed: 1337, trials: 300) { mut t =>
+        let max_u64: u64 = 18446744073709551615u64
+        let upload = t.draw<u64>()
+        let download = t.draw<u64>()
+        let total = t.draw<u64>()
+        let info = SubscriptionInfo {
+            upload: upload,
+            download: download,
+            total: total,
+            expire: 0u64,
+        }
+        let used = used_bytes(info)
+        let rem = remaining_bytes(info)
+        let pct = usage_percent(info)
+
+        let dominates = used >= info.upload && used >= info.download
+        let saturates = if info.upload <= max_u64 - info.download {
+            used == info.upload + info.download
+        } else {
+            used == max_u64
+        }
+        let pct_bounded = pct <= 100u64
+        let rem_bounded = rem <= info.total
+        let conservation = if info.total == 0u64 {
+            pct == 0u64 && rem == 0u64
+        } else if used <= info.total {
+            used + rem == info.total
+        } else {
+            rem == 0u64 && pct == 100u64
+        }
+        dominates && saturates && pct_bounded && rem_bounded && conservation
+    }
+}
+
+test "verify: is_expired honors zero sentinel and is monotonic" {
+    verify.property(seed: 2025, trials: 300) { mut t =>
+        let max_u64: u64 = 18446744073709551615u64
+        let expire = t.draw<u64>()
+        let t1 = t.draw<u64>()
+        let delta = t.draw<u64>() % 1000000u64
+        let t2 = if t1 > max_u64 - delta { max_u64 } else { t1 + delta }
+        let info = SubscriptionInfo {
+            upload: 0u64,
+            download: 0u64,
+            total: 0u64,
+            expire: expire,
+        }
+        if expire == 0u64 {
+            !is_expired(info, t1) && !is_expired(info, t2)
+        } else if is_expired(info, t1) {
+            is_expired(info, t2)
+        } else {
+            true
+        }
+    }
+}
+
+test "verify: redact_url_query strips query secrets and is idempotent" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let pick = t.draw<u64>() % 6u64
+        let url: str = match pick {
+            0u64 => "https://example.com/sub?token=secret123"
+            1u64 => "https://example.com/sub?a=1&b=2#frag"
+            2u64 => "https://example.com/sub"
+            3u64 => "?secret=only"
+            4u64 => "https://a.test/p?k=v?extra=1"
+            _ => ""
+        }
+        let redacted = redact_url_query(url.clone())
+        let shorter_or_eq = redacted.len() <= url.len()
+        let no_query_mark = !redacted.contains("?")
+        let idempotent = redact_url_query(redacted.clone()) == redacted
+        let unchanged_without_query = if url.contains("?") {
+            true
+        } else {
+            redacted == url.clone()
+        }
+        shorter_or_eq && no_query_mark && idempotent && unchanged_without_query
+    }
+}
+
+test "verify: normalize_profile_url is idempotent and strips trailing slashes" {
+    verify.property(seed: 9001, trials: 200) { mut t =>
+        let pick = t.draw<u64>() % 5u64
+        let raw: str = match pick {
+            0u64 => "https://example.com/sub"
+            1u64 => "  https://example.com/sub/  "
+            2u64 => "https://example.com/sub///"
+            3u64 => "   ///   "
+            _ => "  https://example.com/sub/////"
+        }
+        let once = normalize_profile_url(raw.clone())
+        let twice = normalize_profile_url(once.clone())
+        let idempotent = once == twice
+        let no_trailing_slash = if once.len() > 0u64 {
+            once.byte(once.len() - 1u64) != 47u8
+        } else {
+            true
+        }
+        idempotent && no_trailing_slash
+    }
+}

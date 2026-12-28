@@ -1,0 +1,130 @@
+namespace daili_desktop
+
+// Tests for `ui_page_home.blood` covering mode switching, sysproxy/TUN toggles,
+// notice dismissal/clearing, card visibility toggles, and headless `ui.Scene` clicks.
+
+fn draw_home_for_test(home: HomeSlice, mut v: ui.View<HomePageUiMsg>) {
+    draw_home_page(home, default_ui_capabilities(), ui.Theme.dark(), ui.tokens.Theme.Dark, mut v)
+}
+
+test "home_page_update switches proxy mode between rule, global, and direct" {
+    let st = new_home_slice()
+    assert st.mode == "rule"
+
+    let _ = home_page_update(mut st, .SetModeGlobal, ui.Cmds.new<HomePageUiMsg>())
+    assert st.mode == "global"
+
+    let _ = home_page_update(mut st, .SetModeDirect, ui.Cmds.new<HomePageUiMsg>())
+    assert st.mode == "direct"
+
+    let _ = home_page_update(mut st, .SetModeRule, ui.Cmds.new<HomePageUiMsg>())
+    assert st.mode == "rule"
+}
+
+test "home_page_update toggles sysproxy, tun, and card visibility" {
+    let st = new_home_slice()
+    assert !st.sysproxy_enabled
+    assert !st.tun_enabled
+    assert st.card_show_traffic
+    assert st.card_show_ip
+    assert st.card_show_proxy
+
+    let _ = home_page_update(mut st, .ToggleSysproxy, ui.Cmds.new<HomePageUiMsg>())
+    assert st.sysproxy_enabled
+    let _ = home_page_update(mut st, .ToggleSysproxy, ui.Cmds.new<HomePageUiMsg>())
+    assert !st.sysproxy_enabled
+
+    let _ = home_page_update(mut st, .ToggleTun, ui.Cmds.new<HomePageUiMsg>())
+    assert st.tun_enabled
+
+    let _ = home_page_update(mut st, .ToggleCard { card: .Traffic }, ui.Cmds.new<HomePageUiMsg>())
+    assert !st.card_show_traffic
+    assert st.card_show_ip
+    assert st.card_show_proxy
+
+    let _ = home_page_update(mut st, .ToggleCard { card: .Ip }, ui.Cmds.new<HomePageUiMsg>())
+    assert !st.card_show_ip
+
+    let _ = home_page_update(mut st, .ToggleCard { card: .Proxy }, ui.Cmds.new<HomePageUiMsg>())
+    assert !st.card_show_proxy
+
+    let _ = home_page_update(mut st, .ToggleCard { card: .Traffic }, ui.Cmds.new<HomePageUiMsg>())
+    assert st.card_show_traffic
+}
+
+test "home_page_update dismisses individual notices and clears all notices" {
+    let st = new_home_slice()
+    let _ = apply_home_msg(mut st, .PushNotice { text: "Core restarted" })
+    let _ = apply_home_msg(mut st, .PushNotice { text: "Profile synced" })
+    let _ = apply_home_msg(mut st, .PushNotice { text: "Check DNS" })
+    assert st.notices.len() == 3u64
+
+    let _ = home_page_update(mut st, .DismissNotice { index: 1u64 }, ui.Cmds.new<HomePageUiMsg>())
+    assert st.notices.len() == 2u64
+    assert st.notices[0] == "Core restarted"
+    assert st.notices[1] == "Check DNS"
+
+    let _ = home_page_update(mut st, .ClearNotices, ui.Cmds.new<HomePageUiMsg>())
+    assert st.notices.len() == 0u64
+}
+
+test "headless ui.Scene clicks mode buttons, sysproxy, and tun switches on home page" {
+    let st = new_home_slice()
+    let scene = ui.Scene.open<HomePageUiMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_home_for_test)
+
+    let global_btn = ui.key("home_page").child("controls_card").child("mode_row").child("btn_mode_global")
+    scene.input_with(mut st, .Activate { id: global_btn }, draw_home_for_test, home_page_update)
+    assert st.mode == "global"
+
+    let direct_btn = ui.key("home_page").child("controls_card").child("mode_row").child("btn_mode_direct")
+    scene.input_with(mut st, .Activate { id: direct_btn }, draw_home_for_test, home_page_update)
+    assert st.mode == "direct"
+
+    let rule_btn = ui.key("home_page").child("controls_card").child("mode_row").child("btn_mode_rule")
+    scene.input_with(mut st, .Activate { id: rule_btn }, draw_home_for_test, home_page_update)
+    assert st.mode == "rule"
+
+    let sys_btn = ui.key("home_page").child("controls_card").child("switches_row").child("btn_sysproxy")
+    scene.input_with(mut st, .Activate { id: sys_btn }, draw_home_for_test, home_page_update)
+    assert st.sysproxy_enabled
+
+    let tun_btn = ui.key("home_page").child("controls_card").child("switches_row").child("btn_tun")
+    scene.input_with(mut st, .Activate { id: tun_btn }, draw_home_for_test, home_page_update)
+    assert st.tun_enabled
+}
+
+test "headless ui.Scene clicks notice dismiss and card visibility toggles on home page" {
+    let st = new_home_slice()
+    let _ = apply_home_msg(mut st, .PushNotice { text: "Update available" })
+    let _ = apply_home_msg(mut st, .PushNotice { text: "Backup saved" })
+
+    let scene = ui.Scene.open<HomePageUiMsg>(128, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_home_for_test)
+
+    let dismiss_0 = ui.key("home_page").child("notices_card").child("notice_0").child("btn_dismiss_0")
+    scene.input_with(mut st, .Activate { id: dismiss_0 }, draw_home_for_test, home_page_update)
+    assert st.notices.len() == 1u64
+    assert st.notices[0] == "Backup saved"
+
+    let _ = scene.step_with(st.clone(), mut sh, ui.OutlineText {}, draw_home_for_test)
+    let clear_btn = ui.key("home_page").child("notices_card").child("notices_head").child("btn_clear_notices")
+    scene.input_with(mut st, .Activate { id: clear_btn }, draw_home_for_test, home_page_update)
+    assert st.notices.len() == 0u64
+
+    let toggle_traffic = ui.key("home_page").child("controls_card").child("card_toggles_row").child("btn_toggle_traffic")
+    scene.input_with(mut st, .Activate { id: toggle_traffic }, draw_home_for_test, home_page_update)
+    assert !st.card_show_traffic
+
+    let toggle_ip = ui.key("home_page").child("controls_card").child("card_toggles_row").child("btn_toggle_ip")
+    scene.input_with(mut st, .Activate { id: toggle_ip }, draw_home_for_test, home_page_update)
+    assert !st.card_show_ip
+
+    let toggle_proxy = ui.key("home_page").child("controls_card").child("card_toggles_row").child("btn_toggle_proxy")
+    scene.input_with(mut st, .Activate { id: toggle_proxy }, draw_home_for_test, home_page_update)
+    assert !st.card_show_proxy
+}

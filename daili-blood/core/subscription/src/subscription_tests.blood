@@ -128,3 +128,41 @@ test "normalize_profile_url is idempotent and leaves no trailing slash" (seed: u
         assert once.byte(once.len() - 1) != 47
     }
 }
+
+priv fn test_random32() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(i.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "extract_https_host strips port path and query" {
+    assert extract_https_host("https://example.com/sub")? == "example.com"
+    assert extract_https_host("HTTPS://example.com:8443/sub?token=abc#frag")? == "example.com"
+    assert extract_https_host("https://user:pass@sub.example.com:443/a")? == "sub.example.com"
+}
+
+test "build_https_client_hello_record emits valid TLS 1.2 record header" {
+    let rec = build_https_client_hello_record("https://example.com/sub", test_random32())?
+    assert rec.len() >= 5u64
+    assert rec[0u64] == 0x16u8
+    assert rec[1u64] == 0x03u8
+    assert rec[2u64] == 0x03u8
+    let payload_len: u64 = (rec[3u64].to_u64() << 8u64) | rec[4u64].to_u64()
+    assert rec.len() == 5u64 + payload_len
+    assert rec[5u64] == 0x01u8
+}
+
+test "prepare_https_client_hello fails closed with TlsUnavailable" {
+    let outcome = try {
+        let rec = prepare_https_client_hello("https://example.com/sub", test_random32())?
+        if rec.len() > 0u64 { "unexpected_ok" } else { "unexpected_empty" }
+    } catch {
+        FetchError.TlsUnavailable => "tls_unavailable",
+        _ => "other_error",
+    }
+    assert outcome == "tls_unavailable"
+}

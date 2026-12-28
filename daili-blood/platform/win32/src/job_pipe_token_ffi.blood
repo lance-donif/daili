@@ -1,0 +1,586 @@
+namespace daili_platform_win32
+
+// Win32 Job Object / Named Pipe / File IO / Token / Window Metrics FFI bindings.
+// Covers the remaining 17 symbols declared in `platform/win32/package.blood`:
+//   - kernel32 Job Object (4): CreateJobObjectW, AssignProcessToJobObject,
+//     SetInformationJobObject, TerminateJobObject
+//   - kernel32 Named Pipe / File IO (9): CreateNamedPipeW, ConnectNamedPipe,
+//     DisconnectNamedPipe, ReadFile, WriteFile, CreateFileW, WaitNamedPipeW,
+//     CancelIoEx, FlushFileBuffers
+//   - advapi32 Token (2): GetTokenInformation, OpenProcessToken
+//   - user32 Window / Metrics (2): FindWindowW, GetSystemMetrics
+//
+// All OS FFI entry points guard on `if (std.os.target() is .Windows)` and
+// explicitly `fail Win32Error.UnsupportedOs` on non-Windows targets.
+
+// Handle sentinel values (handleapi.h)
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// Job Object information classes & limit flags (winnt.h)
+pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9i32
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000u32
+
+// Named Pipe open / pipe mode flags (winbase.h)
+pub const PIPE_ACCESS_DUPLEX: u32 = 0x00000003u32
+pub const PIPE_TYPE_BYTE: u32 = 0x00000000u32
+pub const PIPE_TYPE_MESSAGE: u32 = 0x00000004u32
+pub const PIPE_READMODE_BYTE: u32 = 0x00000000u32
+pub const PIPE_READMODE_MESSAGE: u32 = 0x00000002u32
+pub const PIPE_WAIT: u32 = 0x00000000u32
+pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x00000008u32
+pub const PIPE_UNLIMITED_INSTANCES: u32 = 255u32
+pub const NMPWAIT_WAIT_FOREVER: u32 = 0xFFFFFFFFu32
+pub const MAX_PIPE_NAME_BYTES: u64 = 256u64
+pub const PIPE_NAME_PREFIX: str = "\\\\.\\pipe\\"
+
+// File access / creation flags (fileapi.h / winnt.h)
+pub const GENERIC_READ: u32 = 0x80000000u32
+pub const GENERIC_WRITE: u32 = 0x40000000u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080u32
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x40000000u32
+pub const MAX_IO_BUFFER_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+
+// Pipe / IO error codes (winerror.h)
+pub const ERROR_PIPE_CONNECTED: u32 = 535u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+
+// Token access & information classes (winnt.h)
+pub const TOKEN_QUERY: u32 = 0x0008u32
+pub const TOKEN_ELEVATION_CLASS: u32 = 20u32
+pub const MAX_TOKEN_INFO_CLASS: u32 = 52u32
+
+// Common GetSystemMetrics indices (winuser.h)
+pub const SM_CXSCREEN: i32 = 0i32
+pub const SM_CYSCREEN: i32 = 1i32
+pub const SM_CMONITORS: i32 = 80i32
+pub const SM_CXVIRTUALSCREEN: i32 = 78i32
+pub const SM_CYVIRTUALSCREEN: i32 = 79i32
+pub const SM_MAX_KNOWN_INDEX: i32 = 97i32
+
+// Windows x64 LLP64 TokenElevation struct (winnt.h)
+@repr(C) @derive(Copy)
+pub struct WinTokenElevation {
+    pub token_is_elevated: u32
+}
+
+// ---------------------------------------------------------------------------
+// Pure contract validation helpers
+
+pub fn is_valid_job_handle(handle: u64) -> bool {
+    handle != 0u64 && handle != INVALID_HANDLE_VALUE
+}
+
+pub fn is_valid_io_handle(handle: u64) -> bool {
+    handle != 0u64 && handle != INVALID_HANDLE_VALUE
+}
+
+pub fn is_valid_io_buffer_len(len: u32) -> bool {
+    len > 0u32 && len <= MAX_IO_BUFFER_BYTES
+}
+
+// Named pipe paths must start with `\\.\pipe\`, stay within Win32's 256-char
+// limit, contain a non-empty suffix, and exclude NUL / trailing backslash / '/'.
+pub fn is_valid_pipe_name(name: str) -> bool {
+    let n: u64 = name.len()
+    let prefix_len: u64 = PIPE_NAME_PREFIX.len()
+    if (n <= prefix_len || n > MAX_PIPE_NAME_BYTES) {
+        return false
+    }
+    let i: u64 = 0u64
+    while (i < prefix_len) {
+        if (name.byte(i) != PIPE_NAME_PREFIX.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    // Check remaining suffix characters
+    let j: u64 = prefix_len
+    while (j < n) {
+        let b: u8 = name.byte(j)
+        if (b == 0u8 || b == 92u8 || b == 47u8) { // '\0', '\\', '/' disallowed inside pipe leaf name
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+pub fn is_valid_pipe_instances(max_instances: u32) -> bool {
+    max_instances >= 1u32 && max_instances <= PIPE_UNLIMITED_INSTANCES
+}
+
+pub fn is_valid_job_info_class(info_class: i32) -> bool {
+    info_class >= 1i32 && info_class <= 48i32
+}
+
+pub fn is_valid_token_access(desired_access: u32) -> bool {
+    desired_access != 0u32
+}
+
+pub fn is_valid_token_info_class(info_class: u32) -> bool {
+    info_class >= 1u32 && info_class <= MAX_TOKEN_INFO_CLASS
+}
+
+// Valid Win32 GetSystemMetrics index range per winuser.h (0..=97).
+pub fn is_valid_metric_index(index: i32) -> bool {
+    index >= 0i32 && index <= SM_MAX_KNOWN_INDEX
+}
+
+pub fn is_valid_find_window_query(class_name: str, window_name: str) -> bool {
+    class_name.len() > 0u64 || window_name.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Extern service bindings for the remaining 17 symbols in package.blood
+
+extern service Win32JobSys {
+    fn create_job_object_w(
+        lp_job_attributes: u64,
+        @ptr lp_name: Option<[u16]>,
+    ) -> u64 = "CreateJobObjectW"
+
+    fn assign_process_to_job_object(
+        h_job: u64,
+        h_process: u64,
+    ) -> i32 = "AssignProcessToJobObject"
+
+    fn set_information_job_object(
+        h_job: u64,
+        job_object_information_class: i32,
+        @ptr lp_job_object_information: [u8],
+        cb_job_object_information_length: u32,
+    ) -> i32 = "SetInformationJobObject"
+
+    fn terminate_job_object(
+        h_job: u64,
+        u_exit_code: u32,
+    ) -> i32 = "TerminateJobObject"
+}
+
+extern service Win32PipeIoSys {
+    fn create_named_pipe_w(
+        @ptr lp_name: [u16],
+        dw_open_mode: u32,
+        dw_pipe_mode: u32,
+        n_max_instances: u32,
+        n_out_buffer_size: u32,
+        n_in_buffer_size: u32,
+        n_default_time_out: u32,
+        lp_security_attributes: u64,
+    ) -> u64 = "CreateNamedPipeW"
+
+    fn connect_named_pipe(
+        h_named_pipe: u64,
+        lp_overlapped: u64,
+    ) -> i32 = "ConnectNamedPipe"
+
+    fn disconnect_named_pipe(
+        h_named_pipe: u64,
+    ) -> i32 = "DisconnectNamedPipe"
+
+    fn read_file(
+        h_file: u64,
+        @ptr mut lp_buffer: [u8],
+        n_number_of_bytes_to_read: u32,
+        mut lp_number_of_bytes_read: u32,
+        lp_overlapped: u64,
+    ) -> i32 = "ReadFile"
+
+    fn write_file(
+        h_file: u64,
+        @ptr lp_buffer: [u8],
+        n_number_of_bytes_to_write: u32,
+        mut lp_number_of_bytes_written: u32,
+        lp_overlapped: u64,
+    ) -> i32 = "WriteFile"
+
+    fn create_file_w(
+        @ptr lp_file_name: [u16],
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: u64,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: u64,
+    ) -> u64 = "CreateFileW"
+
+    fn wait_named_pipe_w(
+        @ptr lp_named_pipe_name: [u16],
+        n_time_out: u32,
+    ) -> i32 = "WaitNamedPipeW"
+
+    fn cancel_io_ex(
+        h_file: u64,
+        lp_overlapped: u64,
+    ) -> i32 = "CancelIoEx"
+
+    fn flush_file_buffers(
+        h_file: u64,
+    ) -> i32 = "FlushFileBuffers"
+}
+
+extern service Win32TokenExtSys {
+    fn open_process_token(
+        process_handle: u64,
+        desired_access: u32,
+        mut token_handle: u64,
+    ) -> i32 = "OpenProcessToken"
+
+    fn get_token_information(
+        token_handle: u64,
+        token_information_class: u32,
+        @ptr mut token_information: [u8],
+        token_information_length: u32,
+        mut return_length: u32,
+    ) -> i32 = "GetTokenInformation"
+}
+
+extern service Win32WindowMetricsSys {
+    fn find_window_w(
+        @ptr lp_class_name: Option<[u16]>,
+        @ptr lp_window_name: Option<[u16]>,
+    ) -> u64 = "FindWindowW"
+
+    fn get_system_metrics(n_index: i32) -> i32 = "GetSystemMetrics"
+}
+
+// ---------------------------------------------------------------------------
+// Safe Job Object wrappers (4 symbols)
+
+pub fn create_job_object(name: str) -> u64 needs { Win32JobSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let h: u64 = if (name.len() == 0u64) {
+            Win32JobSys.create_job_object_w(0u64, .None)
+        } else {
+            let name_w = encode_utf16_z(name)?
+            Win32JobSys.create_job_object_w(0u64, .Some(name_w))
+        }
+        if (!is_valid_job_handle(h)) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        h
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn assign_process_to_job(job_handle: u64, process_handle: u64) needs { Win32JobSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_job_handle(job_handle) || !is_valid_io_handle(process_handle)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32JobSys.assign_process_to_job_object(job_handle, process_handle)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn set_job_object_info(
+    job_handle: u64,
+    info_class: i32,
+    info_bytes: [u8],
+) needs { Win32JobSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_job_handle(job_handle) || !is_valid_job_info_class(info_class)) {
+            fail Win32Error.InvalidName
+        }
+        let info_len = info_bytes.len().to_u32()
+        if (!is_valid_io_buffer_len(info_len)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32JobSys.set_information_job_object(job_handle, info_class, info_bytes, info_len)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn terminate_job(job_handle: u64, exit_code: u32) needs { Win32JobSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_job_handle(job_handle)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32JobSys.terminate_job_object(job_handle, exit_code)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe Named Pipe & File IO wrappers (9 symbols)
+
+pub fn create_named_pipe_server(
+    pipe_name: str,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buffer_size: u32,
+    in_buffer_size: u32,
+    default_timeout_ms: u32,
+) -> u64 needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_pipe_name(pipe_name)) {
+            fail Win32Error.InvalidName
+        }
+        if (!is_valid_pipe_instances(max_instances)) {
+            fail Win32Error.InvalidName
+        }
+        if (!is_valid_io_buffer_len(out_buffer_size) || !is_valid_io_buffer_len(in_buffer_size)) {
+            fail Win32Error.InvalidName
+        }
+        let name_w = encode_utf16_z(pipe_name)?
+        let h = Win32PipeIoSys.create_named_pipe_w(
+            name_w,
+            open_mode,
+            pipe_mode,
+            max_instances,
+            out_buffer_size,
+            in_buffer_size,
+            default_timeout_ms,
+            0u64,
+        )
+        if (!is_valid_io_handle(h)) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        h
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn connect_named_pipe_sync(pipe_handle: u64) needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(pipe_handle)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32PipeIoSys.connect_named_pipe(pipe_handle, 0u64)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            // Per Microsoft Learn, ERROR_PIPE_CONNECTED means client connected between Create and Connect.
+            if (err != ERROR_PIPE_CONNECTED) {
+                fail Win32Error.MutexFailed { code: err }
+            }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn disconnect_named_pipe_handle(pipe_handle: u64) needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(pipe_handle)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32PipeIoSys.disconnect_named_pipe(pipe_handle)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn open_named_pipe_client(
+    pipe_name: str,
+    desired_access: u32,
+    timeout_ms: u32,
+) -> u64 needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_pipe_name(pipe_name)) {
+            fail Win32Error.InvalidName
+        }
+        let name_w = encode_utf16_z(pipe_name)?
+        let waited = Win32PipeIoSys.wait_named_pipe_w(name_w, timeout_ms)
+        if (waited == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        let h = Win32PipeIoSys.create_file_w(
+            name_w,
+            desired_access,
+            0u32,
+            0u64,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0u64,
+        )
+        if (!is_valid_io_handle(h)) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        h
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn read_file_bytes(handle: u64, mut buf: [u8]) -> u32 needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(handle)) {
+            fail Win32Error.InvalidName
+        }
+        let len = buf.len().to_u32()
+        if (!is_valid_io_buffer_len(len)) {
+            fail Win32Error.InvalidName
+        }
+        let bytes_read: u32 = 0u32
+        let ok = Win32PipeIoSys.read_file(handle, mut buf, len, mut bytes_read, 0u64)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        bytes_read
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn write_file_bytes(handle: u64, data: [u8]) -> u32 needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(handle)) {
+            fail Win32Error.InvalidName
+        }
+        let len = data.len().to_u32()
+        if (!is_valid_io_buffer_len(len)) {
+            fail Win32Error.InvalidName
+        }
+        let bytes_written: u32 = 0u32
+        let ok = Win32PipeIoSys.write_file(handle, data, len, mut bytes_written, 0u64)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        bytes_written
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn cancel_handle_io(handle: u64) needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(handle)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32PipeIoSys.cancel_io_ex(handle, 0u64)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            if (err != ERROR_NOT_FOUND) {
+                fail Win32Error.MutexFailed { code: err }
+            }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn flush_handle_buffers(handle: u64) needs { Win32PipeIoSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(handle)) {
+            fail Win32Error.InvalidName
+        }
+        let ok = Win32PipeIoSys.flush_file_buffers(handle)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe Token wrappers (2 symbols)
+
+pub fn open_process_token_handle(process_handle: u64, desired_access: u32) -> u64 needs { Win32TokenExtSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(process_handle) || !is_valid_token_access(desired_access)) {
+            fail Win32Error.InvalidName
+        }
+        let h_token: u64 = 0u64
+        let ok = Win32TokenExtSys.open_process_token(process_handle, desired_access, mut h_token)
+        if (ok == 0i32 || !is_valid_io_handle(h_token)) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.TokenFailed { code: err }
+        }
+        h_token
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn query_token_information(
+    token_handle: u64,
+    info_class: u32,
+    mut buf: [u8],
+) -> u32 needs { Win32TokenExtSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_io_handle(token_handle) || !is_valid_token_info_class(info_class)) {
+            fail Win32Error.InvalidName
+        }
+        let len = buf.len().to_u32()
+        if (!is_valid_io_buffer_len(len)) {
+            fail Win32Error.InvalidName
+        }
+        let return_len: u32 = 0u32
+        let ok = Win32TokenExtSys.get_token_information(token_handle, info_class, mut buf, len, mut return_len)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.TokenFailed { code: err }
+        }
+        return_len
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe Window / Metrics wrappers (2 symbols)
+
+pub fn find_top_level_window(class_name: str, window_name: str) -> u64 needs { Win32WindowMetricsSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_find_window_query(class_name, window_name)) {
+            fail Win32Error.InvalidName
+        }
+        if (class_name.len() > 0u64 && window_name.len() > 0u64) {
+            let cls_w = encode_utf16_z(class_name)?
+            let title_w = encode_utf16_z(window_name)?
+            Win32WindowMetricsSys.find_window_w(.Some(cls_w), .Some(title_w))
+        } else if (class_name.len() > 0u64) {
+            let cls_w = encode_utf16_z(class_name)?
+            Win32WindowMetricsSys.find_window_w(.Some(cls_w), .None)
+        } else {
+            let title_w = encode_utf16_z(window_name)?
+            Win32WindowMetricsSys.find_window_w(.None, .Some(title_w))
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn get_system_metric_checked(index: i32) -> i32 needs { Win32WindowMetricsSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_metric_index(index)) {
+            fail Win32Error.InvalidName
+        }
+        Win32WindowMetricsSys.get_system_metrics(index)
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}

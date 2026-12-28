@@ -1,0 +1,390 @@
+namespace daili_tls12
+
+// RFC 8439 ChaCha20-Poly1305 AEAD implementation (pure Blood, caps: []).
+// Supports TLS 1.2 cipher suites 0xCCA9 / 0xCCA8 without table lookups.
+// Uses safe wrapping u32 arithmetic via u64 and 5 x 26-bit limbs for mod 2^130 - 5.
+
+pub const CHACHA20_KEY_SIZE: u64 = 32u64
+pub const CHACHA20_NONCE_SIZE: u64 = 12u64
+pub const CHACHA20_BLOCK_SIZE: u64 = 64u64
+pub const POLY1305_KEY_SIZE: u64 = 32u64
+pub const POLY1305_TAG_SIZE: u64 = 16u64
+
+pub enum AeadError {
+    InvalidKeyLength
+    InvalidNonceLength
+    InvalidTagLength
+    AuthFailed
+}
+
+priv fn add_u32_wrap(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    let xu: u64 = x.to_u64() & 0xFFFFFFFFu64
+    let nu: u64 = n.to_u64()
+    (((xu << nu) | (xu >> (32u64 - nu))) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn read_u32_le(data: Vec<u8>, off: u64) -> u32 {
+    let b0: u64 = data[off].to_u64()
+    let b1: u64 = data[off + 1u64].to_u64() << 8u64
+    let b2: u64 = data[off + 2u64].to_u64() << 16u64
+    let b3: u64 = data[off + 3u64].to_u64() << 24u64
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    let vu: u64 = v.to_u64()
+    out.push((vu & 0xFFu64).to_u8())
+    out.push(((vu >> 8u64) & 0xFFu64).to_u8())
+    out.push(((vu >> 16u64) & 0xFFu64).to_u8())
+    out.push(((vu >> 24u64) & 0xFFu64).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+}
+
+priv fn quarter_round(mut state: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    state[a] = add_u32_wrap(state[a], state[b])
+    state[d] = rotl32(state[d] ^ state[a], 16u32)
+    state[c] = add_u32_wrap(state[c], state[d])
+    state[b] = rotl32(state[b] ^ state[c], 12u32)
+    state[a] = add_u32_wrap(state[a], state[b])
+    state[d] = rotl32(state[d] ^ state[a], 8u32)
+    state[c] = add_u32_wrap(state[c], state[d])
+    state[b] = rotl32(state[b] ^ state[c], 7u32)
+}
+
+// RFC 8439 section 2.3: 64-byte ChaCha20 keystream block (20 rounds).
+pub fn chacha20_block(key: Vec<u8>, counter: u32, nonce: Vec<u8>) -> Vec<u8> fails { AeadError } {
+    if key.len() != CHACHA20_KEY_SIZE {
+        fail AeadError.InvalidKeyLength
+    }
+    if nonce.len() != CHACHA20_NONCE_SIZE {
+        fail AeadError.InvalidNonceLength
+    }
+
+    let initial: Vec<u32> = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        read_u32_le(key.clone(), 0u64),
+        read_u32_le(key.clone(), 4u64),
+        read_u32_le(key.clone(), 8u64),
+        read_u32_le(key.clone(), 12u64),
+        read_u32_le(key.clone(), 16u64),
+        read_u32_le(key.clone(), 20u64),
+        read_u32_le(key.clone(), 24u64),
+        read_u32_le(key.clone(), 28u64),
+        counter,
+        read_u32_le(nonce.clone(), 0u64),
+        read_u32_le(nonce.clone(), 4u64),
+        read_u32_le(nonce.clone(), 8u64),
+    ]
+
+    let working: Vec<u32> = initial.clone()
+    let round: u64 = 0u64
+    while round < 10u64 {
+        quarter_round(mut working, 0u64, 4u64, 8u64, 12u64)
+        quarter_round(mut working, 1u64, 5u64, 9u64, 13u64)
+        quarter_round(mut working, 2u64, 6u64, 10u64, 14u64)
+        quarter_round(mut working, 3u64, 7u64, 11u64, 15u64)
+        quarter_round(mut working, 0u64, 5u64, 10u64, 15u64)
+        quarter_round(mut working, 1u64, 6u64, 11u64, 12u64)
+        quarter_round(mut working, 2u64, 7u64, 8u64, 13u64)
+        quarter_round(mut working, 3u64, 4u64, 9u64, 14u64)
+        round += 1u64
+    }
+
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let word: u32 = add_u32_wrap(working[i], initial[i])
+        push_u32_le(mut out, word)
+        i += 1u64
+    }
+    out
+}
+
+// RFC 8439 section 2.4: ChaCha20 XOR stream cipher.
+pub fn chacha20_xor(
+    key: Vec<u8>,
+    counter: u32,
+    nonce: Vec<u8>,
+    input: Vec<u8>
+) -> Vec<u8> fails { AeadError } {
+    if key.len() != CHACHA20_KEY_SIZE {
+        fail AeadError.InvalidKeyLength
+    }
+    if nonce.len() != CHACHA20_NONCE_SIZE {
+        fail AeadError.InvalidNonceLength
+    }
+
+    let out: Vec<u8> = []
+    let offset: u64 = 0u64
+    let block_idx: u64 = 0u64
+    while offset < input.len() {
+        let ctr: u32 = ((counter.to_u64() + block_idx) & 0xFFFFFFFFu64).to_u32()
+        let keystream: Vec<u8> = chacha20_block(key.clone(), ctr, nonce.clone())?
+        let j: u64 = 0u64
+        while j < CHACHA20_BLOCK_SIZE && (offset + j) < input.len() {
+            out.push(input[offset + j] ^ keystream[j])
+            j += 1u64
+        }
+        offset += CHACHA20_BLOCK_SIZE
+        block_idx += 1u64
+    }
+    out
+}
+
+// RFC 8439 section 2.5: Poly1305 one-time authenticator using 5 x 26-bit limbs mod 2^130 - 5.
+pub fn poly1305_mac(key32: Vec<u8>, msg: Vec<u8>) -> Vec<u8> fails { AeadError } {
+    if key32.len() != POLY1305_KEY_SIZE {
+        fail AeadError.InvalidKeyLength
+    }
+
+    let t0: u64 = read_u32_le(key32.clone(), 0u64).to_u64()
+    let t1: u64 = read_u32_le(key32.clone(), 4u64).to_u64()
+    let t2: u64 = read_u32_le(key32.clone(), 8u64).to_u64()
+    let t3: u64 = read_u32_le(key32.clone(), 12u64).to_u64()
+
+    // Clamp r per RFC 8439 section 2.5: 0x0ffffffc0ffffffc0ffffffc0fffffff.
+    let r0: u64 = t0 & 0x03FFFFFFu64
+    let r1: u64 = ((t0 >> 26u64) | (t1 << 6u64)) & 0x03FFFF03u64
+    let r2: u64 = ((t1 >> 20u64) | (t2 << 12u64)) & 0x03FFC0FFu64
+    let r3: u64 = ((t2 >> 14u64) | (t3 << 18u64)) & 0x03F03FFFu64
+    let r4: u64 = (t3 >> 8u64) & 0x000FFFFFu64
+
+    let s1: u64 = r1 * 5u64
+    let s2: u64 = r2 * 5u64
+    let s3: u64 = r3 * 5u64
+    let s4: u64 = r4 * 5u64
+
+    let h0: u64 = 0u64
+    let h1: u64 = 0u64
+    let h2: u64 = 0u64
+    let h3: u64 = 0u64
+    let h4: u64 = 0u64
+
+    let offset: u64 = 0u64
+    while offset < msg.len() {
+        let blk: Vec<u8> = []
+        let bi: u64 = 0u64
+        while bi < 17u64 {
+            blk.push(0u8)
+            bi += 1u64
+        }
+        let rem: u64 = msg.len() - offset
+        let take: u64 = if rem < 16u64 { rem } else { 16u64 }
+        let ci: u64 = 0u64
+        while ci < take {
+            blk[ci] = msg[offset + ci]
+            ci += 1u64
+        }
+        blk[take] = 1u8
+
+        let u0: u64 = read_u32_le(blk.clone(), 0u64).to_u64()
+        let u1: u64 = read_u32_le(blk.clone(), 4u64).to_u64()
+        let u2: u64 = read_u32_le(blk.clone(), 8u64).to_u64()
+        let u3: u64 = read_u32_le(blk.clone(), 12u64).to_u64()
+        let u4: u64 = blk[16u64].to_u64()
+
+        h0 += u0 & 0x03FFFFFFu64
+        h1 += ((u0 >> 26u64) | (u1 << 6u64)) & 0x03FFFFFFu64
+        h2 += ((u1 >> 20u64) | (u2 << 12u64)) & 0x03FFFFFFu64
+        h3 += ((u2 >> 14u64) | (u3 << 18u64)) & 0x03FFFFFFu64
+        h4 += (u3 >> 8u64) | (u4 << 24u64)
+
+        let d0: u64 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        let d1: u64 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        let d2: u64 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        let d3: u64 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        let d4: u64 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+        let c: u64 = d0 >> 26u64
+        h0 = d0 & 0x03FFFFFFu64
+        d1 += c
+        c = d1 >> 26u64
+        h1 = d1 & 0x03FFFFFFu64
+        d2 += c
+        c = d2 >> 26u64
+        h2 = d2 & 0x03FFFFFFu64
+        d3 += c
+        c = d3 >> 26u64
+        h3 = d3 & 0x03FFFFFFu64
+        d4 += c
+        c = d4 >> 26u64
+        h4 = d4 & 0x03FFFFFFu64
+        h0 += c * 5u64
+        c = h0 >> 26u64
+        h0 = h0 & 0x03FFFFFFu64
+        h1 += c
+
+        offset += 16u64
+    }
+
+    // Full carry propagation.
+    let fc: u64 = h1 >> 26u64
+    h1 = h1 & 0x03FFFFFFu64
+    h2 += fc
+    fc = h2 >> 26u64
+    h2 = h2 & 0x03FFFFFFu64
+    h3 += fc
+    fc = h3 >> 26u64
+    h3 = h3 & 0x03FFFFFFu64
+    h4 += fc
+    fc = h4 >> 26u64
+    h4 = h4 & 0x03FFFFFFu64
+    h0 += fc * 5u64
+    fc = h0 >> 26u64
+    h0 = h0 & 0x03FFFFFFu64
+    h1 += fc
+
+    // Constant-time conditional subtract of p = 2^130 - 5 via g = h + 5 - 2^130.
+    let g0: u64 = h0 + 5u64
+    let gc: u64 = g0 >> 26u64
+    g0 = g0 & 0x03FFFFFFu64
+    let g1: u64 = h1 + gc
+    gc = g1 >> 26u64
+    g1 = g1 & 0x03FFFFFFu64
+    let g2: u64 = h2 + gc
+    gc = g2 >> 26u64
+    g2 = g2 & 0x03FFFFFFu64
+    let g3: u64 = h3 + gc
+    gc = g3 >> 26u64
+    g3 = g3 & 0x03FFFFFFu64
+    let g4_raw: u64 = h4 + gc
+    let ge: u64 = g4_raw >> 26u64
+    let g4: u64 = g4_raw & 0x03FFFFFFu64
+    let keep: u64 = 1u64 - ge
+
+    h0 = h0 * keep + g0 * ge
+    h1 = h1 * keep + g1 * ge
+    h2 = h2 * keep + g2 * ge
+    h3 = h3 * keep + g3 * ge
+    h4 = h4 * keep + g4 * ge
+
+    // Convert 5 x 26-bit limbs to 4 x 32-bit little-endian words mod 2^128.
+    let f0: u64 = (h0 | (h1 << 26u64)) & 0xFFFFFFFFu64
+    let f1: u64 = ((h1 >> 6u64) | (h2 << 20u64)) & 0xFFFFFFFFu64
+    let f2: u64 = ((h2 >> 12u64) | (h3 << 14u64)) & 0xFFFFFFFFu64
+    let f3: u64 = ((h3 >> 18u64) | (h4 << 8u64)) & 0xFFFFFFFFu64
+
+    // Add s = key32[16..32] mod 2^128.
+    let sum0: u64 = f0 + read_u32_le(key32.clone(), 16u64).to_u64()
+    let sc: u64 = sum0 >> 32u64
+    let w0: u32 = (sum0 & 0xFFFFFFFFu64).to_u32()
+
+    let sum1: u64 = f1 + read_u32_le(key32.clone(), 20u64).to_u64() + sc
+    sc = sum1 >> 32u64
+    let w1: u32 = (sum1 & 0xFFFFFFFFu64).to_u32()
+
+    let sum2: u64 = f2 + read_u32_le(key32.clone(), 24u64).to_u64() + sc
+    sc = sum2 >> 32u64
+    let w2: u32 = (sum2 & 0xFFFFFFFFu64).to_u32()
+
+    let sum3: u64 = f3 + read_u32_le(key32, 28u64).to_u64() + sc
+    let w3: u32 = (sum3 & 0xFFFFFFFFu64).to_u32()
+
+    let tag: Vec<u8> = []
+    push_u32_le(mut tag, w0)
+    push_u32_le(mut tag, w1)
+    push_u32_le(mut tag, w2)
+    push_u32_le(mut tag, w3)
+    tag
+}
+
+priv fn push_padded16(mut out: Vec<u8>, data: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i += 1u64
+    }
+    let rem: u64 = data.len() % 16u64
+    if rem != 0u64 {
+        let pad: u64 = 16u64 - rem
+        let p: u64 = 0u64
+        while p < pad {
+            out.push(0u8)
+            p += 1u64
+        }
+    }
+}
+
+priv fn poly1305_key_gen(key32: Vec<u8>, nonce12: Vec<u8>) -> Vec<u8> fails { AeadError } {
+    let block0: Vec<u8> = chacha20_block(key32, 0u32, nonce12)?
+    let otk: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < POLY1305_KEY_SIZE {
+        otk.push(block0[i])
+        i += 1u64
+    }
+    otk
+}
+
+priv fn build_mac_data(aad: Vec<u8>, ciphertext: Vec<u8>) -> Vec<u8> {
+    let aad_len: u64 = aad.len()
+    let ct_len: u64 = ciphertext.len()
+    let mac_data: Vec<u8> = []
+    push_padded16(mut mac_data, aad)
+    push_padded16(mut mac_data, ciphertext)
+    push_u64_le(mut mac_data, aad_len)
+    push_u64_le(mut mac_data, ct_len)
+    mac_data
+}
+
+// RFC 8439 section 2.8: AEAD_CHACHA20_POLY1305 authenticated encryption.
+pub fn aead_chacha20_poly1305_seal(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    plaintext: Vec<u8>
+) -> (Vec<u8>, Vec<u8>) fails { AeadError } {
+    if key32.len() != CHACHA20_KEY_SIZE {
+        fail AeadError.InvalidKeyLength
+    }
+    if nonce12.len() != CHACHA20_NONCE_SIZE {
+        fail AeadError.InvalidNonceLength
+    }
+
+    let otk: Vec<u8> = poly1305_key_gen(key32.clone(), nonce12.clone())?
+    let ciphertext: Vec<u8> = chacha20_xor(key32, 1u32, nonce12, plaintext)?
+    let mac_data: Vec<u8> = build_mac_data(aad, ciphertext.clone())
+    let tag16: Vec<u8> = poly1305_mac(otk, mac_data)?
+    (ciphertext, tag16)
+}
+
+// RFC 8439 section 2.8: AEAD_CHACHA20_POLY1305 authenticated decryption (verify-then-decrypt).
+pub fn aead_chacha20_poly1305_open(
+    key32: Vec<u8>,
+    nonce12: Vec<u8>,
+    aad: Vec<u8>,
+    ciphertext: Vec<u8>,
+    tag16: Vec<u8>
+) -> Vec<u8> fails { AeadError } {
+    if key32.len() != CHACHA20_KEY_SIZE {
+        fail AeadError.InvalidKeyLength
+    }
+    if nonce12.len() != CHACHA20_NONCE_SIZE {
+        fail AeadError.InvalidNonceLength
+    }
+    if tag16.len() != POLY1305_TAG_SIZE {
+        fail AeadError.InvalidTagLength
+    }
+
+    let otk: Vec<u8> = poly1305_key_gen(key32.clone(), nonce12.clone())?
+    let mac_data: Vec<u8> = build_mac_data(aad, ciphertext.clone())
+    let expected_tag: Vec<u8> = poly1305_mac(otk, mac_data)?
+    if !ct_eq(expected_tag, tag16) {
+        fail AeadError.AuthFailed
+    }
+    chacha20_xor(key32, 1u32, nonce12, ciphertext)?
+}

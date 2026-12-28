@@ -1,0 +1,713 @@
+namespace daili_tls12
+
+// Pure Blood NIST P-256 (secp256r1) 256-bit modular arithmetic and ECDSA-SHA256 verification.
+// Uses 8 x 32-bit little-endian limbs (Vec<u32> of length 8), FIPS 186-4 Solinas reduction mod p,
+// Jacobian coordinates for curve arithmetic, and Fermat's little theorem for modular inversion.
+// All invalid inputs fail-closed with EcdsaError.
+
+pub const P256_PUBKEY_UNCOMPRESSED_SIZE: u64 = 65u64
+pub const P256_SCALAR_SIZE: u64 = 32u64
+pub const P256_DIGEST_SIZE: u64 = 32u64
+
+pub enum EcdsaError {
+    InvalidPublicKey
+    InvalidSignature
+    InvalidHashLength
+    VerificationFailed
+}
+
+// ---------- NIST P-256 Domain Constants (8 x 32-bit LE limbs) ----------
+
+priv fn p256_p() -> Vec<u32> {
+    [
+        0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32,
+        0x00000000u32, 0x00000000u32, 0x00000001u32, 0xFFFFFFFFu32,
+    ]
+}
+
+priv fn p256_p_minus_2() -> Vec<u32> {
+    [
+        0xFFFFFFFDu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32,
+        0x00000000u32, 0x00000000u32, 0x00000001u32, 0xFFFFFFFFu32,
+    ]
+}
+
+priv fn p256_b() -> Vec<u32> {
+    [
+        0x27D2604Bu32, 0x3BCE3C3Eu32, 0xCC53B0F6u32, 0x651D06B0u32,
+        0x769886BCu32, 0xB3EBBD55u32, 0xAA3A93E7u32, 0x5AC635D8u32,
+    ]
+}
+
+priv fn p256_n() -> Vec<u32> {
+    [
+        0xFC632551u32, 0xF3B9CAC2u32, 0xA7179E84u32, 0xBCE6FAADu32,
+        0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32, 0xFFFFFFFFu32,
+    ]
+}
+
+priv fn p256_n_minus_2() -> Vec<u32> {
+    [
+        0xFC63254Fu32, 0xF3B9CAC2u32, 0xA7179E84u32, 0xBCE6FAADu32,
+        0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32, 0xFFFFFFFFu32,
+    ]
+}
+
+pub fn p256_gx() -> Vec<u32> {
+    [
+        0xD898C296u32, 0xF4A13945u32, 0x2DEB33A0u32, 0x77037D81u32,
+        0x63A440F2u32, 0xF8BCE6E5u32, 0xE12C4247u32, 0x6B17D1F2u32,
+    ]
+}
+
+pub fn p256_gy() -> Vec<u32> {
+    [
+        0x37BF51F5u32, 0xCBB64068u32, 0x6B315ECEu32, 0x2BCE3357u32,
+        0x7C0F9E16u32, 0x8EE7EB4Au32, 0xFE1A7F9Bu32, 0x4FE342E2u32,
+    ]
+}
+
+// ---------- Fixed-width u256 Helpers (8 x 32-bit LE limbs) ----------
+
+pub fn u256_zero() -> Vec<u32> {
+    [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn u256_one() -> Vec<u32> {
+    [1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+}
+
+priv fn u256_read_u32_be(data: Vec<u8>, off: u64) -> u32 {
+    let b0: u64 = data[off].to_u64() << 24u64
+    let b1: u64 = data[off + 1u64].to_u64() << 16u64
+    let b2: u64 = data[off + 2u64].to_u64() << 8u64
+    let b3: u64 = data[off + 3u64].to_u64()
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+pub fn u256_from_be_slice(data: Vec<u8>, off: u64) -> Vec<u32> {
+    [
+        u256_read_u32_be(data.clone(), off + 28u64),
+        u256_read_u32_be(data.clone(), off + 24u64),
+        u256_read_u32_be(data.clone(), off + 20u64),
+        u256_read_u32_be(data.clone(), off + 16u64),
+        u256_read_u32_be(data.clone(), off + 12u64),
+        u256_read_u32_be(data.clone(), off + 8u64),
+        u256_read_u32_be(data.clone(), off + 4u64),
+        u256_read_u32_be(data, off),
+    ]
+}
+
+pub fn u256_to_be_bytes(a: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let limb_idx: u64 = 7u64 - i
+        let v: u64 = a[limb_idx].to_u64()
+        out.push(((v >> 24u64) & 0xFFu64).to_u8())
+        out.push(((v >> 16u64) & 0xFFu64).to_u8())
+        out.push(((v >> 8u64) & 0xFFu64).to_u8())
+        out.push((v & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+pub fn u256_is_zero(a: Vec<u32>) -> bool {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        acc = acc | a[i].to_u64()
+        i += 1u64
+    }
+    acc == 0u64
+}
+
+pub fn u256_eq(a: Vec<u32>, b: Vec<u32>) -> bool {
+    let diff: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        diff = diff | (a[i].to_u64() ^ b[i].to_u64())
+        i += 1u64
+    }
+    diff == 0u64
+}
+
+// Returns 0 if a < b, 1 if a == b, 2 if a > b.
+pub fn u256_cmp(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let idx: u64 = 7u64 - i
+        let av: u64 = a[idx].to_u64()
+        let bv: u64 = b[idx].to_u64()
+        if av < bv {
+            return 0u64
+        }
+        if av > bv {
+            return 2u64
+        }
+        i += 1u64
+    }
+    1u64
+}
+
+priv fn u256_add_raw(a: Vec<u32>, b: Vec<u32>) -> (Vec<u32>, u64) {
+    let out: Vec<u32> = []
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let s: u64 = a[i].to_u64() + b[i].to_u64() + carry
+        out.push((s & 0xFFFFFFFFu64).to_u32())
+        carry = s >> 32u64
+        i += 1u64
+    }
+    (out, carry)
+}
+
+priv fn u256_sub_raw(a: Vec<u32>, b: Vec<u32>) -> (Vec<u32>, u64) {
+    let out: Vec<u32> = []
+    let borrow: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let av: u64 = a[i].to_u64()
+        let bv: u64 = b[i].to_u64() + borrow
+        if av >= bv {
+            out.push(((av - bv) & 0xFFFFFFFFu64).to_u32())
+            borrow = 0u64
+        } else {
+            out.push((((av + 0x100000000u64) - bv) & 0xFFFFFFFFu64).to_u32())
+            borrow = 1u64
+        }
+        i += 1u64
+    }
+    (out, borrow)
+}
+
+// Schoolbook 8x8 -> 16 limbs (512-bit product in LE order).
+priv fn u256_mul_wide(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let t: Vec<u32> = []
+    let z: u64 = 0u64
+    while z < 16u64 {
+        t.push(0u32)
+        z += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let carry: u64 = 0u64
+        let ai: u64 = a[i].to_u64()
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let idx: u64 = i + j
+            let cur: u64 = t[idx].to_u64() + ai * b[j].to_u64() + carry
+            t[idx] = (cur & 0xFFFFFFFFu64).to_u32()
+            carry = cur >> 32u64
+            j += 1u64
+        }
+        t[i + 8u64] = (carry & 0xFFFFFFFFu64).to_u32()
+        i += 1u64
+    }
+    t
+}
+
+priv fn u256_get_bit(a: Vec<u32>, bit_idx: u64) -> bool {
+    let limb_idx: u64 = bit_idx >> 5u64
+    let shift: u64 = bit_idx & 31u64
+    ((a[limb_idx].to_u64() >> shift) & 1u64) == 1u64
+}
+
+// ---------- Field Arithmetic mod p ----------
+
+// Reduces any 256-bit value < 2^256 to [0, p-1] (safe since 2^256 - p < p).
+priv fn p256_reduce_once_p(a: Vec<u32>) -> Vec<u32> {
+    let p: Vec<u32> = p256_p()
+    if u256_cmp(a.clone(), p.clone()) != 0u64 {
+        let sub: (Vec<u32>, u64) = u256_sub_raw(a, p)
+        sub.0
+    } else {
+        a
+    }
+}
+
+pub fn p256_add_mod_p(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let sum: (Vec<u32>, u64) = u256_add_raw(a, b)
+    let p: Vec<u32> = p256_p()
+    if sum.1 != 0u64 || u256_cmp(sum.0.clone(), p.clone()) != 0u64 {
+        let sub: (Vec<u32>, u64) = u256_sub_raw(sum.0, p)
+        sub.0
+    } else {
+        sum.0
+    }
+}
+
+pub fn p256_sub_mod_p(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let diff: (Vec<u32>, u64) = u256_sub_raw(a, b)
+    if diff.1 != 0u64 {
+        let add: (Vec<u32>, u64) = u256_add_raw(diff.0, p256_p())
+        add.0
+    } else {
+        diff.0
+    }
+}
+
+// FIPS 186-4 D.2.3 Solinas reduction of a 512-bit integer (16 x 32-bit LE limbs) mod p.
+// Uses unsigned 64-bit limb accumulators with a +5*p bias to eliminate intermediate Vec allocations.
+priv fn p256_solinas_reduce_p(c: Vec<u32>) -> Vec<u32> {
+    let p: Vec<u32> = p256_p()
+    let c0: u64 = c[0u64].to_u64()
+    let c1: u64 = c[1u64].to_u64()
+    let c2: u64 = c[2u64].to_u64()
+    let c3: u64 = c[3u64].to_u64()
+    let c4: u64 = c[4u64].to_u64()
+    let c5: u64 = c[5u64].to_u64()
+    let c6: u64 = c[6u64].to_u64()
+    let c7: u64 = c[7u64].to_u64()
+    let c8: u64 = c[8u64].to_u64()
+    let c9: u64 = c[9u64].to_u64()
+    let c10: u64 = c[10u64].to_u64()
+    let c11: u64 = c[11u64].to_u64()
+    let c12: u64 = c[12u64].to_u64()
+    let c13: u64 = c[13u64].to_u64()
+    let c14: u64 = c[14u64].to_u64()
+    let c15: u64 = c[15u64].to_u64()
+
+    let pos: Vec<u64> = [
+        c0 + c8 + c9,
+        c1 + c9 + c10,
+        c2 + c10 + c11,
+        c3 + 2u64 * c11 + 2u64 * c12 + c13,
+        c4 + 2u64 * c12 + 2u64 * c13 + c14,
+        c5 + 2u64 * c13 + 2u64 * c14 + c15,
+        c6 + 2u64 * c14 + 2u64 * c15 + c14 + c13,
+        c7 + 2u64 * c15 + c15 + c8,
+    ]
+    let neg: Vec<u64> = [
+        c11 + c12 + c13 + c14,
+        c12 + c13 + c14 + c15,
+        c13 + c14 + c15,
+        c8 + c9 + c15,
+        c9 + c10,
+        c10 + c11,
+        c8 + c9,
+        c10 + c11 + c12 + c13,
+    ]
+
+    let pc: u64 = 0u64
+    let nc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let pv: u64 = pos[i] + pc
+        pos[i] = pv & 0xFFFFFFFFu64
+        pc = pv >> 32u64
+        let nv: u64 = neg[i] + nc
+        neg[i] = nv & 0xFFFFFFFFu64
+        nc = nv >> 32u64
+        i += 1u64
+    }
+
+    let p5_carry: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let v: u64 = pos[j] + 5u64 * p[j].to_u64() + p5_carry
+        pos[j] = v & 0xFFFFFFFFu64
+        p5_carry = v >> 32u64
+        j += 1u64
+    }
+    pc += p5_carry
+
+    let out: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let borrow: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let av: u64 = pos[k]
+        let bv: u64 = neg[k] + borrow
+        if av >= bv {
+            out[k] = (av - bv).to_u32()
+            borrow = 0u64
+        } else {
+            out[k] = ((av + 0x100000000u64) - bv).to_u32()
+            borrow = 1u64
+        }
+        k += 1u64
+    }
+    let top: u64 = pc - nc - borrow
+
+    let done: bool = false
+    while !done {
+        let ge: bool = top > 0u64
+        if !ge {
+            ge = u256_cmp(out.clone(), p.clone()) != 0u64
+        }
+        if !ge {
+            done = true
+        } else {
+            let b: u64 = 0u64
+            let m: u64 = 0u64
+            while m < 8u64 {
+                let av: u64 = out[m].to_u64()
+                let bv: u64 = p[m].to_u64() + b
+                if av >= bv {
+                    out[m] = (av - bv).to_u32()
+                    b = 0u64
+                } else {
+                    out[m] = ((av + 0x100000000u64) - bv).to_u32()
+                    b = 1u64
+                }
+                m += 1u64
+            }
+            top -= b
+        }
+    }
+    out
+}
+
+pub fn p256_mul_mod_p(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let prod: Vec<u32> = u256_mul_wide(a, b)
+    p256_solinas_reduce_p(prod)
+}
+
+priv fn p256_sqr_mod_p(a: Vec<u32>) -> Vec<u32> {
+    p256_mul_mod_p(a.clone(), a)
+}
+
+// Modular inversion via Fermat's little theorem: a^(p-2) mod p.
+pub fn p256_inv_mod_p(a: Vec<u32>) -> Vec<u32> {
+    let exp: Vec<u32> = p256_p_minus_2()
+    let res: Vec<u32> = u256_one()
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let bit_idx: u64 = 255u64 - i
+        res = p256_sqr_mod_p(res)
+        if u256_get_bit(exp.clone(), bit_idx) {
+            res = p256_mul_mod_p(res, a.clone())
+        }
+        i += 1u64
+    }
+    res
+}
+
+// ---------- Scalar Arithmetic mod n ----------
+
+priv fn p256_reduce_once_n(a: Vec<u32>) -> Vec<u32> {
+    let n: Vec<u32> = p256_n()
+    if u256_cmp(a.clone(), n.clone()) != 0u64 {
+        let sub: (Vec<u32>, u64) = u256_sub_raw(a, n)
+        sub.0
+    } else {
+        a
+    }
+}
+
+priv fn p256_add_mod_n_in_place(mut acc: Vec<u32>, b: Vec<u32>, n: Vec<u32>) {
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let s: u64 = acc[i].to_u64() + b[i].to_u64() + carry
+        acc[i] = (s & 0xFFFFFFFFu64).to_u32()
+        carry = s >> 32u64
+        i += 1u64
+    }
+    let ge: bool = carry != 0u64
+    if !ge {
+        let j: u64 = 0u64
+        let decided: bool = false
+        while j < 8u64 && !decided {
+            let idx: u64 = 7u64 - j
+            let av: u64 = acc[idx].to_u64()
+            let nv: u64 = n[idx].to_u64()
+            if av < nv {
+                decided = true
+                ge = false
+            } else if av > nv {
+                decided = true
+                ge = true
+            }
+            j += 1u64
+        }
+        if !decided {
+            ge = true
+        }
+    }
+    if ge {
+        let borrow: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let av: u64 = acc[k].to_u64()
+            let nv: u64 = n[k].to_u64() + borrow
+            if av >= nv {
+                acc[k] = (av - nv).to_u32()
+                borrow = 0u64
+            } else {
+                acc[k] = ((av + 0x100000000u64) - nv).to_u32()
+                borrow = 1u64
+            }
+            k += 1u64
+        }
+    }
+}
+
+pub fn p256_add_mod_n(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = a.clone()
+    let n: Vec<u32> = p256_n()
+    p256_add_mod_n_in_place(mut out, b, n)
+    out
+}
+
+pub fn p256_sub_mod_n(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let diff: (Vec<u32>, u64) = u256_sub_raw(a, b)
+    if diff.1 != 0u64 {
+        let add: (Vec<u32>, u64) = u256_add_raw(diff.0, p256_n())
+        add.0
+    } else {
+        diff.0
+    }
+}
+
+// Double-and-add scalar multiplication mod n using in-place accumulation (low allocation).
+pub fn p256_mul_mod_n(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let n: Vec<u32> = p256_n()
+    let ar: Vec<u32> = p256_reduce_once_n(a)
+    let br: Vec<u32> = p256_reduce_once_n(b)
+    let res: Vec<u32> = u256_zero()
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let bit_idx: u64 = 255u64 - i
+        p256_add_mod_n_in_place(mut res, res.clone(), n.clone())
+        if u256_get_bit(br.clone(), bit_idx) {
+            p256_add_mod_n_in_place(mut res, ar.clone(), n.clone())
+        }
+        i += 1u64
+    }
+    res
+}
+
+// Modular inversion via Fermat's little theorem: a^(n-2) mod n.
+pub fn p256_inv_mod_n(a: Vec<u32>) -> Vec<u32> {
+    let exp: Vec<u32> = p256_n_minus_2()
+    let res: Vec<u32> = u256_one()
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let bit_idx: u64 = 255u64 - i
+        res = p256_mul_mod_n(res.clone(), res)
+        if u256_get_bit(exp.clone(), bit_idx) {
+            res = p256_mul_mod_n(res, a.clone())
+        }
+        i += 1u64
+    }
+    res
+}
+
+// ---------- Curve Arithmetic (Jacobian coordinates: (X, Y, Z), Z == 0 is infinity) ----------
+
+priv fn p256_jac_inf() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    (u256_zero(), u256_one(), u256_zero())
+}
+
+// EFD dbl-2001-b for short Weierstrass curve with a = -3.
+priv fn p256_jac_double(pt: (Vec<u32>, Vec<u32>, Vec<u32>)) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let x1: Vec<u32> = pt.0.clone()
+    let y1: Vec<u32> = pt.1.clone()
+    let z1: Vec<u32> = pt.2.clone()
+    if u256_is_zero(z1.clone()) || u256_is_zero(y1.clone()) {
+        return p256_jac_inf()
+    }
+
+    let delta: Vec<u32> = p256_sqr_mod_p(z1.clone())
+    let gamma: Vec<u32> = p256_sqr_mod_p(y1.clone())
+    let beta: Vec<u32> = p256_mul_mod_p(x1.clone(), gamma.clone())
+
+    // alpha = 3 * (x1 - delta) * (x1 + delta)
+    let xmd: Vec<u32> = p256_sub_mod_p(x1.clone(), delta.clone())
+    let xpd: Vec<u32> = p256_add_mod_p(x1, delta.clone())
+    let alpha1: Vec<u32> = p256_mul_mod_p(xmd, xpd)
+    let alpha2: Vec<u32> = p256_add_mod_p(alpha1.clone(), alpha1.clone())
+    let alpha: Vec<u32> = p256_add_mod_p(alpha2, alpha1)
+
+    // 4*beta, 8*beta
+    let beta2: Vec<u32> = p256_add_mod_p(beta.clone(), beta)
+    let beta4: Vec<u32> = p256_add_mod_p(beta2.clone(), beta2)
+    let beta8: Vec<u32> = p256_add_mod_p(beta4.clone(), beta4.clone())
+
+    // x3 = alpha^2 - 8*beta
+    let x3: Vec<u32> = p256_sub_mod_p(p256_sqr_mod_p(alpha.clone()), beta8)
+
+    // z3 = (y1 + z1)^2 - gamma - delta
+    let ypz: Vec<u32> = p256_add_mod_p(y1, z1)
+    let z3: Vec<u32> = p256_sub_mod_p(p256_sub_mod_p(p256_sqr_mod_p(ypz), gamma.clone()), delta)
+
+    // y3 = alpha * (4*beta - x3) - 8 * gamma^2
+    let gamma2: Vec<u32> = p256_sqr_mod_p(gamma)
+    let g2_2: Vec<u32> = p256_add_mod_p(gamma2.clone(), gamma2)
+    let g2_4: Vec<u32> = p256_add_mod_p(g2_2.clone(), g2_2)
+    let g2_8: Vec<u32> = p256_add_mod_p(g2_4.clone(), g2_4)
+    let y3: Vec<u32> = p256_sub_mod_p(p256_mul_mod_p(alpha, p256_sub_mod_p(beta4, x3.clone())), g2_8)
+
+    (x3, y3, z3)
+}
+
+// EFD add-2007-bl Jacobian point addition.
+priv fn p256_jac_add(
+    p1: (Vec<u32>, Vec<u32>, Vec<u32>),
+    p2: (Vec<u32>, Vec<u32>, Vec<u32>)
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let x1: Vec<u32> = p1.0.clone()
+    let y1: Vec<u32> = p1.1.clone()
+    let z1: Vec<u32> = p1.2.clone()
+    let x2: Vec<u32> = p2.0.clone()
+    let y2: Vec<u32> = p2.1.clone()
+    let z2: Vec<u32> = p2.2.clone()
+
+    if u256_is_zero(z1.clone()) {
+        return (x2, y2, z2)
+    }
+    if u256_is_zero(z2.clone()) {
+        return (x1, y1, z1)
+    }
+
+    let z1z1: Vec<u32> = p256_sqr_mod_p(z1.clone())
+    let z2z2: Vec<u32> = p256_sqr_mod_p(z2.clone())
+    let u1: Vec<u32> = p256_mul_mod_p(x1.clone(), z2z2.clone())
+    let u2: Vec<u32> = p256_mul_mod_p(x2, z1z1.clone())
+
+    let s1: Vec<u32> = p256_mul_mod_p(p256_mul_mod_p(y1.clone(), z2.clone()), z2z2.clone())
+    let s2: Vec<u32> = p256_mul_mod_p(p256_mul_mod_p(y2, z1.clone()), z1z1.clone())
+
+    if u256_eq(u1.clone(), u2.clone()) {
+        if u256_eq(s1.clone(), s2.clone()) {
+            return p256_jac_double((x1, y1, z1))
+        } else {
+            return p256_jac_inf()
+        }
+    }
+
+    let h: Vec<u32> = p256_sub_mod_p(u2, u1.clone())
+    let h2: Vec<u32> = p256_add_mod_p(h.clone(), h.clone())
+    let i_val: Vec<u32> = p256_sqr_mod_p(h2)
+    let j: Vec<u32> = p256_mul_mod_p(h.clone(), i_val.clone())
+    let diff_s: Vec<u32> = p256_sub_mod_p(s2, s1.clone())
+    let r: Vec<u32> = p256_add_mod_p(diff_s.clone(), diff_s)
+    let v: Vec<u32> = p256_mul_mod_p(u1, i_val)
+
+    let x3: Vec<u32> = p256_sub_mod_p(
+        p256_sub_mod_p(p256_sqr_mod_p(r.clone()), j.clone()),
+        p256_add_mod_p(v.clone(), v.clone())
+    )
+    let s1j: Vec<u32> = p256_mul_mod_p(s1, j)
+    let y3: Vec<u32> = p256_sub_mod_p(
+        p256_mul_mod_p(r, p256_sub_mod_p(v, x3.clone())),
+        p256_add_mod_p(s1j.clone(), s1j)
+    )
+    let zpz: Vec<u32> = p256_add_mod_p(z1, z2)
+    let z3: Vec<u32> = p256_mul_mod_p(
+        p256_sub_mod_p(p256_sub_mod_p(p256_sqr_mod_p(zpz), z1z1), z2z2),
+        h
+    )
+    (x3, y3, z3)
+}
+
+pub fn p256_scalar_mul(k: Vec<u32>, px: Vec<u32>, py: Vec<u32>) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let acc: (Vec<u32>, Vec<u32>, Vec<u32>) = p256_jac_inf()
+    let base: (Vec<u32>, Vec<u32>, Vec<u32>) = (px.clone(), py.clone(), u256_one())
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let bit_idx: u64 = 255u64 - i
+        acc = p256_jac_double(acc)
+        if u256_get_bit(k.clone(), bit_idx) {
+            acc = p256_jac_add(acc, (base.0.clone(), base.1.clone(), base.2.clone()))
+        }
+        i += 1u64
+    }
+    acc
+}
+
+pub fn p256_jac_to_affine(pt: (Vec<u32>, Vec<u32>, Vec<u32>)) -> (Vec<u32>, Vec<u32>, bool) {
+    if u256_is_zero(pt.2.clone()) {
+        return (u256_zero(), u256_zero(), false)
+    }
+    let z_inv: Vec<u32> = p256_inv_mod_p(pt.2.clone())
+    let z_inv2: Vec<u32> = p256_sqr_mod_p(z_inv.clone())
+    let z_inv3: Vec<u32> = p256_mul_mod_p(z_inv2.clone(), z_inv)
+    (p256_mul_mod_p(pt.0.clone(), z_inv2), p256_mul_mod_p(pt.1.clone(), z_inv3), true)
+}
+
+// ---------- Public Key & ECDSA-SHA256 Verification ----------
+
+// Verifies uncompressed SEC1 point format (0x04 || X || Y), range [0, p-1],
+// and curve equation Y^2 == X^3 - 3X + b (mod p).
+pub fn p256_is_on_curve(pub65: Vec<u8>) -> bool {
+    if pub65.len() != P256_PUBKEY_UNCOMPRESSED_SIZE {
+        return false
+    }
+    if pub65[0u64] != 0x04u8 {
+        return false
+    }
+    let x: Vec<u32> = u256_from_be_slice(pub65.clone(), 1u64)
+    let y: Vec<u32> = u256_from_be_slice(pub65, 33u64)
+    let p: Vec<u32> = p256_p()
+    if u256_cmp(x.clone(), p.clone()) != 0u64 {
+        return false
+    }
+    if u256_cmp(y.clone(), p) != 0u64 {
+        return false
+    }
+
+    let lhs: Vec<u32> = p256_sqr_mod_p(y)
+    let x2: Vec<u32> = p256_sqr_mod_p(x.clone())
+    let x3: Vec<u32> = p256_mul_mod_p(x2, x.clone())
+    let x_times_2: Vec<u32> = p256_add_mod_p(x.clone(), x.clone())
+    let x_times_3: Vec<u32> = p256_add_mod_p(x_times_2, x)
+    let rhs: Vec<u32> = p256_add_mod_p(p256_sub_mod_p(x3, x_times_3), p256_b())
+    u256_eq(lhs, rhs)
+}
+
+// ECDSA-SHA256 verification over NIST P-256 (FIPS 186-4 / RFC 6979).
+// Fail-closed: returns true only when valid; otherwise fails with EcdsaError.
+pub fn p256_ecdsa_verify(
+    pub65: Vec<u8>,
+    digest32: Vec<u8>,
+    r32: Vec<u8>,
+    s32: Vec<u8>
+) -> bool fails { EcdsaError } {
+    if digest32.len() != P256_DIGEST_SIZE {
+        fail EcdsaError.InvalidHashLength
+    }
+    if r32.len() != P256_SCALAR_SIZE || s32.len() != P256_SCALAR_SIZE {
+        fail EcdsaError.InvalidSignature
+    }
+    if !p256_is_on_curve(pub65.clone()) {
+        fail EcdsaError.InvalidPublicKey
+    }
+
+    let r: Vec<u32> = u256_from_be_slice(r32, 0u64)
+    let s: Vec<u32> = u256_from_be_slice(s32, 0u64)
+    let n: Vec<u32> = p256_n()
+
+    // Require 1 <= r < n and 1 <= s < n.
+    if u256_is_zero(r.clone()) || u256_cmp(r.clone(), n.clone()) != 0u64 {
+        fail EcdsaError.InvalidSignature
+    }
+    if u256_is_zero(s.clone()) || u256_cmp(s.clone(), n.clone()) != 0u64 {
+        fail EcdsaError.InvalidSignature
+    }
+
+    let z: Vec<u32> = p256_reduce_once_n(u256_from_be_slice(digest32, 0u64))
+    let qx: Vec<u32> = u256_from_be_slice(pub65.clone(), 1u64)
+    let qy: Vec<u32> = u256_from_be_slice(pub65, 33u64)
+
+    let w: Vec<u32> = p256_inv_mod_n(s)
+    let u1: Vec<u32> = p256_mul_mod_n(z, w.clone())
+    let u2: Vec<u32> = p256_mul_mod_n(r.clone(), w)
+
+    let p1: (Vec<u32>, Vec<u32>, Vec<u32>) = p256_scalar_mul(u1, p256_gx(), p256_gy())
+    let p2: (Vec<u32>, Vec<u32>, Vec<u32>) = p256_scalar_mul(u2, qx, qy)
+    let sum_pt: (Vec<u32>, Vec<u32>, Vec<u32>) = p256_jac_add(p1, p2)
+    let aff: (Vec<u32>, Vec<u32>, bool) = p256_jac_to_affine(sum_pt)
+    if !aff.2 {
+        fail EcdsaError.VerificationFailed
+    }
+
+    let v: Vec<u32> = p256_reduce_once_n(aff.0)
+    if !u256_eq(v, r) {
+        fail EcdsaError.VerificationFailed
+    }
+    true
+}

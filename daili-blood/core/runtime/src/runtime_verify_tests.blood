@@ -1,0 +1,508 @@
+namespace daili_runtime
+
+// Formal bounded model-checking and property-based proofs using official Blood `pkg/verify`.
+// Covers `daili_runtime` pure functions and compositions in `service.blood` and `store.blood`:
+// - core binary allowlist enforcement (`check_core_binary_allowed`, `plan_core_launch`)
+// - runtime core lifecycle state transitions (`daili_core_lifecycle.transition_start/stop/fail`)
+// - runtime bundle manifest validation & status reporting (`runtime_bundle_status`, `daili_runtime_bundle.*`)
+// - profile YAML validation & Reply constructors (`valid_profile`, `success`, `error`)
+
+@derive(Copy, Eq, Show)
+pub enum RuntimeModelAct {
+    PlanLaunch
+    StopCore
+    FailCore
+    FallbackSidecar
+    PrepareValidBundle
+    PrepareConflictBundle
+    ClearBundle
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct RuntimeModelState {
+    pub bin_tag: u64
+    pub backend_tag: u64
+    pub health_tag: u64
+    pub bundle_tag: u64
+    pub restarts: u64
+}
+
+fn sample_checksum_hex() -> str {
+    "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF"
+}
+
+fn tag_to_binary_path(tag: u64) -> str {
+    if tag == 0u64 {
+        ""
+    } else if tag == 1u64 {
+        "/usr/local/bin/mihomo"
+    } else if tag == 2u64 {
+        "/usr/bin/verge-mihomo"
+    } else {
+        "/usr/bin/evil"
+    }
+}
+
+fn is_allowed_bin_tag(tag: u64) -> bool {
+    tag == 1u64 || tag == 2u64
+}
+
+fn backend_to_tag(b: daili_core_lifecycle.CoreBackend) -> u64 {
+    match b {
+        daili_core_lifecycle.CoreBackend.Service => 0u64
+        daili_core_lifecycle.CoreBackend.Sidecar => 1u64
+        daili_core_lifecycle.CoreBackend.Stopped => 2u64
+    }
+}
+
+fn tag_to_backend(tag: u64) -> daili_core_lifecycle.CoreBackend {
+    if tag == 0u64 {
+        daili_core_lifecycle.CoreBackend.Service
+    } else if tag == 1u64 {
+        daili_core_lifecycle.CoreBackend.Sidecar
+    } else {
+        daili_core_lifecycle.CoreBackend.Stopped
+    }
+}
+
+fn health_to_tag(h: daili_core_lifecycle.CoreHealth) -> u64 {
+    match h {
+        daili_core_lifecycle.CoreHealth.Idle => 0u64
+        daili_core_lifecycle.CoreHealth.Starting => 1u64
+        daili_core_lifecycle.CoreHealth.Running => 2u64
+        daili_core_lifecycle.CoreHealth.Degraded => 3u64
+        daili_core_lifecycle.CoreHealth.Failed => 4u64
+    }
+}
+
+fn tag_to_health(tag: u64) -> daili_core_lifecycle.CoreHealth {
+    if tag == 0u64 {
+        daili_core_lifecycle.CoreHealth.Idle
+    } else if tag == 1u64 {
+        daili_core_lifecycle.CoreHealth.Starting
+    } else if tag == 2u64 {
+        daili_core_lifecycle.CoreHealth.Running
+    } else if tag == 3u64 {
+        daili_core_lifecycle.CoreHealth.Degraded
+    } else {
+        daili_core_lifecycle.CoreHealth.Failed
+    }
+}
+
+fn tag_to_bundle(tag: u64) -> Option<daili_runtime_bundle.BundleManifest> {
+    if tag == 0u64 {
+        Option.None
+    } else if tag == 1u64 {
+        Option.Some(daili_runtime_bundle.BundleManifest {
+            id: "bundle-valid",
+            core_version: "1.19.0",
+            mode: daili_runtime_bundle.BundleMode.Rule,
+            mixed_port: 7890u64,
+            controller_port: 9090u64,
+            tun_enabled: false,
+            ipv6_enabled: false,
+            checksum_hex: sample_checksum_hex(),
+        })
+    } else {
+        Option.Some(daili_runtime_bundle.BundleManifest {
+            id: "bundle-conflict",
+            core_version: "1.19.0",
+            mode: daili_runtime_bundle.BundleMode.Rule,
+            mixed_port: 7890u64,
+            controller_port: 7890u64,
+            tun_enabled: false,
+            ipv6_enabled: false,
+            checksum_hex: sample_checksum_hex(),
+        })
+    }
+}
+
+fn model_to_services(s: RuntimeModelState) -> RuntimeServices {
+    let bin_path = tag_to_binary_path(s.bin_tag)
+    let base = default_runtime_services("/tmp/daili", bin_path.clone(), 9090u16, "secret")
+    let core_st = daili_core_lifecycle.CoreState {
+        backend: tag_to_backend(s.backend_tag),
+        health: tag_to_health(s.health_tag),
+        restart_count: s.restarts,
+        last_error: "",
+        binary_name: daili_core_lifecycle.basename_of(bin_path),
+    }
+    RuntimeServices {
+        data_dir: base.data_dir,
+        log_level: base.log_level,
+        log_max_bytes: base.log_max_bytes,
+        log_keep: base.log_keep,
+        fetch_options: base.fetch_options,
+        supervisor_policy: base.supervisor_policy,
+        probe_options: base.probe_options,
+        webdav_options: base.webdav_options,
+        bloodjs_policy: base.bloodjs_policy,
+        core_binary_path: base.core_binary_path,
+        controller_port: base.controller_port,
+        controller_secret: base.controller_secret,
+        core_state: core_st,
+        core_probe_failures: base.core_probe_failures,
+        bundle_manifest: tag_to_bundle(s.bundle_tag),
+        profile_store: base.profile_store,
+        draft: base.draft,
+        traffic_poller: base.traffic_poller,
+    }
+}
+
+fn cap_restarts(r: u64) -> u64 {
+    if r > 3u64 { 3u64 } else { r }
+}
+
+fn services_to_model(
+    bin_tag: u64,
+    st: daili_core_lifecycle.CoreState,
+    bundle_tag: u64,
+) -> RuntimeModelState {
+    RuntimeModelState {
+        bin_tag: bin_tag,
+        backend_tag: backend_to_tag(st.backend),
+        health_tag: health_to_tag(st.health),
+        bundle_tag: bundle_tag,
+        restarts: cap_restarts(st.restart_count),
+    }
+}
+
+fn plan_launch_code(svc: RuntimeServices, config_path: str) -> u64 {
+    let ok_flag: u64 = try {
+        let _plan = plan_core_launch(svc, config_path)?
+        0u64
+    } catch {
+        daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => 1u64
+        daili_core_lifecycle.CoreLaunchError.DisallowedBinary => 2u64
+        daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => 3u64
+        daili_core_lifecycle.CoreLaunchError.SpawnFailed => 4u64
+        daili_core_lifecycle.CoreLaunchError.WaitFailed => 5u64
+    }
+    ok_flag
+}
+
+fn manifest_check_code(m: daili_runtime_bundle.BundleManifest) -> u64 {
+    let code: u64 = try {
+        daili_runtime_bundle.check_manifest(m)?
+        0u64
+    } catch {
+        daili_runtime_bundle.ManifestError.EmptyId => 1u64
+        daili_runtime_bundle.ManifestError.EmptyCoreVersion => 2u64
+        daili_runtime_bundle.ManifestError.InvalidMixedPort => 3u64
+        daili_runtime_bundle.ManifestError.InvalidControllerPort => 4u64
+        daili_runtime_bundle.ManifestError.PortConflict => 5u64
+        daili_runtime_bundle.ManifestError.InvalidChecksum => 6u64
+    }
+    code
+}
+
+@derive(Copy, Eq)
+pub struct RuntimeServiceModel {}
+
+impl verify.Model<RuntimeModelState, RuntimeModelAct> for RuntimeServiceModel {
+    fn init(_m: Self, mut out: Vec<RuntimeModelState>) {
+        // Explore empty, allowed (`mihomo`, `verge-mihomo`), and disallowed (`evil`) binary paths.
+        out.push(RuntimeModelState { bin_tag: 0u64, backend_tag: 2u64, health_tag: 0u64, bundle_tag: 0u64, restarts: 0u64 })
+        out.push(RuntimeModelState { bin_tag: 1u64, backend_tag: 2u64, health_tag: 0u64, bundle_tag: 0u64, restarts: 0u64 })
+        out.push(RuntimeModelState { bin_tag: 2u64, backend_tag: 2u64, health_tag: 0u64, bundle_tag: 0u64, restarts: 0u64 })
+        out.push(RuntimeModelState { bin_tag: 3u64, backend_tag: 2u64, health_tag: 0u64, bundle_tag: 0u64, restarts: 0u64 })
+    }
+
+    fn actions(_m: Self, _s: RuntimeModelState, mut out: Vec<RuntimeModelAct>) {
+        out.push(RuntimeModelAct.PlanLaunch)
+        out.push(RuntimeModelAct.StopCore)
+        out.push(RuntimeModelAct.FailCore)
+        out.push(RuntimeModelAct.FallbackSidecar)
+        out.push(RuntimeModelAct.PrepareValidBundle)
+        out.push(RuntimeModelAct.PrepareConflictBundle)
+        out.push(RuntimeModelAct.ClearBundle)
+    }
+
+    fn step(_m: Self, s: RuntimeModelState, a: RuntimeModelAct) -> Option<RuntimeModelState> {
+        let svc = model_to_services(s)
+        match a {
+            RuntimeModelAct.PlanLaunch => {
+                let code = plan_launch_code(svc.clone(), "/tmp/daili/profile.yaml")
+                let next_core = if code == 0u64 {
+                    daili_core_lifecycle.transition_start(
+                        svc.core_state.clone(),
+                        daili_core_lifecycle.CoreBackend.Sidecar,
+                    )
+                } else {
+                    if s.restarts >= 3u64 {
+                        svc.core_state.clone()
+                    } else {
+                        daili_core_lifecycle.transition_fail(svc.core_state.clone(), "launch_rejected")
+                    }
+                }
+                Option.Some(services_to_model(s.bin_tag, next_core, s.bundle_tag))
+            }
+            RuntimeModelAct.StopCore => {
+                let next_core = daili_core_lifecycle.transition_stop(svc.core_state.clone())
+                Option.Some(services_to_model(s.bin_tag, next_core, s.bundle_tag))
+            }
+            RuntimeModelAct.FailCore => {
+                if s.restarts >= 3u64 {
+                    Option.None
+                } else {
+                    let next_core = daili_core_lifecycle.transition_fail(svc.core_state.clone(), "boom")
+                    Option.Some(services_to_model(s.bin_tag, next_core, s.bundle_tag))
+                }
+            }
+            RuntimeModelAct.FallbackSidecar => {
+                if daili_core_lifecycle.can_fallback_to_sidecar(svc.core_state.clone()) {
+                    let next_core = daili_core_lifecycle.transition_start(
+                        svc.core_state.clone(),
+                        daili_core_lifecycle.CoreBackend.Sidecar,
+                    )
+                    Option.Some(services_to_model(s.bin_tag, next_core, s.bundle_tag))
+                } else {
+                    Option.None
+                }
+            }
+            RuntimeModelAct.PrepareValidBundle => {
+                Option.Some(RuntimeModelState {
+                    bin_tag: s.bin_tag,
+                    backend_tag: s.backend_tag,
+                    health_tag: s.health_tag,
+                    bundle_tag: 1u64,
+                    restarts: s.restarts,
+                })
+            }
+            RuntimeModelAct.PrepareConflictBundle => {
+                Option.Some(RuntimeModelState {
+                    bin_tag: s.bin_tag,
+                    backend_tag: s.backend_tag,
+                    health_tag: s.health_tag,
+                    bundle_tag: 2u64,
+                    restarts: s.restarts,
+                })
+            }
+            RuntimeModelAct.ClearBundle => {
+                Option.Some(RuntimeModelState {
+                    bin_tag: s.bin_tag,
+                    backend_tag: s.backend_tag,
+                    health_tag: s.health_tag,
+                    bundle_tag: 0u64,
+                    restarts: s.restarts,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RuntimeModelState, mut broken: Vec<verify.FailureId>) {
+        let svc = model_to_services(s)
+        let allowed_expected = is_allowed_bin_tag(s.bin_tag)
+        let bin_reply = check_core_binary_allowed(svc.clone())
+        if !allowed_expected && bin_reply.ok {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("disallowed_binary_allowed")))
+        }
+        if allowed_expected && !bin_reply.ok {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("allowed_binary_rejected")))
+        }
+
+        let launch_code = plan_launch_code(svc.clone(), "/tmp/daili/profile.yaml")
+        if s.bin_tag == 0u64 && launch_code != 1u64 {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("empty_binary_wrong_error")))
+        }
+        if s.bin_tag == 3u64 && launch_code != 2u64 {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("disallowed_binary_wrong_error")))
+        }
+        if allowed_expected && launch_code != 0u64 {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("allowed_launch_rejected")))
+        }
+
+        let b = svc.core_state.backend
+        let h = svc.core_state.health
+        let is_active = h == daili_core_lifecycle.CoreHealth.Starting
+            || h == daili_core_lifecycle.CoreHealth.Running
+            || h == daili_core_lifecycle.CoreHealth.Degraded
+        if !allowed_expected && b != daili_core_lifecycle.CoreBackend.Stopped && is_active {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("disallowed_core_active")))
+        }
+        if b == daili_core_lifecycle.CoreBackend.Stopped && is_active {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("stopped_core_active")))
+        }
+
+        let bundle_reply = runtime_bundle_status(svc.clone())
+        if s.bundle_tag == 0u64 && bundle_reply.ok {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("missing_bundle_reported_ok")))
+        }
+        if s.bundle_tag != 0u64 && !bundle_reply.ok {
+            broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("present_bundle_reported_err")))
+        }
+        match svc.bundle_manifest {
+            Option.Some(m) => {
+                let valid = daili_runtime_bundle.validate_manifest(m.clone())
+                let mcode = manifest_check_code(m)
+                if s.bundle_tag == 1u64 && (!valid || mcode != 0u64) {
+                    broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("valid_bundle_rejected")))
+                }
+                if s.bundle_tag == 2u64 && (valid || mcode != 5u64) {
+                    broken.push(verify.FailureId.invariant("runtime", verify.FailureKind.Custom("conflict_bundle_accepted")))
+                }
+            }
+            Option.None => {}
+        }
+    }
+}
+
+impl verify.Named<RuntimeModelAct> for RuntimeServiceModel {
+    fn action_name(_m: Self, a: RuntimeModelAct) -> str {
+        match a {
+            RuntimeModelAct.PlanLaunch => "PlanLaunch"
+            RuntimeModelAct.StopCore => "StopCore"
+            RuntimeModelAct.FailCore => "FailCore"
+            RuntimeModelAct.FallbackSidecar => "FallbackSidecar"
+            RuntimeModelAct.PrepareValidBundle => "PrepareValidBundle"
+            RuntimeModelAct.PrepareConflictBundle => "PrepareConflictBundle"
+            RuntimeModelAct.ClearBundle => "ClearBundle"
+        }
+    }
+}
+
+test "verify: RuntimeServiceModel exhaustively proves runtime safety invariants" {
+    let sp = verify.spec<RuntimeServiceModel, RuntimeModelState, RuntimeModelAct>(RuntimeServiceModel {})
+    let explored = sp.explore(.{ name: "runtime_service_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+fn pick_binary_case(idx: u64) -> str {
+    let k = idx % 8u64
+    if k == 0u64 {
+        ""
+    } else if k == 1u64 {
+        "   "
+    } else if k == 2u64 {
+        "/usr/local/bin/mihomo"
+    } else if k == 3u64 {
+        "/usr/bin/verge-mihomo"
+    } else if k == 4u64 {
+        "/opt/verge-mihomo-alpha"
+    } else if k == 5u64 {
+        "/usr/bin/xray"
+    } else if k == 6u64 {
+        "/usr/bin/curl"
+    } else {
+        "/tmp/mihomo2"
+    }
+}
+
+test "verify: check_core_binary_allowed agrees with plan_core_launch and default_runtime_services" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let raw_idx = t.draw<u64>()
+        let bin = pick_binary_case(raw_idx)
+        let svc = default_runtime_services("/tmp/daili", bin.clone(), 9090u16, "s")
+        let init_ok = svc.core_state.backend == daili_core_lifecycle.CoreBackend.Stopped
+            && svc.core_state.health == daili_core_lifecycle.CoreHealth.Idle
+            && svc.core_state.restart_count == 0u64
+            && svc.core_probe_failures == 0u64
+            && svc.bundle_manifest.is_none()
+            && svc.draft.is_none()
+        let allowed_reply = check_core_binary_allowed(svc.clone())
+        let expected_allowed = daili_core_lifecycle.is_allowed_binary_path(bin.clone())
+        let allow_agrees = allowed_reply.ok == expected_allowed
+        let launch_code = plan_launch_code(svc, "/tmp/daili/profile.yaml")
+        let launch_agrees = if expected_allowed {
+            launch_code == 0u64
+        } else if bin.trim().is_empty() {
+            launch_code == 1u64
+        } else {
+            launch_code == 2u64
+        }
+        init_ok && allow_agrees && launch_agrees
+    }
+}
+
+test "verify: bundle manifest validation agrees with port invariants and runtime_bundle_status" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let mp_raw = t.draw<u64>()
+        let cp_raw = t.draw<u64>()
+        let present_flag = (t.draw<u64>() % 2u64) == 1u64
+        let mixed_port = mp_raw % 66000u64
+        let controller_port = cp_raw % 66000u64
+        let m = daili_runtime_bundle.BundleManifest {
+            id: "b1",
+            core_version: "1.19.0",
+            mode: daili_runtime_bundle.BundleMode.Rule,
+            mixed_port: mixed_port,
+            controller_port: controller_port,
+            tun_enabled: false,
+            ipv6_enabled: false,
+            checksum_hex: sample_checksum_hex(),
+        }
+        let valid = daili_runtime_bundle.validate_manifest(m.clone())
+        let code = manifest_check_code(m.clone())
+        let ports_ok = mixed_port >= 1u64
+            && mixed_port <= 65535u64
+            && controller_port >= 1u64
+            && controller_port <= 65535u64
+            && mixed_port != controller_port
+        let manifest_agrees = (valid == ports_ok) && ((code == 0u64) == valid)
+
+        let base = default_runtime_services("/tmp/daili", "/usr/local/bin/mihomo", 9090u16, "s")
+        let bundle_opt: Option<daili_runtime_bundle.BundleManifest> = if present_flag {
+            Option.Some(m)
+        } else {
+            Option.None
+        }
+        let svc = RuntimeServices {
+            data_dir: base.data_dir,
+            log_level: base.log_level,
+            log_max_bytes: base.log_max_bytes,
+            log_keep: base.log_keep,
+            fetch_options: base.fetch_options,
+            supervisor_policy: base.supervisor_policy,
+            probe_options: base.probe_options,
+            webdav_options: base.webdav_options,
+            bloodjs_policy: base.bloodjs_policy,
+            core_binary_path: base.core_binary_path,
+            controller_port: base.controller_port,
+            controller_secret: base.controller_secret,
+            core_state: base.core_state,
+            core_probe_failures: base.core_probe_failures,
+            bundle_manifest: bundle_opt,
+            profile_store: base.profile_store,
+            draft: base.draft,
+            traffic_poller: base.traffic_poller,
+        }
+        let status_agrees = runtime_bundle_status(svc).ok == present_flag
+        manifest_agrees && status_agrees
+    }
+}
+
+fn pick_profile_case(idx: u64) -> (str, bool) {
+    let k = idx % 8u64
+    if k == 0u64 {
+        ("mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n", true)
+    } else if k == 1u64 {
+        ("proxies: []\n", true)
+    } else if k == 2u64 {
+        ("proxy-providers: {}\nrule-providers: {}\n", true)
+    } else if k == 3u64 {
+        ("", false)
+    } else if k == 4u64 {
+        ("mode: rule\n", false)
+    } else if k == 5u64 {
+        ("- MATCH,DIRECT\n", false)
+    } else if k == 6u64 {
+        ("proxies: 123\n", false)
+    } else {
+        ("proxy-providers: []\n", false)
+    }
+}
+
+test "verify: valid_profile and Reply constructors preserve exact validity invariants" {
+    verify.property(seed: 7331, trials: 200) { mut t =>
+        let idx = t.draw<u64>()
+        let (yaml_text, expected) = pick_profile_case(idx)
+        let profile_ok = valid_profile(yaml_text.clone()) == expected
+        let ok_reply = success(yaml_text.clone())
+        let err_reply = error(yaml_text.clone())
+        let reply_ok = ok_reply.ok
+            && ok_reply.text == yaml_text
+            && !err_reply.ok
+            && err_reply.text == yaml_text
+        profile_ok && reply_ok
+    }
+}

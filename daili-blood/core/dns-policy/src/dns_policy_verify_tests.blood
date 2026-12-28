@@ -1,0 +1,277 @@
+namespace daili_dns_policy
+
+// Formal bounded model-checking and property proofs using official Blood `pkg/verify`.
+// Exhaustively explores `route_decision` across `Rule`/`Global`/`Direct` modes,
+// rule precedence, and DNS leak guards via `verify.spec.explore`.
+
+@derive(Copy, Eq, Show)
+pub enum DnsPolicyModelAct {
+    SetModeRule
+    SetModeGlobal
+    SetModeDirect
+    ToggleDnsMode
+    QueryBlocked80
+    QueryBlocked8443
+    QueryProxySuffix
+    QueryLoopback80
+    QueryLoopback8443
+    QueryPortOnly
+    QueryUnmatched
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct DnsPolicyModelState {
+    pub mode_tag: u64
+    pub dns_mode_tag: u64
+    pub host_tag: u64
+    pub port_tag: u64
+    pub decision_tag: u64
+}
+
+fn mode_to_tag(m: daili_types.ProxyMode) -> u64 {
+    match m {
+        daili_types.ProxyMode.Rule => 0u64
+        daili_types.ProxyMode.Global => 1u64
+        daili_types.ProxyMode.Direct => 2u64
+    }
+}
+
+fn tag_to_mode(t: u64) -> daili_types.ProxyMode {
+    if t == 0u64 {
+        .Rule
+    } else if t == 1u64 {
+        .Global
+    } else {
+        .Direct
+    }
+}
+
+fn dns_mode_to_tag(d: daili_types.DnsMode) -> u64 {
+    match d {
+        daili_types.DnsMode.FakeIp => 0u64
+        daili_types.DnsMode.RealIp => 1u64
+    }
+}
+
+fn tag_to_dns_mode(t: u64) -> daili_types.DnsMode {
+    if t == 0u64 {
+        .FakeIp
+    } else {
+        .RealIp
+    }
+}
+
+fn action_to_tag(a: daili_types.RuleAction) -> u64 {
+    match a {
+        daili_types.RuleAction.Direct => 0u64
+        daili_types.RuleAction.Proxy => 1u64
+        daili_types.RuleAction.Reject => 2u64
+    }
+}
+
+fn tag_to_host(t: u64) -> str {
+    if t == 0u64 {
+        "blocked.test"
+    } else if t == 1u64 {
+        "api.proxy.test"
+    } else if t == 2u64 {
+        "127.0.0.1"
+    } else if t == 3u64 {
+        "other.local"
+    } else {
+        "unknown.local"
+    }
+}
+
+fn tag_to_port(t: u64) -> u64 {
+    if t == 0u64 {
+        80u64
+    } else if t == 1u64 {
+        443u64
+    } else {
+        8443u64
+    }
+}
+
+fn eval_model_decision(mode_tag: u64, host_tag: u64, port_tag: u64) -> daili_types.RuleAction {
+    let rules = [
+        daili_types.RuleEntry { kind: .DomainExact, pattern: "blocked.test", action: .Reject },
+        daili_types.RuleEntry { kind: .DomainSuffix, pattern: "proxy.test", action: .Proxy },
+        daili_types.RuleEntry { kind: .IpPrefix, pattern: "127.0.0.", action: .Direct },
+        daili_types.RuleEntry { kind: .PortExact, pattern: "8443", action: .Proxy },
+    ]
+    route_decision(tag_to_mode(mode_tag), rules, tag_to_host(host_tag), tag_to_port(port_tag))
+}
+
+fn make_state(mode_tag: u64, dns_mode_tag: u64, host_tag: u64, port_tag: u64) -> DnsPolicyModelState {
+    let dec = eval_model_decision(mode_tag, host_tag, port_tag)
+    DnsPolicyModelState {
+        mode_tag: mode_tag,
+        dns_mode_tag: dns_mode_tag,
+        host_tag: host_tag,
+        port_tag: port_tag,
+        decision_tag: action_to_tag(dec),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DnsPolicyModel {}
+
+impl verify.Model<DnsPolicyModelState, DnsPolicyModelAct> for DnsPolicyModel {
+    fn init(_m: Self, mut out: Vec<DnsPolicyModelState>) {
+        out.push(make_state(0u64, 0u64, 4u64, 0u64))
+        out.push(make_state(1u64, 0u64, 4u64, 0u64))
+        out.push(make_state(2u64, 0u64, 4u64, 0u64))
+        out.push(make_state(0u64, 1u64, 4u64, 0u64))
+    }
+
+    fn actions(_m: Self, _s: DnsPolicyModelState, mut out: Vec<DnsPolicyModelAct>) {
+        out.push(.SetModeRule)
+        out.push(.SetModeGlobal)
+        out.push(.SetModeDirect)
+        out.push(.ToggleDnsMode)
+        out.push(.QueryBlocked80)
+        out.push(.QueryBlocked8443)
+        out.push(.QueryProxySuffix)
+        out.push(.QueryLoopback80)
+        out.push(.QueryLoopback8443)
+        out.push(.QueryPortOnly)
+        out.push(.QueryUnmatched)
+    }
+
+    fn step(_m: Self, s: DnsPolicyModelState, a: DnsPolicyModelAct) -> Option<DnsPolicyModelState> {
+        let next_dns = if s.dns_mode_tag == 0u64 { 1u64 } else { 0u64 }
+        match a {
+            .SetModeRule => .Some(make_state(0u64, s.dns_mode_tag, s.host_tag, s.port_tag)),
+            .SetModeGlobal => .Some(make_state(1u64, s.dns_mode_tag, s.host_tag, s.port_tag)),
+            .SetModeDirect => .Some(make_state(2u64, s.dns_mode_tag, s.host_tag, s.port_tag)),
+            .ToggleDnsMode => .Some(make_state(s.mode_tag, next_dns, s.host_tag, s.port_tag)),
+            .QueryBlocked80 => .Some(make_state(s.mode_tag, s.dns_mode_tag, 0u64, 0u64)),
+            .QueryBlocked8443 => .Some(make_state(s.mode_tag, s.dns_mode_tag, 0u64, 2u64)),
+            .QueryProxySuffix => .Some(make_state(s.mode_tag, s.dns_mode_tag, 1u64, 1u64)),
+            .QueryLoopback80 => .Some(make_state(s.mode_tag, s.dns_mode_tag, 2u64, 0u64)),
+            .QueryLoopback8443 => .Some(make_state(s.mode_tag, s.dns_mode_tag, 2u64, 2u64)),
+            .QueryPortOnly => .Some(make_state(s.mode_tag, s.dns_mode_tag, 3u64, 2u64)),
+            .QueryUnmatched => .Some(make_state(s.mode_tag, s.dns_mode_tag, 4u64, 0u64)),
+        }
+    }
+
+    fn check(_m: Self, s: DnsPolicyModelState, mut broken: Vec<verify.FailureId>) {
+        let mode = tag_to_mode(s.mode_tag)
+        let dns_mode = tag_to_dns_mode(s.dns_mode_tag)
+        let host = tag_to_host(s.host_tag)
+        let port = tag_to_port(s.port_tag)
+        let actual = eval_model_decision(s.mode_tag, s.host_tag, s.port_tag)
+
+        if action_to_tag(actual) != s.decision_tag {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("decision_mismatch")))
+        }
+        if mode == .Direct && actual != .Direct {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("direct_mode_violation")))
+        }
+        if mode == .Global && actual != .Proxy {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("global_mode_violation")))
+        }
+        if mode == .Rule && host == "blocked.test" && port == 8443u64 && actual != .Reject {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("exact_precedence_violation")))
+        }
+        if mode == .Rule && host == "127.0.0.1" && port == 8443u64 && actual != .Direct {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("ip_prefix_precedence_violation")))
+        }
+        if mode == .Rule && host == "api.proxy.test" && port == 443u64 && actual != .Proxy {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("suffix_match_violation")))
+        }
+        if mode == .Rule && host == "other.local" && port == 8443u64 && actual != .Proxy {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("port_match_violation")))
+        }
+        if mode == .Rule && host == "unknown.local" && port == 80u64 && actual != .Direct {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("default_direct_violation")))
+        }
+        if actual == .Direct && !should_query_direct_dns(dns_mode, actual) {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("direct_dns_skipped")))
+        }
+        if actual == .Reject && should_query_direct_dns(dns_mode, actual) {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("reject_dns_leaked")))
+        }
+        if dns_mode == .FakeIp && actual == .Proxy && should_query_direct_dns(dns_mode, actual) {
+            broken.push(verify.FailureId.invariant("dns_policy", verify.FailureKind.Custom("fake_ip_dns_leaked")))
+        }
+        let _ = mode_to_tag(mode)
+        let _ = dns_mode_to_tag(dns_mode)
+    }
+}
+
+impl verify.Named<DnsPolicyModelAct> for DnsPolicyModel {
+    fn action_name(_m: Self, a: DnsPolicyModelAct) -> str {
+        match a {
+            .SetModeRule => "SetModeRule"
+            .SetModeGlobal => "SetModeGlobal"
+            .SetModeDirect => "SetModeDirect"
+            .ToggleDnsMode => "ToggleDnsMode"
+            .QueryBlocked80 => "QueryBlocked80"
+            .QueryBlocked8443 => "QueryBlocked8443"
+            .QueryProxySuffix => "QueryProxySuffix"
+            .QueryLoopback80 => "QueryLoopback80"
+            .QueryLoopback8443 => "QueryLoopback8443"
+            .QueryPortOnly => "QueryPortOnly"
+            .QueryUnmatched => "QueryUnmatched"
+        }
+    }
+}
+
+test "verify: DnsPolicyModel exhaustively proves route mode, precedence, and DNS invariants" {
+    let sp = verify.spec<DnsPolicyModel, DnsPolicyModelState, DnsPolicyModelAct>(DnsPolicyModel {})
+    let explored = sp.explore(.{ name: "dns_policy_route_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: allocate_fake_ip_v4 always stays inside 198.18.0.0/15 and wraps modulo 65534" {
+    verify.property(seed: 2026, trials: 300) { mut t =>
+        let slot = t.draw<u64>()
+        let ip = allocate_fake_ip_v4(slot)
+        let wrapped_ip = allocate_fake_ip_v4(slot % 65534u64)
+        is_fake_ip_v4(ip.clone()) && ip == wrapped_ip
+    }
+}
+
+test "verify: Global and Direct modes always ignore routing rules" {
+    verify.property(seed: 4242, trials: 250) { mut t =>
+        let selector = t.draw<u64>() % 5u64
+        let port = t.draw<u64>()
+        let host = tag_to_host(selector)
+        let rules = [
+            daili_types.RuleEntry { kind: .DomainExact, pattern: "blocked.test", action: .Reject },
+            daili_types.RuleEntry { kind: .DomainSuffix, pattern: "proxy.test", action: .Proxy },
+            daili_types.RuleEntry { kind: .DomainKeyword, pattern: "local", action: .Reject },
+            daili_types.RuleEntry { kind: .IpPrefix, pattern: "127.0.0.", action: .Direct },
+            daili_types.RuleEntry { kind: .PortExact, pattern: "$port", action: .Reject },
+        ]
+        let global_ok = route_decision(.Global, rules, host.clone(), port) == .Proxy
+        let direct_ok = route_decision(.Direct, rules, host, port) == .Direct
+        global_ok && direct_ok
+    }
+}
+
+test "verify: should_query_direct_dns enforces Fake-IP leak protection across all actions and modes" {
+    verify.property(seed: 9001, trials: 200) { mut t =>
+        let dns_raw = t.draw<u64>() % 2u64
+        let act_raw = t.draw<u64>() % 3u64
+        let dns_mode = tag_to_dns_mode(dns_raw)
+        let action = if act_raw == 0u64 {
+            daili_types.RuleAction.Direct
+        } else if act_raw == 1u64 {
+            daili_types.RuleAction.Proxy
+        } else {
+            daili_types.RuleAction.Reject
+        }
+        let direct_dns = should_query_direct_dns(dns_mode, action)
+        match action {
+            daili_types.RuleAction.Direct => direct_dns,
+            daili_types.RuleAction.Reject => !direct_dns,
+            daili_types.RuleAction.Proxy => match dns_mode {
+                daili_types.DnsMode.FakeIp => !direct_dns,
+                daili_types.DnsMode.RealIp => direct_dns,
+            },
+        }
+    }
+}

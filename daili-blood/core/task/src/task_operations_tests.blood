@@ -63,3 +63,98 @@ test "pbt dedupe_pending_keys unique" (seed: u64, mut random: std.Tape) {
     let out = dedupe_pending_keys(records)
     assert out.len() <= 3
 }
+
+priv fn pick_signal_source(tag: u64) -> SignalSource {
+    match tag {
+        0 => .CtrlC
+        1 => .SigTerm
+        2 => .ShutdownRequest
+        _ => .None
+    }
+}
+
+test "deadline and timer lifecycle" {
+    let d = arm_deadline(1000, 500)
+    assert d.target_ms == 1500
+    assert deadline_remaining_ms(d, 1000) == 500
+    assert deadline_remaining_ms(d, 1499) == 1
+    assert deadline_remaining_ms(d, 1500) == 0
+    assert deadline_remaining_ms(d, 2000) == 0
+    assert !is_deadline_elapsed(d, 1499)
+    assert is_deadline_elapsed(d, 1500)
+
+    assert poll_timer(.Idle, d, 1600) == .Idle
+    assert poll_timer(.Armed, d, 1499) == .Armed
+    assert poll_timer(.Armed, d, 1500) == .Elapsed
+    assert poll_timer(.Elapsed, d, 1000) == .Elapsed
+    assert poll_timer(.Cancelled, d, 2000) == .Cancelled
+
+    let sat = arm_deadline(18446744073709551610, 100)
+    assert sat.target_ms == 18446744073709551615
+    assert !is_deadline_elapsed(sat, 18446744073709551614)
+    assert is_deadline_elapsed(sat, 18446744073709551615)
+}
+
+test "deadline_from_now uses Clock capability" { provide { std.sys.Clock.Fixed } {
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let d = deadline_from_now(250)
+    assert d.target_ms >= now_ms
+    assert deadline_remaining_ms(d, now_ms) <= 250
+} }
+
+test "signal hook install, record, and poll lifecycle" {
+    let h0 = new_signal_hook_state()
+    assert !h0.installed && h0.pending == .None && h0.handled_count == 0
+
+    let h_ignored = record_os_signal(h0, .CtrlC)
+    assert h_ignored.pending == .None && h_ignored.handled_count == 0
+
+    let h1 = install_signal_handler(h0)
+    assert h1.installed && h1.pending == .None
+
+    let h2 = record_os_signal(h1, .SigTerm)
+    assert h2.pending == .SigTerm
+
+    let (s1, h3) = poll_signal_handler(h2)
+    assert s1 == .SigTerm && h3.pending == .None && h3.handled_count == 1
+
+    let (s2, h4) = poll_signal_handler(h3)
+    assert s2 == .None && h4.pending == .None && h4.handled_count == 1
+}
+
+test "pbt arm_deadline saturation and monotonicity" (seed: u64, mut random: std.Tape) {
+    let base_ms: u64 = if seed % 2 == 0 {
+        18446744073709551615 - random.pick(1000)
+    } else {
+        random.pick(1000000)
+    }
+    let dur_a: u64 = random.pick(2000)
+    let dur_b: u64 = dur_a + random.pick(2000)
+    let d_a = arm_deadline(base_ms, dur_a)
+    let d_b = arm_deadline(base_ms, dur_b)
+    assert d_a.target_ms >= base_ms
+    assert d_b.target_ms >= d_a.target_ms
+    assert deadline_remaining_ms(d_b, base_ms) >= deadline_remaining_ms(d_a, base_ms)
+
+    let max_d = arm_deadline(18446744073709551615, random.pick(5000))
+    assert max_d.target_ms == 18446744073709551615
+}
+
+test "pbt poll_signal_handler consume clears idempotently" (seed: u64, mut random: std.Tape) {
+    let sig = pick_signal_source(random.pick(4))
+    let initial_count: u64 = seed % 100
+    let base = SignalHookState { installed: true, pending: .None, handled_count: initial_count }
+    let recorded = record_os_signal(base, sig)
+    let (first_sig, after_first) = poll_signal_handler(recorded)
+    assert first_sig == sig
+    assert after_first.pending == .None
+    if sig == .None {
+        assert after_first.handled_count == initial_count
+    } else {
+        assert after_first.handled_count == initial_count + 1
+    }
+    let (second_sig, after_second) = poll_signal_handler(after_first)
+    assert second_sig == .None
+    assert after_second == after_first
+}
+

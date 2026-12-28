@@ -1,0 +1,444 @@
+namespace daili_sysinfo_paths
+
+// Formal bounded model-checking and property proofs using official Blood `pkg/verify`.
+// Exhaustively explores OS platform selection, path normalization, traversal/reserved-name
+// rejection, known-directory planning, and sysinfo contract failure via `verify.spec.explore`.
+
+@derive(Copy, Eq, Show)
+pub enum PathModelAct {
+    SelectWindows
+    SelectMacOS
+    SelectLinux
+    SelectUnknown
+    SetSafeAppId
+    SetTraversalAppId
+    SetReservedAppId
+    SetMultiSegAppId
+    SetEmptyAppId
+    NormalizeAndPlan
+    QuerySysinfoContract
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+pub struct PathModelState {
+    pub os_tag: u64
+    pub input_tag: u64
+    pub planned: bool
+    pub accepted: bool
+    pub rejected: bool
+    pub queried: bool
+}
+
+fn tag_to_os(tag: u64) -> OsKind {
+    if tag == 0u64 {
+        OsKind.Windows
+    } else if tag == 1u64 {
+        OsKind.MacOS
+    } else if tag == 2u64 {
+        OsKind.Linux
+    } else {
+        OsKind.Unknown
+    }
+}
+
+fn os_to_home(os: OsKind) -> str {
+    match os {
+        OsKind.Windows => "C:\\Users\\Alice///"
+        OsKind.MacOS => "/Users/alice///"
+        OsKind.Linux => "/home/alice///"
+        OsKind.Unknown => "/home/alice///"
+    }
+}
+
+fn os_to_sample_raw(os: OsKind) -> str {
+    match os {
+        OsKind.Windows => "C://Users\\\\Alice///AppData"
+        OsKind.MacOS => "\\\\Users//alice///Library"
+        OsKind.Linux => "\\\\home//alice///share"
+        OsKind.Unknown => "a///b\\\\c"
+    }
+}
+
+fn tag_to_app_id(tag: u64) -> str {
+    if tag == 0u64 {
+        "daili"
+    } else if tag == 1u64 {
+        "../etc"
+    } else if tag == 2u64 {
+        "CON"
+    } else if tag == 3u64 {
+        "a/b"
+    } else {
+        ""
+    }
+}
+
+fn plan_succeeded(os: OsKind, home: str, app_id: str) -> bool {
+    try {
+        let p = plan_known_directories(os, home, app_id)?
+        p.len() == 5u64
+    } catch {
+        PathError.Empty => false
+        PathError.Absolute => false
+        PathError.EmptySegment => false
+        PathError.Traversal => false
+        PathError.InvalidCharacter => false
+        PathError.ReservedName => false
+        PathError.TooLong => false
+    }
+}
+
+fn plan_rejected_with_path_error(os: OsKind, home: str, app_id: str) -> bool {
+    try {
+        let _ = plan_known_directories(os, home, app_id)?
+        false
+    } catch {
+        PathError.Empty => true
+        PathError.Absolute => true
+        PathError.EmptySegment => true
+        PathError.Traversal => true
+        PathError.InvalidCharacter => true
+        PathError.ReservedName => true
+        PathError.TooLong => true
+    }
+}
+
+fn sysinfo_contract_is_unsupported(os: OsKind) -> bool {
+    try {
+        let _ = query_os_sysinfo_contract(os)?
+        false
+    } catch {
+        SysinfoError.UnsupportedOs => true
+        SysinfoError.BufferTooSmall => false
+        SysinfoError.InvalidArgument => false
+    }
+}
+
+fn validate_rel_is_ok(raw: str) -> bool {
+    try {
+        let _ = validate_relative_path(raw)?
+        true
+    } catch {
+        PathError.Empty => false
+        PathError.Absolute => false
+        PathError.EmptySegment => false
+        PathError.Traversal => false
+        PathError.InvalidCharacter => false
+        PathError.ReservedName => false
+        PathError.TooLong => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SysinfoPathsModel {}
+
+impl verify.Model<PathModelState, PathModelAct> for SysinfoPathsModel {
+    fn init(_m: Self, mut out: Vec<PathModelState>) {
+        out.push(PathModelState {
+            os_tag: 0u64,
+            input_tag: 0u64,
+            planned: false,
+            accepted: false,
+            rejected: false,
+            queried: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: PathModelState, mut out: Vec<PathModelAct>) {
+        out.push(PathModelAct.SelectWindows)
+        out.push(PathModelAct.SelectMacOS)
+        out.push(PathModelAct.SelectLinux)
+        out.push(PathModelAct.SelectUnknown)
+        out.push(PathModelAct.SetSafeAppId)
+        out.push(PathModelAct.SetTraversalAppId)
+        out.push(PathModelAct.SetReservedAppId)
+        out.push(PathModelAct.SetMultiSegAppId)
+        out.push(PathModelAct.SetEmptyAppId)
+        out.push(PathModelAct.NormalizeAndPlan)
+        out.push(PathModelAct.QuerySysinfoContract)
+    }
+
+    fn step(_m: Self, s: PathModelState, a: PathModelAct) -> Option<PathModelState> {
+        match a {
+            PathModelAct.SelectWindows => Option.Some(PathModelState {
+                os_tag: 0u64,
+                input_tag: s.input_tag,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: false,
+            }),
+            PathModelAct.SelectMacOS => Option.Some(PathModelState {
+                os_tag: 1u64,
+                input_tag: s.input_tag,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: false,
+            }),
+            PathModelAct.SelectLinux => Option.Some(PathModelState {
+                os_tag: 2u64,
+                input_tag: s.input_tag,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: false,
+            }),
+            PathModelAct.SelectUnknown => Option.Some(PathModelState {
+                os_tag: 3u64,
+                input_tag: s.input_tag,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: false,
+            }),
+            PathModelAct.SetSafeAppId => Option.Some(PathModelState {
+                os_tag: s.os_tag,
+                input_tag: 0u64,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: s.queried,
+            }),
+            PathModelAct.SetTraversalAppId => Option.Some(PathModelState {
+                os_tag: s.os_tag,
+                input_tag: 1u64,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: s.queried,
+            }),
+            PathModelAct.SetReservedAppId => Option.Some(PathModelState {
+                os_tag: s.os_tag,
+                input_tag: 2u64,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: s.queried,
+            }),
+            PathModelAct.SetMultiSegAppId => Option.Some(PathModelState {
+                os_tag: s.os_tag,
+                input_tag: 3u64,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: s.queried,
+            }),
+            PathModelAct.SetEmptyAppId => Option.Some(PathModelState {
+                os_tag: s.os_tag,
+                input_tag: 4u64,
+                planned: false,
+                accepted: false,
+                rejected: false,
+                queried: s.queried,
+            }),
+            PathModelAct.NormalizeAndPlan => {
+                if s.planned {
+                    Option.None
+                } else {
+                    let os = tag_to_os(s.os_tag)
+                    let home = os_to_home(os)
+                    let app_id = tag_to_app_id(s.input_tag)
+                    let ok = plan_succeeded(os, home.clone(), app_id.clone())
+                    let rej = plan_rejected_with_path_error(os, home, app_id)
+                    Option.Some(PathModelState {
+                        os_tag: s.os_tag,
+                        input_tag: s.input_tag,
+                        planned: true,
+                        accepted: ok,
+                        rejected: rej,
+                        queried: s.queried,
+                    })
+                }
+            }
+            PathModelAct.QuerySysinfoContract => {
+                if s.queried {
+                    Option.None
+                } else {
+                    let os = tag_to_os(s.os_tag)
+                    let unsupported = sysinfo_contract_is_unsupported(os)
+                    Option.Some(PathModelState {
+                        os_tag: s.os_tag,
+                        input_tag: s.input_tag,
+                        planned: s.planned,
+                        accepted: s.accepted,
+                        rejected: s.rejected,
+                        queried: unsupported,
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: PathModelState, mut broken: Vec<verify.FailureId>) {
+        let os = tag_to_os(s.os_tag)
+        let home = os_to_home(os)
+        let app_id = tag_to_app_id(s.input_tag)
+        let expected_sep = if os == OsKind.Windows { 92u8 } else { 47u8 }
+
+        // 1. Platform separator detection invariant.
+        if os_sep_byte(os) != expected_sep {
+            broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("wrong_os_separator")))
+        }
+
+        // 2. Slash normalization idempotence and foreign-separator elimination.
+        let raw = os_to_sample_raw(os)
+        let once = normalize_slashes(raw, os)
+        let twice = normalize_slashes(once.clone(), os)
+        if once != twice {
+            broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("normalize_not_idempotent")))
+        }
+        if os == OsKind.Windows && once.contains("/") {
+            broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("windows_path_has_slash")))
+        }
+        if os != OsKind.Windows && once.contains("\\") {
+            broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("posix_path_has_backslash")))
+        }
+
+        // 3. Acceptance / rejection mutual exclusion.
+        if s.accepted && s.rejected {
+            broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("accepted_and_rejected")))
+        }
+
+        // 4. Traversal / reserved / multi-segment / empty inputs must never be accepted.
+        if s.input_tag != 0u64 {
+            if s.accepted || is_safe_relative_name(app_id.clone()) {
+                broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("unsafe_input_accepted")))
+            }
+            let built = build_app_paths(os, home.clone(), app_id.clone())
+            if !built.app_dir.contains("clash-verge") || built.app_dir.contains("..") {
+                broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("unsafe_fallback_violated")))
+            }
+        }
+
+        // 5. Safe single-segment app_id must be accepted and produce a 5-directory plan.
+        if s.input_tag == 0u64 {
+            if !is_safe_relative_name(app_id.clone()) {
+                broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("safe_input_rejected")))
+            }
+            if s.planned && (!s.accepted || s.rejected) {
+                broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("safe_plan_failed")))
+            }
+            let built = build_app_paths(os, home.clone(), app_id.clone())
+            if !built.app_dir.contains(app_id.clone()) {
+                broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("safe_app_dir_missing_id")))
+            }
+        }
+
+        // 6. Platform sysinfo contract must never fabricate fake success under `caps: []`.
+        if !sysinfo_contract_is_unsupported(os) {
+            broken.push(verify.FailureId.invariant("sysinfo_paths", verify.FailureKind.Custom("sysinfo_fake_success")))
+        }
+    }
+}
+
+impl verify.Named<PathModelAct> for SysinfoPathsModel {
+    fn action_name(_m: Self, a: PathModelAct) -> str {
+        match a {
+            PathModelAct.SelectWindows => "SelectWindows"
+            PathModelAct.SelectMacOS => "SelectMacOS"
+            PathModelAct.SelectLinux => "SelectLinux"
+            PathModelAct.SelectUnknown => "SelectUnknown"
+            PathModelAct.SetSafeAppId => "SetSafeAppId"
+            PathModelAct.SetTraversalAppId => "SetTraversalAppId"
+            PathModelAct.SetReservedAppId => "SetReservedAppId"
+            PathModelAct.SetMultiSegAppId => "SetMultiSegAppId"
+            PathModelAct.SetEmptyAppId => "SetEmptyAppId"
+            PathModelAct.NormalizeAndPlan => "NormalizeAndPlan"
+            PathModelAct.QuerySysinfoContract => "QuerySysinfoContract"
+        }
+    }
+}
+
+test "verify: SysinfoPathsModel exhaustively proves normalization, traversal, and platform invariants" {
+    let sp = verify.spec<SysinfoPathsModel, PathModelState, PathModelAct>(SysinfoPathsModel {})
+    let explored = sp.explore(.{ name: "sysinfo_paths_safety" })
+    assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
+}
+
+test "verify: normalize_slashes is idempotent and enforces OS separator" {
+    verify.property(seed: 2026, trials: 200) { mut t =>
+        let os_idx = t.draw<u64>() % 4u64
+        let raw_idx = t.draw<u64>() % 5u64
+        let os = tag_to_os(os_idx)
+        let raw = if raw_idx == 0u64 {
+            "C://Users\\\\Alice///AppData"
+        } else if raw_idx == 1u64 {
+            "\\\\home//alice///share"
+        } else if raw_idx == 2u64 {
+            "p/\\q/r\\\\s"
+        } else if raw_idx == 3u64 {
+            "///"
+        } else {
+            ""
+        }
+        let once = normalize_slashes(raw, os)
+        let twice = normalize_slashes(once.clone(), os)
+        let idempotent = once == twice
+        let sep_ok = if os == OsKind.Windows {
+            os_sep_byte(os) == 92u8 && !once.contains("/")
+        } else {
+            os_sep_byte(os) == 47u8 && !once.contains("\\")
+        }
+        idempotent && sep_ok
+    }
+}
+
+test "verify: format_uptime_hms is deterministic and has valid HH:MM:SS shape" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let sec = t.draw<u64>()
+        let s1 = format_uptime_hms(sec)
+        let s2 = format_uptime_hms(sec)
+        let deterministic = s1 == s2
+        let min_len = s1.len() >= 8u64
+        let has_colon = s1.contains(":")
+        deterministic && min_len && has_colon
+    }
+}
+
+test "verify: build_app_paths and validate_relative_path enforce safe vs unsafe ids across OS variants" {
+    verify.property(seed: 7777, trials: 200) { mut t =>
+        let os = tag_to_os(t.draw<u64>() % 4u64)
+        let home = os_to_home(os)
+        let pick = t.draw<u64>() % 12u64
+        if pick < 4u64 {
+            let safe_id = if pick == 0u64 {
+                "daili"
+            } else if pick == 1u64 {
+                "clash-verge"
+            } else if pick == 2u64 {
+                "alpha_1"
+            } else {
+                "配置"
+            }
+            let safe_flag = is_safe_relative_name(safe_id.clone())
+            let rel_ok = validate_rel_is_ok(safe_id.clone())
+            let built = build_app_paths(os, home.clone(), safe_id.clone())
+            let plan_ok = plan_succeeded(os, home, safe_id.clone())
+            safe_flag && rel_ok && plan_ok && built.app_dir.contains(safe_id)
+        } else {
+            let bad_id = if pick == 4u64 {
+                ""
+            } else if pick == 5u64 {
+                "."
+            } else if pick == 6u64 {
+                ".."
+            } else if pick == 7u64 {
+                "../etc"
+            } else if pick == 8u64 {
+                "a/b"
+            } else if pick == 9u64 {
+                "CON"
+            } else if pick == 10u64 {
+                "nul.txt"
+            } else {
+                "bad "
+            }
+            let rejected_flag = !is_safe_relative_name(bad_id.clone())
+            let plan_rej = plan_rejected_with_path_error(os, home.clone(), bad_id.clone())
+            let built = build_app_paths(os, home, bad_id)
+            let fallback_ok = built.app_dir.contains("clash-verge") && !built.app_dir.contains("..")
+            rejected_flag && plan_rej && fallback_ok
+        }
+    }
+}

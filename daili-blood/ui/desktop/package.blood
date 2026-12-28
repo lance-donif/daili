@@ -2,7 +2,7 @@ Package {
     name: "daili_desktop"
     version: "0.1.0"
     entry: "daili_desktop.main"
-    caps: [.Stdio, .Env, .Fs, .Net, .Process, .Clock, .Random]
+    caps: [.Stdio, .Env, .Fs, .Net, .Process, .Clock, .Random, .Scheduler]
     ffi: Ffi {
         windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
@@ -14,7 +14,7 @@ Package {
     }
     deps: [
         Dep { name: "daili_i18n_v2", source: .Path { path: "../../core/i18n-v2" }, caps: [] },
-        Dep { name: "daili_ipc_router", source: .Path { path: "../../core/ipc-router" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] },
+        Dep { name: "daili_ipc_router", source: .Path { path: "../../core/ipc-router" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
         Dep { name: "daili_config_render", source: .Path { path: "../../core/config-render" }, caps: [] },
         Dep { name: "daili_platform_win32", source: .Path { path: "../../platform/win32" }, caps: [], allow_ffi: true },
         Dep { name: "daili_sysproxy_tun", source: .Path { path: "../../core/sysproxy-tun" }, caps: [] },
@@ -24,5 +24,9 @@ Package {
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "color", source: .Blood },
         Dep { name: "motion", source: .Blood },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

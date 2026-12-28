@@ -89,3 +89,130 @@ pub fn replace_committed(b: DraftBox, next: str) -> DraftBox {
         draft_base_rev: next_rev
     }
 }
+
+@derive(Eq, Show)
+pub enum DraftLockError {
+    AlreadyLocked
+    NotLocked
+    OwnerMismatch
+    RevisionConflict
+}
+
+@derive(Eq, Show)
+pub struct DraftMutex {
+    pub inner: DraftBox
+    pub locked: bool
+    pub owner_id: u64
+    pub waiters: Vec<u64>
+    pub notify_epoch: u64
+}
+
+pub fn new_draft_mutex(initial: str) -> DraftMutex {
+    DraftMutex {
+        inner: new_box(initial.clone())
+        locked: false
+        owner_id: 0
+        waiters: []
+        notify_epoch: 0
+    }
+}
+
+pub fn try_lock_draft(m: DraftMutex, owner_id: u64) -> DraftMutex fails { DraftLockError } {
+    if m.locked {
+        fail DraftLockError.AlreadyLocked
+    }
+    DraftMutex {
+        inner: m.inner.clone()
+        locked: true
+        owner_id: owner_id
+        waiters: m.waiters.clone()
+        notify_epoch: m.notify_epoch
+    }
+}
+
+pub fn enqueue_waiter(m: DraftMutex, waiter_id: u64) -> DraftMutex {
+    let next_waiters: Vec<u64> = []
+    let already_queued: bool = false
+    let i: u64 = 0
+    while i < m.waiters.len() {
+        let w: u64 = m.waiters[i]
+        if w == waiter_id {
+            already_queued = true
+        }
+        next_waiters.push(w)
+        i = i + 1
+    }
+    if !already_queued {
+        next_waiters.push(waiter_id)
+    }
+    DraftMutex {
+        inner: m.inner.clone()
+        locked: m.locked
+        owner_id: m.owner_id
+        waiters: next_waiters
+        notify_epoch: m.notify_epoch
+    }
+}
+
+pub fn unlock_draft(m: DraftMutex, owner_id: u64) -> DraftMutex fails { DraftLockError } {
+    if !m.locked {
+        fail DraftLockError.NotLocked
+    }
+    if m.owner_id != owner_id {
+        fail DraftLockError.OwnerMismatch
+    }
+    DraftMutex {
+        inner: m.inner.clone()
+        locked: false
+        owner_id: 0
+        waiters: m.waiters.clone()
+        notify_epoch: m.notify_epoch
+    }
+}
+
+pub fn commit_with_notify(m: DraftMutex, owner_id: u64, next: str, expected_rev: u64) -> DraftMutex fails { DraftLockError } {
+    if !m.locked {
+        fail DraftLockError.NotLocked
+    }
+    if m.owner_id != owner_id {
+        fail DraftLockError.OwnerMismatch
+    }
+    if m.inner.committed_rev != expected_rev {
+        fail DraftLockError.RevisionConflict
+    }
+    let committed: DraftBox = replace_committed(m.inner.clone(), next.clone())
+    let next_epoch: u64 = m.notify_epoch + 1
+    DraftMutex {
+        inner: committed
+        locked: true
+        owner_id: owner_id
+        waiters: m.waiters.clone()
+        notify_epoch: next_epoch
+    }
+}
+
+pub fn has_pending_notify(m: DraftMutex, last_seen_epoch: u64) -> bool {
+    m.notify_epoch > last_seen_epoch
+}
+
+pub fn take_next_waiter(m: DraftMutex) -> (Option<u64>, DraftMutex) {
+    if m.waiters.len() == 0 {
+        return (.None, m.clone())
+    }
+    let head: u64 = m.waiters[0]
+    let rest: Vec<u64> = []
+    let i: u64 = 1
+    while i < m.waiters.len() {
+        rest.push(m.waiters[i])
+        i = i + 1
+    }
+    let updated: DraftMutex = DraftMutex {
+        inner: m.inner.clone()
+        locked: m.locked
+        owner_id: m.owner_id
+        waiters: rest
+        notify_epoch: m.notify_epoch
+    }
+    (.Some(head), updated)
+}
+

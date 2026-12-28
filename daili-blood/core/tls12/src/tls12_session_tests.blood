@@ -1,0 +1,511 @@
+namespace daili_tls12
+
+priv fn sess_range_bytes(start: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < count {
+        let v: u64 = (start.to_u64() + i) % 256u64
+        out.push(v.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn sess_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn sess_swap_keys(keys: TrafficKeys) -> TrafficKeys {
+    TrafficKeys {
+        client_write_key: keys.server_write_key.clone()
+        server_write_key: keys.client_write_key.clone()
+        client_write_iv: keys.server_write_iv.clone()
+        server_write_iv: keys.client_write_iv.clone()
+        client_seq: keys.server_seq
+        server_seq: keys.client_seq
+    }
+}
+
+priv fn sess_build_server_hello(
+    major: u8,
+    minor: u8,
+    session_id: Vec<u8>,
+    suite: u16,
+    compression: u8
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(major)
+    out.push(minor)
+    let ri: u64 = 0u64
+    while ri < 32u64 {
+        out.push((0xA0u64 + ri).to_u8())
+        ri += 1u64
+    }
+    out.push(session_id.len().to_u8())
+    let si: u64 = 0u64
+    while si < session_id.len() {
+        out.push(session_id[si])
+        si += 1u64
+    }
+    out.push(((suite >> 8u16) & 0xFFu16).to_u8())
+    out.push((suite & 0xFFu16).to_u8())
+    out.push(compression)
+    out
+}
+
+priv fn sess_fail_unreach_keys() -> TrafficKeys {
+    assert false
+    TrafficKeys {
+        client_write_key: []
+        server_write_key: []
+        client_write_iv: []
+        server_write_iv: []
+        client_seq: 0u64
+        server_seq: 0u64
+    }
+}
+
+priv fn must_derive_traffic_keys(ms: Vec<u8>, sr: Vec<u8>, cr: Vec<u8>) -> TrafficKeys {
+    derive_chacha_traffic_keys(ms, sr, cr) catch {
+        SessionError.UnexpectedState => sess_fail_unreach_keys()
+        SessionError.InvalidServerHello => sess_fail_unreach_keys()
+        SessionError.UnsupportedCipherSuite => sess_fail_unreach_keys()
+        SessionError.InvalidVerifyData => sess_fail_unreach_keys()
+        SessionError.SequenceOverflow => sess_fail_unreach_keys()
+        SessionError.RecordCodecError => sess_fail_unreach_keys()
+        SessionError.AeadRecordError => sess_fail_unreach_keys()
+    }
+}
+
+priv fn must_build_nonce(iv: Vec<u8>, seq: u64) -> Vec<u8> {
+    build_chacha_nonce(iv, seq) catch {
+        SessionError.UnexpectedState => {
+            assert false
+            []
+        }
+        SessionError.InvalidServerHello => {
+            assert false
+            []
+        }
+        SessionError.UnsupportedCipherSuite => {
+            assert false
+            []
+        }
+        SessionError.InvalidVerifyData => {
+            assert false
+            []
+        }
+        SessionError.SequenceOverflow => {
+            assert false
+            []
+        }
+        SessionError.RecordCodecError => {
+            assert false
+            []
+        }
+        SessionError.AeadRecordError => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn must_seal_app(keys: TrafficKeys, pt: Vec<u8>) -> (Vec<u8>, TrafficKeys) {
+    seal_app_record(keys, pt) catch {
+        SessionError.UnexpectedState => ([], sess_fail_unreach_keys())
+        SessionError.InvalidServerHello => ([], sess_fail_unreach_keys())
+        SessionError.UnsupportedCipherSuite => ([], sess_fail_unreach_keys())
+        SessionError.InvalidVerifyData => ([], sess_fail_unreach_keys())
+        SessionError.SequenceOverflow => ([], sess_fail_unreach_keys())
+        SessionError.RecordCodecError => ([], sess_fail_unreach_keys())
+        SessionError.AeadRecordError => ([], sess_fail_unreach_keys())
+    }
+}
+
+priv fn must_open_app(keys: TrafficKeys, wire: Vec<u8>) -> (Vec<u8>, TrafficKeys) {
+    open_app_record(keys, wire) catch {
+        SessionError.UnexpectedState => ([], sess_fail_unreach_keys())
+        SessionError.InvalidServerHello => ([], sess_fail_unreach_keys())
+        SessionError.UnsupportedCipherSuite => ([], sess_fail_unreach_keys())
+        SessionError.InvalidVerifyData => ([], sess_fail_unreach_keys())
+        SessionError.SequenceOverflow => ([], sess_fail_unreach_keys())
+        SessionError.RecordCodecError => ([], sess_fail_unreach_keys())
+        SessionError.AeadRecordError => ([], sess_fail_unreach_keys())
+    }
+}
+
+priv fn expect_open_fails(keys: TrafficKeys, wire: Vec<u8>, expected: SessionError) -> bool {
+    let matched: bool = false
+    let dummy: TrafficKeys = TrafficKeys {
+        client_write_key: []
+        server_write_key: []
+        client_write_iv: []
+        server_write_iv: []
+        client_seq: 0u64
+        server_seq: 0u64
+    }
+    let res: (Vec<u8>, TrafficKeys) = open_app_record(keys, wire) catch {
+        SessionError.UnexpectedState => {
+            matched = expected == .UnexpectedState
+            ([], dummy)
+        }
+        SessionError.InvalidServerHello => {
+            matched = expected == .InvalidServerHello
+            ([], dummy)
+        }
+        SessionError.UnsupportedCipherSuite => {
+            matched = expected == .UnsupportedCipherSuite
+            ([], dummy)
+        }
+        SessionError.InvalidVerifyData => {
+            matched = expected == .InvalidVerifyData
+            ([], dummy)
+        }
+        SessionError.SequenceOverflow => {
+            matched = expected == .SequenceOverflow
+            ([], dummy)
+        }
+        SessionError.RecordCodecError => {
+            matched = expected == .RecordCodecError
+            ([], dummy)
+        }
+        SessionError.AeadRecordError => {
+            matched = expected == .AeadRecordError
+            ([], dummy)
+        }
+    }
+    matched && res.0.len() == 0u64
+}
+
+priv fn expect_seal_fails(keys: TrafficKeys, pt: Vec<u8>, expected: SessionError) -> bool {
+    let matched: bool = false
+    let dummy: TrafficKeys = TrafficKeys {
+        client_write_key: []
+        server_write_key: []
+        client_write_iv: []
+        server_write_iv: []
+        client_seq: 0u64
+        server_seq: 0u64
+    }
+    let res: (Vec<u8>, TrafficKeys) = seal_app_record(keys, pt) catch {
+        SessionError.UnexpectedState => {
+            matched = expected == .UnexpectedState
+            ([], dummy)
+        }
+        SessionError.InvalidServerHello => {
+            matched = expected == .InvalidServerHello
+            ([], dummy)
+        }
+        SessionError.UnsupportedCipherSuite => {
+            matched = expected == .UnsupportedCipherSuite
+            ([], dummy)
+        }
+        SessionError.InvalidVerifyData => {
+            matched = expected == .InvalidVerifyData
+            ([], dummy)
+        }
+        SessionError.SequenceOverflow => {
+            matched = expected == .SequenceOverflow
+            ([], dummy)
+        }
+        SessionError.RecordCodecError => {
+            matched = expected == .RecordCodecError
+            ([], dummy)
+        }
+        SessionError.AeadRecordError => {
+            matched = expected == .AeadRecordError
+            ([], dummy)
+        }
+    }
+    matched && res.0.len() == 0u64
+}
+
+priv fn must_advance_server_hello(state: HandshakeState, body: Vec<u8>) -> (HandshakeState, u16) {
+    advance_server_hello(state, body) catch {
+        SessionError.UnexpectedState => {
+            assert false
+            (.Failed, 0u16)
+        }
+        SessionError.InvalidServerHello => {
+            assert false
+            (.Failed, 0u16)
+        }
+        SessionError.UnsupportedCipherSuite => {
+            assert false
+            (.Failed, 0u16)
+        }
+        SessionError.InvalidVerifyData => {
+            assert false
+            (.Failed, 0u16)
+        }
+        SessionError.SequenceOverflow => {
+            assert false
+            (.Failed, 0u16)
+        }
+        SessionError.RecordCodecError => {
+            assert false
+            (.Failed, 0u16)
+        }
+        SessionError.AeadRecordError => {
+            assert false
+            (.Failed, 0u16)
+        }
+    }
+}
+
+priv fn expect_advance_fails(state: HandshakeState, body: Vec<u8>, expected: SessionError) -> bool {
+    let matched: bool = false
+    let res: (HandshakeState, u16) = advance_server_hello(state, body) catch {
+        SessionError.UnexpectedState => {
+            matched = expected == .UnexpectedState
+            (.Failed, 0u16)
+        }
+        SessionError.InvalidServerHello => {
+            matched = expected == .InvalidServerHello
+            (.Failed, 0u16)
+        }
+        SessionError.UnsupportedCipherSuite => {
+            matched = expected == .UnsupportedCipherSuite
+            (.Failed, 0u16)
+        }
+        SessionError.InvalidVerifyData => {
+            matched = expected == .InvalidVerifyData
+            (.Failed, 0u16)
+        }
+        SessionError.SequenceOverflow => {
+            matched = expected == .SequenceOverflow
+            (.Failed, 0u16)
+        }
+        SessionError.RecordCodecError => {
+            matched = expected == .RecordCodecError
+            (.Failed, 0u16)
+        }
+        SessionError.AeadRecordError => {
+            matched = expected == .AeadRecordError
+            (.Failed, 0u16)
+        }
+    }
+    matched && res.0 == .Failed && res.1 == 0u16
+}
+
+test "derive_chacha_traffic_keys matches RFC 7905 88-byte key_block layout" {
+    let ms: Vec<u8> = sess_range_bytes(1u8, 48u64)
+    let sr: Vec<u8> = sess_range_bytes(50u8, 32u64)
+    let cr: Vec<u8> = sess_range_bytes(90u8, 32u64)
+    let kb: Vec<u8> = derive_key_block(ms.clone(), sr.clone(), cr.clone(), 88u64)
+    let keys: TrafficKeys = must_derive_traffic_keys(ms, sr, cr)
+
+    assert keys.client_write_key.len() == 32u64
+    assert keys.server_write_key.len() == 32u64
+    assert keys.client_write_iv.len() == 12u64
+    assert keys.server_write_iv.len() == 12u64
+    assert keys.client_seq == 0u64
+    assert keys.server_seq == 0u64
+
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert keys.client_write_key[i] == kb[i]
+        assert keys.server_write_key[i] == kb[32u64 + i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 12u64 {
+        assert keys.client_write_iv[j] == kb[64u64 + j]
+        assert keys.server_write_iv[j] == kb[76u64 + j]
+        j += 1u64
+    }
+}
+
+test "build_chacha_nonce and build_tls12_aad exact wire format" {
+    let iv: Vec<u8> = sess_range_bytes(0x10u8, 12u64)
+    let n0: Vec<u8> = must_build_nonce(iv.clone(), 0u64)
+    assert ct_eq(n0, iv.clone())
+
+    let seq: u64 = 0x0102030405060708u64
+    let n1: Vec<u8> = must_build_nonce(iv.clone(), seq)
+    assert n1.len() == 12u64
+    assert n1[0u64] == iv[0u64]
+    assert n1[1u64] == iv[1u64]
+    assert n1[2u64] == iv[2u64]
+    assert n1[3u64] == iv[3u64]
+    assert n1[4u64] == (iv[4u64] ^ 0x01u8)
+    assert n1[11u64] == (iv[11u64] ^ 0x08u8)
+
+    let aad: Vec<u8> = build_tls12_aad(seq, 23u8, 0x0123u64)
+    assert aad.len() == 13u64
+    assert aad[0u64] == 0x01u8
+    assert aad[7u64] == 0x08u8
+    assert aad[8u64] == 23u8
+    assert aad[9u64] == 3u8
+    assert aad[10u64] == 3u8
+    assert aad[11u64] == 0x01u8
+    assert aad[12u64] == 0x23u8
+}
+
+test "seal_app_record and open_app_record multi-frame sequence increment roundtrip" {
+    let ms: Vec<u8> = sess_range_bytes(7u8, 48u64)
+    let sr: Vec<u8> = sess_range_bytes(21u8, 32u64)
+    let cr: Vec<u8> = sess_range_bytes(63u8, 32u64)
+    let client_keys: TrafficKeys = must_derive_traffic_keys(ms, sr, cr)
+    let server_keys: TrafficKeys = sess_swap_keys(client_keys.clone())
+
+    let p1: Vec<u8> = sess_str_bytes("GET / HTTP/1.1")
+    let p2: Vec<u8> = sess_str_bytes("Host: example.com")
+    let p3: Vec<u8> = []
+
+    let s1: (Vec<u8>, TrafficKeys) = must_seal_app(client_keys, p1.clone())
+    assert s1.1.client_seq == 1u64
+    let s2: (Vec<u8>, TrafficKeys) = must_seal_app(s1.1, p2.clone())
+    assert s2.1.client_seq == 2u64
+    let s3: (Vec<u8>, TrafficKeys) = must_seal_app(s2.1, p3.clone())
+    assert s3.1.client_seq == 3u64
+
+    let o1: (Vec<u8>, TrafficKeys) = must_open_app(server_keys, s1.0)
+    assert o1.1.server_seq == 1u64
+    assert ct_eq(o1.0, p1)
+    let o2: (Vec<u8>, TrafficKeys) = must_open_app(o1.1, s2.0)
+    assert o2.1.server_seq == 2u64
+    assert ct_eq(o2.0, p2)
+    let o3: (Vec<u8>, TrafficKeys) = must_open_app(o2.1, s3.0)
+    assert o3.1.server_seq == 3u64
+    assert ct_eq(o3.0, p3)
+}
+
+test "open_app_record rejects tampered ciphertext, seq mismatch, and sequence overflow" {
+    let ms: Vec<u8> = sess_range_bytes(11u8, 48u64)
+    let sr: Vec<u8> = sess_range_bytes(33u8, 32u64)
+    let cr: Vec<u8> = sess_range_bytes(77u8, 32u64)
+    let client_keys: TrafficKeys = must_derive_traffic_keys(ms, sr, cr)
+    let server_keys: TrafficKeys = sess_swap_keys(client_keys.clone())
+
+    let pt: Vec<u8> = sess_str_bytes("sensitive record payload")
+    let s1: (Vec<u8>, TrafficKeys) = must_seal_app(client_keys.clone(), pt.clone())
+    let s2: (Vec<u8>, TrafficKeys) = must_seal_app(s1.1, pt.clone())
+
+    // Tampered ciphertext byte inside record payload.
+    let tampered: Vec<u8> = s1.0.clone()
+    tampered[6u64] = tampered[6u64] ^ 0x01u8
+    assert expect_open_fails(server_keys.clone(), tampered, .AeadRecordError)
+
+    // Sequence number mismatch: opening frame 2 while expecting seq 0.
+    assert expect_open_fails(server_keys.clone(), s2.0, .AeadRecordError)
+
+    // Trailing garbage byte rejected as RecordCodecError.
+    let trailing: Vec<u8> = s1.0.clone()
+    trailing.push(0xAAu8)
+    assert expect_open_fails(server_keys.clone(), trailing, .RecordCodecError)
+
+    // Sequence overflow fail-closed on both seal and open.
+    let overflow_keys = TrafficKeys {
+        client_write_key: client_keys.client_write_key
+        server_write_key: client_keys.server_write_key
+        client_write_iv: client_keys.client_write_iv
+        server_write_iv: client_keys.server_write_iv
+        client_seq: TLS12_MAX_SEQ
+        server_seq: TLS12_MAX_SEQ
+    }
+    assert expect_seal_fails(overflow_keys.clone(), pt, .SequenceOverflow)
+    assert expect_open_fails(overflow_keys, s1.0, .SequenceOverflow)
+}
+
+test "compute_finished_verify_data distinguishes client and server labels" {
+    let ms: Vec<u8> = sess_range_bytes(0x20u8, 48u64)
+    let hs_hash: Vec<u8> = sha256(sess_str_bytes("handshake transcript"))
+    let c_vd: Vec<u8> = compute_finished_verify_data(ms.clone(), true, hs_hash.clone())
+    let s_vd: Vec<u8> = compute_finished_verify_data(ms.clone(), false, hs_hash.clone())
+    let c_vd2: Vec<u8> = compute_finished_verify_data(ms.clone(), true, hs_hash.clone())
+
+    assert c_vd.len() == 12u64
+    assert s_vd.len() == 12u64
+    assert ct_eq(c_vd.clone(), c_vd2)
+    assert !ct_eq(c_vd.clone(), s_vd)
+    assert ct_eq(c_vd, prf_sha256(ms.clone(), "client finished", hs_hash.clone(), 12u64))
+    assert ct_eq(s_vd, prf_sha256(ms, "server finished", hs_hash, 12u64))
+}
+
+test "advance_server_hello validates state, version, suite allowlist, and compression" {
+    let sid: Vec<u8> = sess_range_bytes(1u8, 8u64)
+    let ok_sh: Vec<u8> = sess_build_server_hello(
+        3u8, 3u8, sid.clone(), TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, 0u8
+    )
+    let res: (HandshakeState, u16) = must_advance_server_hello(.ClientHelloSent, ok_sh.clone())
+    assert res.0 == .ServerHelloReceived
+    assert res.1 == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+
+    // Wrong starting states rejected.
+    assert expect_advance_fails(.Initial, ok_sh.clone(), .UnexpectedState)
+    assert expect_advance_fails(.ServerHelloReceived, ok_sh.clone(), .UnexpectedState)
+    assert expect_advance_fails(.Established, ok_sh.clone(), .UnexpectedState)
+    assert expect_advance_fails(.Failed, ok_sh, .UnexpectedState)
+
+    // TLS 1.1 (0x0302) downgrade rejected.
+    let tls11_sh: Vec<u8> = sess_build_server_hello(
+        3u8, 2u8, sid.clone(), TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, 0u8
+    )
+    assert expect_advance_fails(.ClientHelloSent, tls11_sh, .InvalidServerHello)
+
+    // Non-allowlisted cipher suite (0x002F RSA-AES128-CBC) rejected.
+    let bad_suite_sh: Vec<u8> = sess_build_server_hello(3u8, 3u8, sid.clone(), 0x002Fu16, 0u8)
+    assert expect_advance_fails(.ClientHelloSent, bad_suite_sh, .UnsupportedCipherSuite)
+
+    // Non-null compression method rejected.
+    let bad_comp_sh: Vec<u8> = sess_build_server_hello(
+        3u8, 3u8, sid, TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, 1u8
+    )
+    assert expect_advance_fails(.ClientHelloSent, bad_comp_sh, .InvalidServerHello)
+
+    // Truncated body rejected.
+    let short_sh: Vec<u8> = sess_range_bytes(3u8, 12u64)
+    assert expect_advance_fails(.ClientHelloSent, short_sh, .InvalidServerHello)
+}
+
+test "pbt seal_app_record open_app_record multi-frame roundtrip" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let ms: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), 48u64)
+    let sr: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let cr: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let client_keys: TrafficKeys = must_derive_traffic_keys(ms, sr, cr)
+    let server_keys: TrafficKeys = sess_swap_keys(client_keys.clone())
+
+    let frames: u64 = 1u64 + tape.pick(4u64)
+    let ck: TrafficKeys = client_keys
+    let sk: TrafficKeys = server_keys
+    let f: u64 = 0u64
+    while f < frames {
+        let pt_len: u64 = tape.pick(128u64)
+        let pt: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), pt_len)
+        let sealed: (Vec<u8>, TrafficKeys) = must_seal_app(ck, pt.clone())
+        ck = sealed.1
+        assert ck.client_seq == f + 1u64
+        let opened: (Vec<u8>, TrafficKeys) = must_open_app(sk, sealed.0)
+        sk = opened.1
+        assert sk.server_seq == f + 1u64
+        assert ct_eq(opened.0, pt)
+        f += 1u64
+    }
+}
+
+test "pbt tampered record wire always rejected" (seed: u64, mut tape: std.Tape) {
+    assert seed == seed
+    let ms: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), 48u64)
+    let sr: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let cr: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), 32u64)
+    let client_keys: TrafficKeys = must_derive_traffic_keys(ms, sr, cr)
+    let server_keys: TrafficKeys = sess_swap_keys(client_keys.clone())
+
+    let pt_len: u64 = 1u64 + tape.pick(96u64)
+    let pt: Vec<u8> = sess_range_bytes(tape.pick(256u64).to_u8(), pt_len)
+    let sealed: (Vec<u8>, TrafficKeys) = must_seal_app(client_keys, pt)
+    let wire: Vec<u8> = sealed.0
+    let payload_offset: u64 = TLS12_RECORD_HEADER_LEN + tape.pick(pt_len + POLY1305_TAG_SIZE)
+    let flip_bit: u8 = (1u64 << tape.pick(8u64)).to_u8()
+    let bad_wire: Vec<u8> = wire.clone()
+    bad_wire[payload_offset] = bad_wire[payload_offset] ^ flip_bit
+    assert expect_open_fails(server_keys, bad_wire, .AeadRecordError)
+}

@@ -1,0 +1,309 @@
+namespace daili_tls12
+
+// RFC 5246 TLS 1.2 Phase 2 cryptographic primitives:
+// FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA-256, RFC 5246 section 5 P_SHA256 & PRF,
+// master_secret / key_block derivation, and constant-time equality.
+// Pure Blood (caps: []), no `as` casts, safe wrapping u32 arithmetic.
+
+pub const SHA256_BLOCK_SIZE: u64 = 64u64
+pub const SHA256_DIGEST_SIZE: u64 = 32u64
+pub const TLS12_MASTER_SECRET_LEN: u64 = 48u64
+
+priv fn add_u32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    let xu: u64 = x.to_u64() & 0xFFFFFFFFu64
+    let nu: u64 = n.to_u64()
+    (((xu >> nu) | (xu << (32u64 - nu))) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn shr32(x: u32, n: u32) -> u32 {
+    let xu: u64 = x.to_u64() & 0xFFFFFFFFu64
+    let nu: u64 = n.to_u64()
+    (xu >> nu).to_u32()
+}
+
+priv fn not32(x: u32) -> u32 {
+    x ^ 0xFFFFFFFFu32
+}
+
+priv fn read_u32_be(data: Vec<u8>, off: u64) -> u32 {
+    let b0: u64 = data[off].to_u64() << 24u64
+    let b1: u64 = data[off + 1u64].to_u64() << 16u64
+    let b2: u64 = data[off + 2u64].to_u64() << 8u64
+    let b3: u64 = data[off + 3u64].to_u64()
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    let vu: u64 = v.to_u64()
+    out.push(((vu >> 24u64) & 0xFFu64).to_u8())
+    out.push(((vu >> 16u64) & 0xFFu64).to_u8())
+    out.push(((vu >> 8u64) & 0xFFu64).to_u8())
+    out.push((vu & 0xFFu64).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+}
+
+priv fn sha256_k() -> Vec<u32> {
+    [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+}
+
+priv fn concat_bytes(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < a.len() {
+        out.push(a[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < b.len() {
+        out.push(b[j])
+        j += 1u64
+    }
+    out
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+// FIPS 180-4 SHA-256 returning exactly 32 bytes.
+pub fn sha256(data: Vec<u8>) -> Vec<u8> {
+    let k: Vec<u32> = sha256_k()
+    let padded: Vec<u8> = []
+    let orig_len: u64 = data.len()
+    let pi: u64 = 0u64
+    while pi < orig_len {
+        padded.push(data[pi])
+        pi += 1u64
+    }
+    padded.push(0x80u8)
+    while (padded.len() % SHA256_BLOCK_SIZE) != 56u64 {
+        padded.push(0u8)
+    }
+    let bit_len: u64 = orig_len * 8u64
+    push_u64_be(mut padded, bit_len)
+
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let offset: u64 = 0u64
+    while offset < padded.len() {
+        let w: Vec<u32> = []
+        let wi: u64 = 0u64
+        while wi < 16u64 {
+            w.push(read_u32_be(padded.clone(), offset + wi * 4u64))
+            wi += 1u64
+        }
+        while wi < 64u64 {
+            let w15: u32 = w[wi - 15u64]
+            let w2: u32 = w[wi - 2u64]
+            let s0: u32 = rotr32(w15, 7u32) ^ rotr32(w15, 18u32) ^ shr32(w15, 3u32)
+            let s1: u32 = rotr32(w2, 17u32) ^ rotr32(w2, 19u32) ^ shr32(w2, 10u32)
+            let next_w: u32 = add_u32(add_u32(w[wi - 16u64], s0), add_u32(w[wi - 7u64], s1))
+            w.push(next_w)
+            wi += 1u64
+        }
+
+        let a: u32 = h0
+        let b: u32 = h1
+        let c: u32 = h2
+        let d: u32 = h3
+        let e: u32 = h4
+        let f: u32 = h5
+        let g: u32 = h6
+        let h: u32 = h7
+
+        let r: u64 = 0u64
+        while r < 64u64 {
+            let big_s1: u32 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch: u32 = (e & f) ^ (not32(e) & g)
+            let temp1: u32 = add_u32(add_u32(add_u32(h, big_s1), add_u32(ch, k[r])), w[r])
+            let big_s0: u32 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+            let temp2: u32 = add_u32(big_s0, maj)
+
+            h = g
+            g = f
+            f = e
+            e = add_u32(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = add_u32(temp1, temp2)
+            r += 1u64
+        }
+
+        h0 = add_u32(h0, a)
+        h1 = add_u32(h1, b)
+        h2 = add_u32(h2, c)
+        h3 = add_u32(h3, d)
+        h4 = add_u32(h4, e)
+        h5 = add_u32(h5, f)
+        h6 = add_u32(h6, g)
+        h7 = add_u32(h7, h)
+        offset += SHA256_BLOCK_SIZE
+    }
+
+    let digest: Vec<u8> = []
+    push_u32_be(mut digest, h0)
+    push_u32_be(mut digest, h1)
+    push_u32_be(mut digest, h2)
+    push_u32_be(mut digest, h3)
+    push_u32_be(mut digest, h4)
+    push_u32_be(mut digest, h5)
+    push_u32_be(mut digest, h6)
+    push_u32_be(mut digest, h7)
+    digest
+}
+
+// RFC 2104 HMAC-SHA-256 supporting keys of any length.
+pub fn hmac_sha256(key: Vec<u8>, message: Vec<u8>) -> Vec<u8> {
+    let k_norm: Vec<u8> = if key.len() > SHA256_BLOCK_SIZE {
+        sha256(key.clone())
+    } else {
+        key.clone()
+    }
+    let k_pad: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < SHA256_BLOCK_SIZE {
+        if i < k_norm.len() {
+            k_pad.push(k_norm[i])
+        } else {
+            k_pad.push(0u8)
+        }
+        i += 1u64
+    }
+
+    let inner_buf: Vec<u8> = []
+    let ii: u64 = 0u64
+    while ii < SHA256_BLOCK_SIZE {
+        inner_buf.push(k_pad[ii] ^ 0x36u8)
+        ii += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < message.len() {
+        inner_buf.push(message[mi])
+        mi += 1u64
+    }
+    let inner_hash: Vec<u8> = sha256(inner_buf)
+
+    let outer_buf: Vec<u8> = []
+    let oi: u64 = 0u64
+    while oi < SHA256_BLOCK_SIZE {
+        outer_buf.push(k_pad[oi] ^ 0x5cu8)
+        oi += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < inner_hash.len() {
+        outer_buf.push(inner_hash[hi])
+        hi += 1u64
+    }
+    sha256(outer_buf)
+}
+
+// RFC 5246 section 5 P_SHA256(secret, seed).
+pub fn p_hash_sha256(secret: Vec<u8>, seed: Vec<u8>, out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if out_len == 0u64 {
+        return out
+    }
+    // A(0) = seed
+    let a: Vec<u8> = seed.clone()
+    while out.len() < out_len {
+        // A(i) = HMAC_hash(secret, A(i-1))
+        a = hmac_sha256(secret.clone(), a.clone())
+        // HMAC_hash(secret, A(i) + seed)
+        let block_in: Vec<u8> = concat_bytes(a.clone(), seed.clone())
+        let block: Vec<u8> = hmac_sha256(secret.clone(), block_in)
+        let bi: u64 = 0u64
+        while bi < block.len() && out.len() < out_len {
+            out.push(block[bi])
+            bi += 1u64
+        }
+    }
+    out
+}
+
+// RFC 5246 section 5 TLS 1.2 PRF(secret, label, seed) = P_SHA256(secret, label + seed).
+pub fn prf_sha256(secret: Vec<u8>, label: str, seed: Vec<u8>, out_len: u64) -> Vec<u8> {
+    let label_bytes: Vec<u8> = str_to_bytes(label)
+    let combined_seed: Vec<u8> = concat_bytes(label_bytes, seed)
+    p_hash_sha256(secret, combined_seed, out_len)
+}
+
+// RFC 5246 section 8.1: master_secret = PRF(pre_master_secret, "master secret", client_random + server_random)[0..47].
+pub fn derive_master_secret(
+    pre_master_secret: Vec<u8>,
+    client_random: Vec<u8>,
+    server_random: Vec<u8>
+) -> Vec<u8> {
+    let seed: Vec<u8> = concat_bytes(client_random, server_random)
+    prf_sha256(pre_master_secret, "master secret", seed, TLS12_MASTER_SECRET_LEN)
+}
+
+// RFC 5246 section 6.3: key_block = PRF(master_secret, "key expansion", server_random + client_random).
+pub fn derive_key_block(
+    master_secret: Vec<u8>,
+    server_random: Vec<u8>,
+    client_random: Vec<u8>,
+    out_len: u64
+) -> Vec<u8> {
+    let seed: Vec<u8> = concat_bytes(server_random, client_random)
+    prf_sha256(master_secret, "key expansion", seed, out_len)
+}
+
+// Constant-time byte slice equality using XOR accumulation without early content branch.
+pub fn ct_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let len_a: u64 = a.len()
+    let len_b: u64 = b.len()
+    let diff: u8 = if len_a == len_b { 0u8 } else { 1u8 }
+    let min_len: u64 = if len_a < len_b { len_a } else { len_b }
+    let i: u64 = 0u64
+    while i < min_len {
+        diff = diff | (a[i] ^ b[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
