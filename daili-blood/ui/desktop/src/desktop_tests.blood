@@ -30,3 +30,10 @@ test "pbt toggle_system_proxy and toggle_tun are involutions" (seed: u64, mut ra
     let tun_twice = toggle_tun(tun_once)
     assert tun_twice.tun_enabled == st1.tun_enabled
 }
+
+test "Windows preview describes defaults without claiming a running core" {
+    let text = preview_text(default_state())
+    assert text.contains("未启动代理内核")
+    assert text.contains("7897")
+    assert text.contains("未更改系统代理")
+}

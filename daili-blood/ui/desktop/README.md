@@ -1,11 +1,12 @@
-# Desktop UI (`ui/desktop`)
+# Daili Desktop on Windows x64
 
-The desktop GUI targets **Windows (`windows-x64`)** and uses Blood's official `pkg/ui`, `pkg/ui.app`, and `pkg/ui.desktop` packages when built on Windows.
+Run `bash scripts/package-windows.sh` at the project root on the prepared Linux
+machine. Extract `dist/daili-windows-x64.zip`, then double-click
+`daili-desktop.exe` on Windows 10 or 11. With no arguments, it shows a read-only
+preview of the defaults using Win32 MessageBoxW. The dialog does not read live
+system settings or start a proxy. With arguments, for example
+`daili-desktop.exe en global > status.txt`, it writes the text dashboard.
 
-Because the Linux validation sandbox is headless and ships Clang 14 (native Blood builds require Clang 16+), UI rendering is deferred to the `windows-latest` GitHub Actions workflow (`.github/workflows/windows.yml`).
-
-## Planned Views
-1. Dashboard / Mode Switch (`Rule` / `Global` / `Direct`) backed by `daili_types` and `daili_proxy_ipc`.
-2. Config Revision & Rollback Panel backed by `daili_config`.
-3. DNS & Rule Policy Editor backed by `daili_dns_policy` and `daili_enhance`.
-4. Snapshots & Logs View backed by `daili_backup` and `daili_observability`.
+The archive includes `daili-cli.exe` for command-line use. No web runtime,
+external proxy engine or TUN driver is bundled. The full interactive desktop
+and core control still need implementation. See [the local build guide](../../../WINDOWS.md).

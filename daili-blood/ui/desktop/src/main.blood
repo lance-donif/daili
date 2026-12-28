@@ -78,11 +78,27 @@ pub fn render_dashboard(st: DesktopState) -> str {
     "daili-desktop [100% Blood]\n  title=$title\n  locale=${st.locale}\n  mode=${st.mode}\n  $sys_lbl=${proxy_plan.enabled} (127.0.0.1:${proxy_plan.port})\n  $tun_lbl=${st.tun_enabled} (mtu=${st.tun_mtu}, valid=$mtu_ok)\n  pipe=$pipe\n  ipc_routes=$routes\n  action=$exit_lbl"
 }
 
+pub fn preview_text(st: DesktopState) -> str {
+    let mode = st.mode
+    let port = st.mixed_port
+    let mtu = st.tun_mtu
+    let routes = daili_ipc_router.all_core_routes().len()
+    "默认配置预览 · 未启动代理内核\n\n代理模式    $mode\n混合端口    $port\nTUN MTU    $mtu\n本地命令    $routes 项\n\n此窗口只读，未更改系统代理。"
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     let st = default_state()
-    let st = if args.len() >= 2 { set_locale(st, args[1]) } else { st }
-    let st = if args.len() >= 3 { set_mode(st, args[2]) } else { st }
+    if (std.os.target() is .Windows && args.len() == 0) {
+        provide { daili_platform_win32.Win32Dialog } {
+            if daili_platform_win32.show_preview("Daili", preview_text(st)) {
+                return 0
+            }
+            return 1
+        }
+    }
+    let st = if args.len() >= 1 { set_locale(st, args[0]) } else { st }
+    let st = if args.len() >= 2 { set_mode(st, args[1]) } else { st }
     let out = render_dashboard(st)
     std.sys.Stdio.write_out("${out}\n") catch {
         std.sys.IoError { .. } => return 1,

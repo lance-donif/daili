@@ -5,6 +5,7 @@ Package {
     deps: []
     ffi: Ffi {
         symbols: [
+            "MessageBoxW",
             "RegCreateKeyExW",
             "RegOpenKeyExW",
             "RegSetValueExW",

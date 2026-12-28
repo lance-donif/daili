@@ -2,7 +2,12 @@
 
 Modular rewrite of Clash Verge Rev client logic in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), targeting **Windows (`windows-x64`)** with native Linux verification (`clang-16`) and local `Xray-core v26.12.22` E2E traffic testing.
 
-## Workspace Modules (9 members)
+## Windows x64
+
+Run `bash scripts/package-windows.sh` from the project root. See the
+[offline build guide](../WINDOWS.md) for the SDK, output and smoke tests.
+
+## Selected workspace modules
 
 | Module | Responsibility | Status |
 |---|---|---|
@@ -14,9 +19,9 @@ Modular rewrite of Clash Verge Rev client logic in [Blood](https://github.com/an
 | `core/enhance` | Ordered rule prepend/append, dedupe, keyword & TLS-pinned node filters, `Select`/`UrlTest`/`Fallback` groups, patch chaining | Checked + Native Tests Passing |
 | `core/observability` | Structured JSON log formatting, rotation check, file append (`std.sys.Fs`), retry backoff, token-bucket rate budget | Checked + Native Tests Passing |
 | `core/backup` | Snapshot metadata, `BackupIndex` retention pruning, JSON encode/decode | Checked + Native Tests Passing |
-| `cli/daili-cli` | Native CLI executable (`help`, `self-check`, `route`, `fake-ip`, `check-legacy`, `ipc`, `backoff`, `prune`) | Built (`197K` Linux ELF) + Windows CI |
+| `cli/daili-cli` | Native CLI executable (`help`, `self-check`, `route`, `fake-ip`, `check-legacy`, `ipc`, `backoff`, `prune`) | Linux and local Windows x64 builds |
 | `platform/win32` | Windows WinINET / Named Pipe / Tray / Credential Manager boundary docs | Documented (CI) |
-| `ui/desktop` | Windows desktop UI plan (`pkg/ui` experimental) | Documented (CI) |
+| `ui/desktop` | Win32 default configuration preview | Local Windows GUI executable |
 
 ## Verification
 
