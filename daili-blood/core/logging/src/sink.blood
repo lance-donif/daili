@@ -1,0 +1,47 @@
+namespace daili_logging
+
+pub fn to_std_level(level: LogLevel) -> std.log.Level {
+    match level {
+        .Trace => .Trace
+        .Debug => .Debug
+        .Info => .Info
+        .Warn => .Warn
+        .Error => .Error
+        .Off => .Error
+    }
+}
+
+pub fn make_rotating_file_config(path: str, min_level: LogLevel, max_bytes: u64, keep: u8) -> log.File.Config {
+    log.File.Config {
+        path: path.clone(),
+        min_level: to_std_level(min_level),
+        max_bytes: max_bytes,
+        keep: keep,
+        create_parent_dir: true,
+    }
+}
+
+pub fn make_ring_buffer(capacity: u64, min_level: LogLevel) -> log.Ring.Buffer {
+    log.Ring.Buffer.with_min_level(capacity, to_std_level(min_level))
+}
+
+pub fn make_filter_spec(min_level: LogLevel) -> log.Filter.Spec {
+    log.Filter.Spec.level(to_std_level(min_level))
+}
+
+test "official log sink config and ring buffer bridge work cleanly" {
+    let cfg = make_rotating_file_config("/tmp/daili-test.log", .Info, 1048576u64, 3u8)
+    assert(cfg.path == "/tmp/daili-test.log")
+    assert(cfg.max_bytes == 1048576u64)
+    assert(cfg.keep == 3u8)
+    assert(cfg.create_parent_dir)
+
+    let spec = make_filter_spec(.Warn)
+    assert(spec.matches(.Error, "daili.core"))
+    assert(!spec.matches(.Info, "daili.core"))
+
+    let ring = make_ring_buffer(64u64, .Info)
+    assert(ring.cap() == 64u64)
+    assert(ring.len() == 0u64)
+    ring.close()
+}

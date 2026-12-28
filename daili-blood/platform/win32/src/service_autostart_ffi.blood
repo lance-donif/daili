@@ -1,0 +1,197 @@
+namespace daili_platform_win32
+
+pub const RUN_REGISTRY_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const AUTOSTART_VALUE_NAME: str = "Daili"
+pub const DEFAULT_PIPE_NAME: str = "\\\\.\\pipe\\daili-core"
+pub const DEFAULT_MUTEX_NAME: str = "Global\\DailiSingleInstanceMutex"
+pub const DEFAULT_TUN_ADAPTER: str = "DailiTun"
+
+// Win32 Service Control Manager & error constants
+pub const SC_MANAGER_CONNECT: u32 = 0x0001u32
+pub const SERVICE_START: u32 = 0x0010u32
+pub const SERVICE_QUERY_STATUS: u32 = 0x0004u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const SW_SHOWNORMAL: i32 = 1i32
+
+pub fn autostart_registry_value(exe_path: str) -> str {
+    "\"${exe_path}\" --silent"
+}
+
+pub fn is_valid_service_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if (n == 0 || n > 256) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < n) {
+        let b = name.byte(i)
+        if (b == 47u8 || b == 92u8 || b == 0u8) { // '/', '\\', '\0' disallowed by SCM
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+extern service Win32ScmSys {
+    fn open_sc_manager_w(
+        @ptr machine_name: Option<[u16]>,
+        @ptr database_name: Option<[u16]>,
+        dw_desired_access: u32,
+    ) -> u64 = "OpenSCManagerW"
+
+    fn open_service_w(
+        h_sc_manager: u64,
+        @ptr service_name: [u16],
+        dw_desired_access: u32,
+    ) -> u64 = "OpenServiceW"
+
+    fn start_service_w(
+        h_service: u64,
+        dw_num_service_args: u32,
+        lp_service_arg_vectors: u64,
+    ) -> i32 = "StartServiceW"
+
+    fn close_service_handle(h_sc_object: u64) -> i32 = "CloseServiceHandle"
+}
+
+extern service Win32ShellExecSys {
+    fn shell_execute_w(
+        h_wnd: u64,
+        @ptr lp_operation: [u16],
+        @ptr lp_file: [u16],
+        @ptr lp_parameters: Option<[u16]>,
+        @ptr lp_directory: Option<[u16]>,
+        n_show_cmd: i32,
+    ) -> u64 = "ShellExecuteW"
+}
+
+extern service Win32MutexSys {
+    fn create_mutex_w(
+        lp_mutex_attributes: u64,
+        b_initial_owner: i32,
+        @ptr lp_name: [u16],
+    ) -> u64 = "CreateMutexW"
+
+    fn get_last_error() -> u32 = "GetLastError"
+    fn close_handle(h_object: u64) -> i32 = "CloseHandle"
+}
+
+pub fn set_autostart_enabled(enabled: bool, exe_path: str) needs { Win32RegSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let sub_key = encode_utf16_z(RUN_REGISTRY_KEY)?
+        let hkey: u64 = 0u64
+        let disp: u32 = 0u32
+        let rc_open = Win32RegSys.reg_create_key_ex_w(
+            HKEY_CURRENT_USER,
+            sub_key,
+            0u32,
+            .None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            0u64,
+            mut hkey,
+            mut disp,
+        )
+        if (rc_open != ERROR_SUCCESS) {
+            fail Win32Error.RegistryFailed { code: rc_open }
+        }
+        defer { let _ = Win32RegSys.reg_close_key(hkey) }
+
+        let k_name = encode_utf16_z(AUTOSTART_VALUE_NAME)?
+        if (enabled) {
+            let val_bytes = encode_utf16_z_le_bytes(autostart_registry_value(exe_path))?
+            let rc = Win32RegSys.reg_set_value_ex_w(
+                hkey,
+                k_name,
+                0u32,
+                REG_SZ,
+                val_bytes,
+                val_bytes.len().to_u32(),
+            )
+            if (rc != ERROR_SUCCESS) {
+                fail Win32Error.RegistryFailed { code: rc }
+            }
+        } else {
+            let rc = Win32RegSys.reg_delete_value_w(hkey, k_name)
+            if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) {
+                fail Win32Error.RegistryFailed { code: rc }
+            }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn start_windows_service(service_name: str) needs { Win32ScmSys, Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_service_name(service_name)) {
+            fail Win32Error.InvalidName
+        }
+        let h_scm = Win32ScmSys.open_sc_manager_w(.None, .None, SC_MANAGER_CONNECT)
+        if (h_scm == 0u64) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.ServiceFailed { code: err.to_i32() }
+        }
+        defer { let _ = Win32ScmSys.close_service_handle(h_scm) }
+
+        let svc_w = encode_utf16_z(service_name)?
+        let h_svc = Win32ScmSys.open_service_w(h_scm, svc_w, SERVICE_START | SERVICE_QUERY_STATUS)
+        if (h_svc == 0u64) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.ServiceFailed { code: err.to_i32() }
+        }
+        defer { let _ = Win32ScmSys.close_service_handle(h_svc) }
+
+        let ok = Win32ScmSys.start_service_w(h_svc, 0u32, 0u64)
+        if (ok == 0i32) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.ServiceFailed { code: err.to_i32() }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+// Launch elevated helper (e.g. external Mihomo with Wintun) via UAC "runas" verb.
+// Per Microsoft Learn, ShellExecuteW returns > 32 on success.
+pub fn elevate_launch(exe_path: str, args: str) needs { Win32ShellExecSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let verb = encode_utf16_z("runas")?
+        let file_w = encode_utf16_z(exe_path)?
+        let args_w = encode_utf16_z(args)?
+        let res = Win32ShellExecSys.shell_execute_w(
+            0u64,
+            verb,
+            file_w,
+            .Some(args_w),
+            .None,
+            SW_SHOWNORMAL,
+        )
+        if (res <= 32u64) {
+            fail Win32Error.ElevationFailed { code: res }
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+// Acquire named single-instance mutex; returns handle (> 0) that caller must close on exit.
+pub fn acquire_single_instance_mutex(name: str) -> u64 needs { Win32MutexSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let name_w = encode_utf16_z(name)?
+        let h = Win32MutexSys.create_mutex_w(0u64, 1i32, name_w)
+        if (h == 0u64) {
+            let err = Win32MutexSys.get_last_error()
+            fail Win32Error.MutexFailed { code: err }
+        }
+        let err = Win32MutexSys.get_last_error()
+        if (err == ERROR_ALREADY_EXISTS) {
+            let _ = Win32MutexSys.close_handle(h)
+            fail Win32Error.AlreadyRunning
+        }
+        h
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}

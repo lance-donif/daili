@@ -1,0 +1,146 @@
+namespace daili_config_store
+
+priv fn parse_u64_ascii(s: str, fallback: u64) -> u64 {
+    if s.len() == 0 {
+        return fallback
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48 || b > 57 {
+            return fallback
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    acc
+}
+
+priv fn parse_bool_ascii(s: str, fallback: bool) -> bool {
+    if s == "true" || s == "True" || s == "TRUE" {
+        true
+    } else if s == "false" || s == "False" || s == "FALSE" {
+        false
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_theme_str(s: str) -> VergeTheme {
+    if s == "light" || s == "Light" {
+        .Light
+    } else if s == "dark" || s == "Dark" {
+        .Dark
+    } else {
+        .System
+    }
+}
+
+priv fn theme_to_str(t: VergeTheme) -> str {
+    match t {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+priv fn doc_str(doc: yaml.Doc, root: yaml.NodeId, key: str, fallback: str) -> str {
+    match doc.get(root, key) {
+        .Some(id) => doc.as_str(id) ?? fallback
+        .None => fallback
+    }
+}
+
+pub fn is_valid_yaml(raw: str) -> bool {
+    let _ = yaml.parse(raw) catch {
+        _ => return false
+    }
+    true
+}
+
+pub fn parse_verge_settings_yaml(raw: str) -> VergeSettings fails { yaml.Error } {
+    let base = default_verge_settings()
+    let doc = yaml.parse(raw)?
+    let root = match doc.root_id() {
+        .Some(id) => id
+        .None => return base
+    }
+    VergeSettings {
+        theme: parse_theme_str(doc_str(doc, root, "theme", "system")),
+        language: doc_str(doc, root, "language", base.language.clone()),
+        enable_tun: parse_bool_ascii(doc_str(doc, root, "enable_tun", "false"), base.enable_tun),
+        enable_sys_proxy: parse_bool_ascii(doc_str(doc, root, "enable_sys_proxy", "false"), base.enable_sys_proxy),
+        enable_proxy_guard: parse_bool_ascii(doc_str(doc, root, "enable_proxy_guard", "false"), base.enable_proxy_guard),
+        proxy_guard_duration_sec: parse_u64_ascii(doc_str(doc, root, "proxy_guard_duration_sec", ""), base.proxy_guard_duration_sec),
+        mixed_port: parse_u64_ascii(doc_str(doc, root, "mixed_port", ""), base.mixed_port),
+        socks_port: parse_u64_ascii(doc_str(doc, root, "socks_port", ""), base.socks_port),
+        http_port: parse_u64_ascii(doc_str(doc, root, "http_port", ""), base.http_port),
+        auto_launch: parse_bool_ascii(doc_str(doc, root, "auto_launch", "false"), base.auto_launch),
+        silent_start: parse_bool_ascii(doc_str(doc, root, "silent_start", "false"), base.silent_start),
+    }
+}
+
+pub fn render_verge_settings_yaml(s: VergeSettings) -> str {
+    let th = theme_to_str(s.theme)
+    let lang = s.language.clone()
+    let tun = if s.enable_tun { "true" } else { "false" }
+    let sysp = if s.enable_sys_proxy { "true" } else { "false" }
+    let guard = if s.enable_proxy_guard { "true" } else { "false" }
+    let auto_l = if s.auto_launch { "true" } else { "false" }
+    let silent = if s.silent_start { "true" } else { "false" }
+    "theme: ${th}\nlanguage: ${lang}\nenable_tun: ${tun}\nenable_sys_proxy: ${sysp}\nenable_proxy_guard: ${guard}\nproxy_guard_duration_sec: ${s.proxy_guard_duration_sec}\nmixed_port: ${s.mixed_port}\nsocks_port: ${s.socks_port}\nhttp_port: ${s.http_port}\nauto_launch: ${auto_l}\nsilent_start: ${silent}\n"
+}
+
+test "yaml verge settings roundtrip via official yaml 1.2.2 parser" {
+    let s = VergeSettings {
+        theme: .Dark,
+        language: "zh",
+        enable_tun: true,
+        enable_sys_proxy: true,
+        enable_proxy_guard: true,
+        proxy_guard_duration_sec: 45,
+        mixed_port: 17897,
+        socks_port: 17898,
+        http_port: 17899,
+        auto_launch: true,
+        silent_start: false,
+    }
+    let rendered = render_verge_settings_yaml(s.clone())
+    assert(is_valid_yaml(rendered.clone()))
+    let parsed = parse_verge_settings_yaml(rendered) catch {
+        _ => {
+            assert(false)
+            default_verge_settings()
+        }
+    }
+    assert(parsed == s)
+}
+
+test "pbt yaml verge settings roundtrip preserves ports and booleans" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let m: u64 = 1000 + t.pick(20000)
+    let sk: u64 = 22000 + t.pick(20000)
+    let hp: u64 = 43000 + t.pick(20000)
+    let s = VergeSettings {
+        theme: if t.pick(2) == 0 { .Light } else { .Dark },
+        language: "en",
+        enable_tun: t.pick(2) == 1,
+        enable_sys_proxy: t.pick(2) == 1,
+        enable_proxy_guard: t.pick(2) == 1,
+        proxy_guard_duration_sec: 1 + t.pick(120),
+        mixed_port: m,
+        socks_port: sk,
+        http_port: hp,
+        auto_launch: t.pick(2) == 1,
+        silent_start: t.pick(2) == 1,
+    }
+    let raw = render_verge_settings_yaml(s.clone())
+    let parsed = parse_verge_settings_yaml(raw) catch {
+        _ => {
+            assert(false)
+            default_verge_settings()
+        }
+    }
+    assert(parsed == s)
+}

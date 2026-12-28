@@ -1,0 +1,91 @@
+namespace daili_desktop
+
+pub struct DesktopState {
+    pub locale: str,
+    pub mode: str,
+    pub mixed_port: u64,
+    pub system_proxy_enabled: bool,
+    pub tun_enabled: bool,
+    pub tun_mtu: u64,
+}
+
+pub fn default_state() -> DesktopState {
+    DesktopState {
+        locale: "zh",
+        mode: "rule",
+        mixed_port: 7897,
+        system_proxy_enabled: false,
+        tun_enabled: false,
+        tun_mtu: 1500,
+    }
+}
+
+pub fn set_mode(st: DesktopState, raw_mode: str) -> DesktopState {
+    let norm = daili_config_render.normalize_mode(raw_mode)
+    DesktopState {
+        locale: st.locale.clone(),
+        mode: norm,
+        mixed_port: st.mixed_port,
+        system_proxy_enabled: st.system_proxy_enabled,
+        tun_enabled: st.tun_enabled,
+        tun_mtu: st.tun_mtu,
+    }
+}
+
+pub fn set_locale(st: DesktopState, raw_lang: str) -> DesktopState {
+    let lang = daili_i18n_v2.current_language(raw_lang)
+    DesktopState {
+        locale: lang,
+        mode: st.mode.clone(),
+        mixed_port: st.mixed_port,
+        system_proxy_enabled: st.system_proxy_enabled,
+        tun_enabled: st.tun_enabled,
+        tun_mtu: st.tun_mtu,
+    }
+}
+
+pub fn toggle_system_proxy(st: DesktopState) -> DesktopState {
+    DesktopState {
+        locale: st.locale.clone(),
+        mode: st.mode.clone(),
+        mixed_port: st.mixed_port,
+        system_proxy_enabled: !st.system_proxy_enabled,
+        tun_enabled: st.tun_enabled,
+        tun_mtu: st.tun_mtu,
+    }
+}
+
+pub fn toggle_tun(st: DesktopState) -> DesktopState {
+    DesktopState {
+        locale: st.locale.clone(),
+        mode: st.mode.clone(),
+        mixed_port: st.mixed_port,
+        system_proxy_enabled: st.system_proxy_enabled,
+        tun_enabled: !st.tun_enabled,
+        tun_mtu: st.tun_mtu,
+    }
+}
+
+pub fn render_dashboard(st: DesktopState) -> str {
+    let title = daili_i18n_v2.translate(st.locale.clone(), "tray.dashboard")
+    let sys_lbl = daili_i18n_v2.translate(st.locale.clone(), "tray.systemProxy")
+    let tun_lbl = daili_i18n_v2.translate(st.locale.clone(), "tray.tunMode")
+    let exit_lbl = daili_i18n_v2.translate(st.locale.clone(), "tray.exit")
+    let pipe = daili_platform_win32.default_pipe_name()
+    let proxy_plan = daili_platform_win32.make_proxy_plan(st.system_proxy_enabled, st.mixed_port)
+    let mtu_ok = daili_sysproxy_tun.validate_tun_mtu(st.tun_mtu)
+    let routes = daili_ipc_router.all_core_routes().len()
+    "daili-desktop [100% Blood]\n  title=$title\n  locale=${st.locale}\n  mode=${st.mode}\n  $sys_lbl=${proxy_plan.enabled} (127.0.0.1:${proxy_plan.port})\n  $tun_lbl=${st.tun_enabled} (mtu=${st.tun_mtu}, valid=$mtu_ok)\n  pipe=$pipe\n  ipc_routes=$routes\n  action=$exit_lbl"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let st = default_state()
+    let st = if args.len() >= 2 { set_locale(st, args[1]) } else { st }
+    let st = if args.len() >= 3 { set_mode(st, args[2]) } else { st }
+    let out = render_dashboard(st)
+    std.sys.Stdio.write_out("${out}\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

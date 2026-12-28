@@ -1,0 +1,13 @@
+namespace daili_platform_win32
+
+pub fn default_pipe_name() -> str {
+    DEFAULT_PIPE_NAME
+}
+
+pub fn default_mutex_name() -> str {
+    DEFAULT_MUTEX_NAME
+}
+
+pub fn tun_adapter_name() -> str {
+    DEFAULT_TUN_ADAPTER
+}

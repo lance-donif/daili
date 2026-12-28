@@ -1,0 +1,70 @@
+namespace daili_dns_policy
+
+@derive(Copy, Eq, Show)
+pub enum CidrRouteAction {
+    Direct
+    Proxy
+    Reject
+    FakeIpBypass
+}
+
+pub struct CidrPolicyTable {
+    priv v4: trie.Ipv4Table<CidrRouteAction>,
+    priv v6: trie.Ipv6Table<CidrRouteAction>,
+}
+
+pub fn new_cidr_table() -> CidrPolicyTable {
+    CidrPolicyTable {
+        v4: trie.Ipv4Table.new<CidrRouteAction>(),
+        v6: trie.Ipv6Table.new<CidrRouteAction>(),
+    }
+}
+
+pub fn add_v4_rule(mut t: CidrPolicyTable, cidr: str, action: CidrRouteAction) fails { trie.Error } {
+    let net = trie.Ipv4Net.parse(cidr)?
+    t.v4.insert(net, action)
+}
+
+pub fn add_v6_rule(mut t: CidrPolicyTable, cidr: str, action: CidrRouteAction) fails { trie.Error } {
+    let net = trie.Ipv6Net.parse(cidr)?
+    t.v6.insert(net, action)
+}
+
+pub fn match_v4(t: CidrPolicyTable, a: u8, b: u8, c: u8, d: u8) -> Option<CidrRouteAction> {
+    let ip = std.sys.Ipv4Addr.from_octets([a, b, c, d])
+    match t.v4.longest_prefix_view(ip) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+test "trie cidr LPM selects most specific IPv4 prefix" {
+    let t = new_cidr_table()
+    let ok = try {
+        add_v4_rule(mut t, "0.0.0.0/0", .Proxy)?
+        add_v4_rule(mut t, "10.0.0.0/8", .Direct)?
+        add_v4_rule(mut t, "10.42.0.0/16", .Reject)?
+        true
+    } catch {
+        _ => false
+    }
+    assert(ok)
+    assert(match_v4(t, 8u8, 8u8, 8u8, 8u8) == .Some(.Proxy))
+    assert(match_v4(t, 10u8, 1u8, 2u8, 3u8) == .Some(.Direct))
+    assert(match_v4(t, 10u8, 42u8, 9u8, 1u8) == .Some(.Reject))
+}
+
+test "pbt trie subnet rule always overrides supernet across arbitrary host octet" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let t = new_cidr_table()
+    let ok = try {
+        add_v4_rule(mut t, "192.168.0.0/16", .Direct)?
+        add_v4_rule(mut t, "192.168.100.0/24", .Reject)?
+        true
+    } catch {
+        _ => false
+    }
+    assert(ok)
+    let host = tape.pick(256).to_u8()
+    assert(match_v4(t, 192u8, 168u8, 100u8, host) == .Some(.Reject))
+}

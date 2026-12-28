@@ -1,0 +1,43 @@
+Package {
+    name: "daili_platform_win32"
+    version: "0.1.0"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "RegCreateKeyExW",
+            "RegOpenKeyExW",
+            "RegSetValueExW",
+            "RegQueryValueExW",
+            "RegDeleteValueW",
+            "RegCloseKey",
+            "InternetSetOptionW",
+            "Shell_NotifyIconW",
+            "RegisterHotKey",
+            "UnregisterHotKey",
+            "OpenSCManagerW",
+            "OpenServiceW",
+            "StartServiceW",
+            "CloseServiceHandle",
+            "ShellExecuteW",
+            "CreateMutexW",
+            "GetLastError",
+            "CloseHandle",
+        ]
+        windows: Link {
+            libs: [
+                "advapi32",
+                "wininet",
+                "shell32",
+                "user32",
+                "kernel32",
+            ]
+        }
+    }
+    windows: Windows {
+        product: "Daili Desktop"
+        description: "Daili proxy control plane (external Mihomo + Wintun)"
+        company: "Daili"
+        copyright: "Copyright (c) 2026 Daili"
+    }
+}

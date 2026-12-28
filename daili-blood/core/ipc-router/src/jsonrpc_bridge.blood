@@ -1,0 +1,64 @@
+namespace daili_ipc_router
+
+pub struct DailiRpcHandler {
+    pub active_mode: str,
+}
+
+impl jsonrpc.Handler for DailiRpcHandler {
+    fn call(mut h: DailiRpcHandler, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        let mb = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < req.method_raw.len() {
+            mb.push_byte(req.method_raw[i])
+            i = i + 1u64
+        }
+        let m = mb.to_str() ?? ""
+        if m == "daili.ping" {
+            out.str("pong")
+        } else if m == "daili.mode" {
+            out.str(h.active_mode.clone())
+        } else if m == "daili.routes.count" {
+            out.u64(54u64)
+        } else {
+            let route = resolve_route(m.clone())
+            if route.domain != .Unknown {
+                out.bool(true)
+            } else {
+                fail jsonrpc.RpcError {
+                    code: jsonrpc.ERR_METHOD_NOT_FOUND,
+                    message: "method not found",
+                    data: .None,
+                }
+            }
+        }
+    }
+
+    fn notify(mut h: DailiRpcHandler, req: jsonrpc.RequestView) {
+        let _ = h
+        let _ = req
+    }
+}
+
+pub fn dispatch_jsonrpc_str(active_mode: str, payload: str) -> Option<str> {
+    let handler = DailiRpcHandler { active_mode: active_mode.clone() }
+    let srv = jsonrpc.Server.new<DailiRpcHandler>(move handler)
+    srv.handle_str(payload)
+}
+
+test "official jsonrpc server dispatches ping and known IPC routes" {
+    let ping_resp = dispatch_jsonrpc_str("rule", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daili.ping\"}")
+    match ping_resp {
+        .Some(body) => assert(body.contains("\"result\":\"pong\""))
+        .None => assert(false)
+    }
+    let route_resp = dispatch_jsonrpc_str("rule", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_verge_config\"}")
+    match route_resp {
+        .Some(body) => assert(body.contains("\"result\":true"))
+        .None => assert(false)
+    }
+    let miss_resp = dispatch_jsonrpc_str("rule", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown.cmd\"}")
+    match miss_resp {
+        .Some(body) => assert(body.contains("-32601"))
+        .None => assert(false)
+    }
+}

@@ -1,0 +1,84 @@
+namespace daili_platform_win32
+
+test "win32 proxy plan and defaults" {
+    assert DEFAULT_PIPE_NAME == "\\\\.\\pipe\\daili-core"
+    assert DEFAULT_MUTEX_NAME == "Global\\DailiSingleInstanceMutex"
+    assert DEFAULT_TUN_ADAPTER == "DailiTun"
+    assert proxy_server_value(7897) == "127.0.0.1:7897"
+    let p = make_proxy_plan(true, 7897)
+    assert p.enabled
+    assert registry_enable_flag(p) == 1u32
+    let bad = make_proxy_plan(true, 99999)
+    assert !bad.enabled
+    assert registry_enable_flag(bad) == 0u32
+    assert autostart_registry_value("C:\\daili\\daili-desktop.exe") == "\"C:\\daili\\daili-desktop.exe\" --silent"
+}
+
+test "win32 NotifyIconDataW x64 ABI layout matches Microsoft Learn" {
+    assert std.mem.size_of<WinGuid>() == 16u64
+    assert std.mem.align_of<WinGuid>() == 4u64
+    assert std.mem.size_of<NotifyIconDataW>() == NOTIFYICONDATAW_X64_SIZE
+    assert std.mem.align_of<NotifyIconDataW>() == 8u64
+    let nid = empty_notify_icon_data(0u64, 1u32, 0x8001u32)
+    assert nid.cb_size == 976u32
+}
+
+test "win32 UTF-16LE encoding handles ASCII, BMP, and surrogate pairs" {
+    let a = encode_utf16_z("A")?
+    assert a.len() == 2 && a[0] == 0x0041u16 && a[1] == 0u16
+    let b = encode_utf16_z("中")?
+    assert b.len() == 2 && b[0] == 0x4E2Du16 && b[1] == 0u16
+    // U+1F600 (😀) -> D83D DE00 + NUL
+    let c = encode_utf16_z("😀")?
+    assert c.len() == 3 && c[0] == 0xD83Du16 && c[1] == 0xDE00u16 && c[2] == 0u16
+    let le = encode_u32_le_bytes(0x01020304u32)
+    assert le.len() == 4 && le[0] == 0x04u8 && le[1] == 0x03u8 && le[2] == 0x02u8 && le[3] == 0x01u8
+}
+
+test "win32 hotkey modifiers and service name validation" {
+    let m = build_hotkey_modifiers(true, true, false, false, true)
+    assert m == (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT)
+    assert is_valid_app_hotkey_id(0i32)
+    assert is_valid_app_hotkey_id(0xBFFFi32)
+    assert !is_valid_app_hotkey_id(-1i32)
+    assert !is_valid_app_hotkey_id(0xC000i32)
+    assert is_valid_service_name("daili_helper_service")
+    assert !is_valid_service_name("")
+    assert !is_valid_service_name("bad/name")
+    assert !is_valid_service_name("bad\\name")
+}
+
+test "pbt proxy plan rejects out-of-range ports" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let enabled: bool = random.pick(2) == 1
+    let port: u64 = match random.pick(4) {
+        0 => 0
+        1 => 65536
+        2 => 7897
+        _ => 17890
+    }
+    let plan = make_proxy_plan(enabled, port)
+    if (port == 0 || port > 65535) {
+        assert !plan.enabled
+        assert registry_enable_flag(plan) == 0u32
+    } else {
+        assert plan.enabled == enabled
+        assert plan.port == port
+    }
+}
+
+test "pbt tip truncation never exceeds 127 units and always NUL-terminates" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n: u64 = random.pick(160)
+    let s: str = ""
+    let i: u64 = 0
+    while (i < n) {
+        s = "${s}x"
+        i += 1
+    }
+    let buf: [u16; 128] = [0u16; 128]
+    let written = write_tip_utf16(mut buf, s)?
+    assert written <= 127u64
+    assert buf[written] == 0u16
+    assert buf[127] == 0u16
+}

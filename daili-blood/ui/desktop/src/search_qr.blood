@@ -1,0 +1,49 @@
+namespace daili_desktop
+
+pub fn fuzzy_search_nodes(query: str, names: Vec<str>) -> Vec<str> {
+    if query.len() == 0 {
+        return names.clone()
+    }
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = matcher.rank_lines(query, names.view_of(), 0u64, fuzzy.QueryMode.Fuzzy)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < ranked.len() {
+        let idx = ranked[i].index
+        if idx < names.len() {
+            out.push(names[idx].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn count_yaml_syntax_spans(line: str) -> u64 {
+    let lexer = syntax.start("yaml")
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    spans.len()
+}
+
+pub fn encode_node_qr_size(uri: str) -> Option<u64> {
+    match qr.encode_str(uri) {
+        .Some(matrix) => .Some(matrix.size)
+        .None => .None
+    }
+}
+
+test "desktop fuzzy search, yaml syntax lexer, and blood-qr encode work together" {
+    let nodes: Vec<str> = ["JP Tokyo 01", "US Oregon 02", "SG Direct 03"]
+    let hit = fuzzy_search_nodes("tokyo", nodes)
+    assert(hit.len() == 1)
+    assert(hit[0] == "JP Tokyo 01")
+
+    let spans = count_yaml_syntax_spans("mixed-port: 7897")
+    assert(spans > 0)
+
+    let sz = encode_node_qr_size("vless://user@example.com:443?security=tls#JP-01")
+    match sz {
+        .Some(n) => assert(n >= 21)
+        .None => assert(false)
+    }
+}

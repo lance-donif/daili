@@ -1,0 +1,204 @@
+namespace daili_platform_win32
+
+// Shell_NotifyIconW messages & flags (shellapi.h, Microsoft Learn verified)
+pub const NIM_ADD: u32 = 0x00000000u32
+pub const NIM_MODIFY: u32 = 0x00000001u32
+pub const NIM_DELETE: u32 = 0x00000002u32
+pub const NIM_SETVERSION: u32 = 0x00000004u32
+
+pub const NIF_MESSAGE: u32 = 0x00000001u32
+pub const NIF_ICON: u32 = 0x00000002u32
+pub const NIF_TIP: u32 = 0x00000004u32
+pub const NIF_STATE: u32 = 0x00000008u32
+pub const NIF_INFO: u32 = 0x00000010u32
+pub const NIF_GUID: u32 = 0x00000020u32
+pub const NIF_REALTIME: u32 = 0x00000040u32
+pub const NIF_SHOWTIP: u32 = 0x00000080u32
+
+// RegisterHotKey modifiers (winuser.h, Microsoft Learn verified)
+pub const MOD_ALT: u32 = 0x0001u32
+pub const MOD_CONTROL: u32 = 0x0002u32
+pub const MOD_SHIFT: u32 = 0x0004u32
+pub const MOD_WIN: u32 = 0x0008u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+
+// Windows GUID (16 bytes, align 4)
+@repr(C) @derive(Copy)
+pub struct WinGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+// Vista+ NOTIFYICONDATAW (Windows x64 LLP64 layout, 976 bytes, align 8)
+@repr(C) @derive(Copy)
+pub struct NotifyIconDataW {
+    pub cb_size: u32
+    pub h_wnd: u64
+    pub u_id: u32
+    pub u_flags: u32
+    pub u_callback_message: u32
+    pub h_icon: u64
+    pub sz_tip: [u16; 128]
+    pub dw_state: u32
+    pub dw_state_mask: u32
+    pub sz_info: [u16; 256]
+    pub u_timeout_or_version: u32
+    pub sz_info_title: [u16; 64]
+    pub dw_info_flags: u32
+    pub guid_item: WinGuid
+    pub h_balloon_icon: u64
+}
+
+pub const NOTIFYICONDATAW_X64_SIZE: u64 = 976u64
+
+pub fn empty_notify_icon_data(hwnd: u64, icon_id: u32, callback_msg: u32) -> NotifyIconDataW {
+    NotifyIconDataW {
+        cb_size: std.mem.size_of<NotifyIconDataW>().to_u32(),
+        h_wnd: hwnd,
+        u_id: icon_id,
+        u_flags: NIF_MESSAGE | NIF_TIP,
+        u_callback_message: callback_msg,
+        h_icon: 0u64,
+        sz_tip: [0u16; 128],
+        dw_state: 0u32,
+        dw_state_mask: 0u32,
+        sz_info: [0u16; 256],
+        u_timeout_or_version: 0u32,
+        sz_info_title: [0u16; 64],
+        dw_info_flags: 0u32,
+        guid_item: WinGuid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] },
+        h_balloon_icon: 0u64,
+    }
+}
+
+// Copy UTF-8 tooltip into fixed WCHAR[128] buffer, preserving NUL terminator at index <= 127.
+pub fn write_tip_utf16(mut dst: [u16; 128], tip: str) -> u64 fails { Win32Error } {
+    let encoded: Vec<u16> = encode_utf16_z(tip)?
+    let i: u64 = 0
+    while (i < 128) {
+        dst[i] = 0u16
+        i += 1
+    }
+    let max_units: u64 = 127
+    let copied: u64 = 0
+    while (copied < max_units && copied < encoded.len()) {
+        let u = encoded[copied]
+        if (u == 0u16) {
+            break
+        }
+        // Avoid splitting a UTF-16 high surrogate at the truncation boundary (index 126).
+        if (copied == max_units - 1 && u >= 0xD800u16 && u <= 0xDBFFu16) {
+            break
+        }
+        dst[copied] = u
+        copied += 1
+    }
+    dst[copied] = 0u16
+    copied
+}
+
+pub fn build_hotkey_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool, norepeat: bool) -> u32 {
+    let m: u32 = 0u32
+    if (ctrl) { m = m | MOD_CONTROL }
+    if (alt) { m = m | MOD_ALT }
+    if (shift) { m = m | MOD_SHIFT }
+    if (win) { m = m | MOD_WIN }
+    if (norepeat) { m = m | MOD_NOREPEAT }
+    m
+}
+
+pub fn is_valid_app_hotkey_id(id: i32) -> bool {
+    id >= 0i32 && id <= 0xBFFFi32
+}
+
+extern service Win32ShellTraySys {
+    fn shell_notify_icon_w(
+        dw_message: u32,
+        mut lp_data: NotifyIconDataW,
+    ) -> i32 = "Shell_NotifyIconW"
+}
+
+extern service Win32HotKeySys {
+    fn register_hot_key(
+        h_wnd: u64,
+        id: i32,
+        fs_modifiers: u32,
+        vk: u32,
+    ) -> i32 = "RegisterHotKey"
+
+    fn unregister_hot_key(
+        h_wnd: u64,
+        id: i32,
+    ) -> i32 = "UnregisterHotKey"
+}
+
+pub fn tray_add(hwnd: u64, icon_id: u32, callback_msg: u32, h_icon: u64, tip: str) needs { Win32ShellTraySys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let nid = empty_notify_icon_data(hwnd, icon_id, callback_msg)
+        nid.h_icon = h_icon
+        if (h_icon != 0u64) {
+            nid.u_flags = nid.u_flags | NIF_ICON
+        }
+        let _ = write_tip_utf16(mut nid.sz_tip, tip)?
+        let ok = Win32ShellTraySys.shell_notify_icon_w(NIM_ADD, mut nid)
+        if (ok == 0i32) {
+            fail Win32Error.TrayFailed
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn tray_update_tip(hwnd: u64, icon_id: u32, tip: str) needs { Win32ShellTraySys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let nid = empty_notify_icon_data(hwnd, icon_id, 0u32)
+        nid.u_flags = NIF_TIP
+        let _ = write_tip_utf16(mut nid.sz_tip, tip)?
+        let ok = Win32ShellTraySys.shell_notify_icon_w(NIM_MODIFY, mut nid)
+        if (ok == 0i32) {
+            fail Win32Error.TrayFailed
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn tray_delete(hwnd: u64, icon_id: u32) needs { Win32ShellTraySys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let nid = empty_notify_icon_data(hwnd, icon_id, 0u32)
+        nid.u_flags = 0u32
+        let ok = Win32ShellTraySys.shell_notify_icon_w(NIM_DELETE, mut nid)
+        if (ok == 0i32) {
+            fail Win32Error.TrayFailed
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn register_global_hotkey(hwnd: u64, id: i32, modifiers: u32, vk: u32) needs { Win32HotKeySys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        if (!is_valid_app_hotkey_id(id)) {
+            fail Win32Error.HotKeyFailed
+        }
+        let ok = Win32HotKeySys.register_hot_key(hwnd, id, modifiers, vk)
+        if (ok == 0i32) {
+            fail Win32Error.HotKeyFailed
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
+pub fn unregister_global_hotkey(hwnd: u64, id: i32) needs { Win32HotKeySys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let ok = Win32HotKeySys.unregister_hot_key(hwnd, id)
+        if (ok == 0i32) {
+            fail Win32Error.HotKeyFailed
+        }
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}

@@ -1,0 +1,100 @@
+namespace daili_enhance_engine
+
+@derive(Copy, Eq, Show)
+pub struct BloodJsPolicy {
+    pub step_budget: u64,
+    pub memory_limit: u64,
+    pub deadline_ms: u64,
+    pub max_call_depth: u64,
+}
+
+pub fn default_bloodjs_policy() -> BloodJsPolicy {
+    BloodJsPolicy {
+        step_budget: 5_000_000u64,
+        memory_limit: 33_554_432u64,
+        deadline_ms: 0u64,
+        max_call_depth: 128u64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct BloodJsOutcome {
+    pub ok: bool,
+    pub config_json: str,
+    pub error_kind: str,
+    pub error_message: str,
+    pub log_count: u64,
+}
+
+pub fn run_bloodjs_profile_script(
+    script_src: str,
+    config_json: str,
+    policy: BloodJsPolicy,
+) -> BloodJsOutcome {
+    let opts = bloodjs.SandboxOptions {
+        step_budget: policy.step_budget,
+        memory_limit: policy.memory_limit,
+        deadline_ms: policy.deadline_ms,
+        max_call_depth: policy.max_call_depth,
+    }
+    let host = bloodjs.SandboxHost.new(opts)
+    let combined = "${script_src}\n;(typeof main === 'function' ? main(__daili_config__) : __daili_config__);"
+    let out: str = try {
+        host.install_structured_console()?
+        host.set_global_json("__daili_config__", config_json.clone())?
+        let val = host.eval_sync("profile.js", combined)?
+        match host.to_json_opt(val)? {
+            .Some(s) => s
+            .None => config_json.clone()
+        }
+    } catch {
+        e => {
+            let info = bloodjs.classify_js_error(e)
+            let logs = host.take_log_entries()
+            return BloodJsOutcome {
+                ok: false,
+                config_json: config_json.clone(),
+                error_kind: info.kind,
+                error_message: info.message,
+                log_count: logs.len(),
+            }
+        }
+    }
+    let logs = host.take_log_entries()
+    BloodJsOutcome {
+        ok: true,
+        config_json: out,
+        error_kind: "",
+        error_message: "",
+        log_count: logs.len(),
+    }
+}
+
+test "bloodjs executes Clash Verge main(config) script in zero-cap sandbox" {
+    let script = "function main(config) { config.mode = 'rule'; config.mixed_port = 7897; return config; }"
+    let input = "{\"mode\":\"global\",\"mixed_port\":7890}"
+    let res = run_bloodjs_profile_script(script, input, default_bloodjs_policy())
+    assert(res.ok)
+    assert(res.config_json.contains("\"mode\":\"rule\""))
+    assert(res.config_json.contains("7897"))
+}
+
+test "bloodjs infinite loop hits step_budget and falls back to original config" {
+    let policy = BloodJsPolicy {
+        step_budget: 2000u64,
+        memory_limit: 8_388_608u64,
+        deadline_ms: 0u64,
+        max_call_depth: 64u64,
+    }
+    let input = "{\"mode\":\"direct\"}"
+    let res = run_bloodjs_profile_script("function main(c) { while (true) {} return c; }", input, policy)
+    assert(!res.ok)
+    assert(res.config_json == input)
+}
+
+test "bloodjs syntax error falls back safely without crashing" {
+    let input = "{\"mixed_port\":7897}"
+    let res = run_bloodjs_profile_script("function main( { broken", input, default_bloodjs_policy())
+    assert(!res.ok)
+    assert(res.config_json == input)
+}

@@ -2,5 +2,5 @@ Package {
     name: "daili_backup"
     version: "0.1.0"
     caps: []
-    deps: []
+    deps: [Dep { name: "zip", source: .Blood }]
 }

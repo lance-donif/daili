@@ -4,5 +4,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
+        Dep { name: "trie", source: .Blood },
     ]
 }
