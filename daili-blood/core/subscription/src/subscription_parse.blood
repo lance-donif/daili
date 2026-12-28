@@ -1,0 +1,595 @@
+namespace daili_subscription
+
+@derive(Copy, Eq, Show)
+pub enum SubscriptionFormat {
+    Clash
+    V2Ray
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct SubscriptionDocument {
+    pub format: SubscriptionFormat
+    pub yaml_text: str
+    pub names: Vec<str>
+    pub mode: str
+    pub proxy_count: u64
+    pub group_count: u64
+    pub rule_count: u64
+}
+
+@derive(Eq, Show)
+pub struct V2Node {
+    pub name: str
+    pub kind: str
+    pub server: str
+    pub port: u64
+    pub uuid: str
+    pub password: str
+    pub cipher: str
+    pub alter_id: u64
+    pub tls: bool
+    pub network: str
+    pub path: str
+    pub host: str
+}
+
+fn sr_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+fn sr_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn sr_rfind_byte(s: str, target: u8) -> i64 {
+    let i: i64 = s.len().to_i64() - 1
+    while i >= 0 {
+        if s.byte(i.to_u64()) == target {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+fn sr_find(s: str, needle: str) -> i64 {
+    let hit: Option<u64> = try { .Some(s.find(needle)?) } catch { NotFound => .None }
+    match hit {
+        .Some(p) => p.to_i64()
+        .None => -1,
+    }
+}
+
+fn sr_hex_val(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u64())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 65 + 10).to_u64())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 97 + 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn sr_percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let h1 = sr_hex_val(s.byte(i + 1))
+            let h2 = sr_hex_val(s.byte(i + 2))
+            if h1 is .Some(a) && h2 is .Some(c) {
+                out.push_byte((a * 16 + c).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn sr_yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+fn sr_decode_base64_text(s: str) -> Option<str> {
+    let clean = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            clean.push_byte(b)
+        }
+        i += 1
+    }
+    let txt = clean.to_str() catch { std.Malformed { .. } => return .None }
+    if txt.is_empty() {
+        return .None
+    }
+    let bytes = try {
+        std.enc.base64_decode_vec_with(txt.clone(), .Standard, .Lenient)?
+    } catch {
+        std.Malformed { .. } => std.enc.base64_decode_vec_with(txt.clone(), .Url, .Lenient) catch { std.Malformed { .. } => return .None },
+    }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+fn sr_json_str(v: std.json.Value, key: str) -> Option<str> {
+    let node = v.get(key.clone()) catch { NotFound => return .None }
+    node.as_str()
+}
+
+fn sr_json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let node = v.get(key.clone()) catch { NotFound => return .None }
+    match node.as_u64() {
+        .Some(n) => .Some(n)
+        .None => match node.as_str() {
+            .Some(s) => parse_u64_strict(s),
+            .None => .None,
+        }
+    }
+}
+
+fn sr_json_boolish(v: std.json.Value, key: str) -> bool {
+    let node = v.get(key.clone()) catch { NotFound => return false }
+    if node.as_bool() is .Some(b) {
+        return b
+    }
+    match node.as_str() {
+        .Some(s) => {
+            let l = sr_lower(s)
+            l == "true" || l == "tls" || l == "1"
+        }
+        .None => match node.as_u64() {
+            .Some(n) => n != 0
+            .None => false
+        },
+    }
+}
+
+fn sr_query_param(query: str, key: str) -> Option<str> {
+    let parts = query.split("&")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        let eq = sr_find(part.clone(), "=")
+        if eq >= 0 {
+            let eu = eq.to_u64()
+            let k = part[0..eu]
+            if eq_ignore_ascii_case(k.clone(), key.clone()) {
+                return .Some(sr_percent_decode(part[(eu + 1)..part.len()].clone()))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn sr_parse_hostport(hp: str) -> Option<(str, u64)> {
+    if hp.is_empty() {
+        return .None
+    }
+    if hp.byte(0) == 91 {
+        let close = sub_find_byte_from(hp.clone(), 93, 0)
+        if close < 0 {
+            return .None
+        }
+        let cu = close.to_u64()
+        let host = hp[1..cu].clone()
+        if cu + 1 >= hp.len() || hp.byte(cu + 1) != 58 {
+            return .None
+        }
+        let .Some(port) = parse_u64_strict(hp[(cu + 2)..hp.len()].clone()) else { return .None }
+        if port == 0 || port > 65535 {
+            return .None
+        }
+        .Some((host, port))
+    } else {
+        let colon = sr_rfind_byte(hp.clone(), 58)
+        if colon < 0 {
+            return .None
+        }
+        let cu = colon.to_u64()
+        let host = hp[0..cu].clone()
+        let .Some(port) = parse_u64_strict(hp[(cu + 1)..hp.len()].clone()) else { return .None }
+        if host.is_empty() || port == 0 || port > 65535 {
+            return .None
+        }
+        .Some((host, port))
+    }
+}
+
+fn sr_parse_vmess(payload: str) -> Option<V2Node> {
+    let json_text = sr_decode_base64_text(payload.clone())? 
+    let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .None }
+    let server = sr_json_str(v.clone(), "add") ?? ""
+    let port = sr_json_u64(v.clone(), "port") ?? 0u64
+    if server.is_empty() || port == 0 || port > 65535 {
+        return .None
+    }
+    let name = sr_json_str(v.clone(), "ps") ?? ""
+    if name.is_empty() {
+        name = "vmess-${server}:${port}"
+    }
+    let uuid = sr_json_str(v.clone(), "id") ?? ""
+    let cipher = sr_json_str(v.clone(), "scy") ?? "auto"
+    let network = sr_json_str(v.clone(), "net") ?? "tcp"
+    let path = sr_json_str(v.clone(), "path") ?? ""
+    let host = sr_json_str(v.clone(), "host") ?? ""
+    let alter_id = sr_json_u64(v.clone(), "aid") ?? 0u64
+    let tls = sr_json_boolish(v.clone(), "tls")
+    .Some(V2Node {
+        name: name,
+        kind: "vmess".clone(),
+        server: server,
+        port: port,
+        uuid: uuid,
+        password: "".clone(),
+        cipher: cipher,
+        alter_id: alter_id,
+        tls: tls,
+        network: network,
+        path: path,
+        host: host,
+    })
+}
+
+fn sr_parse_ss(main: str) -> Option<(str, str, str, u64)> {
+    let at = sr_rfind_byte(main.clone(), 64)
+    if at >= 0 {
+        let au = at.to_u64()
+        let userinfo_raw = main[0..au].clone()
+        let hostport = main[(au + 1)..main.len()].clone()
+        let (host, port) = sr_parse_hostport(hostport.clone())?
+        let userinfo: str = if userinfo_raw.contains(":") {
+            sr_percent_decode(userinfo_raw)
+        } else {
+            sr_decode_base64_text(userinfo_raw) ?? ""
+        }
+        let colon = sr_find(userinfo.clone(), ":")
+        if colon < 0 {
+            return .None
+        }
+        let cu = colon.to_u64()
+        let method = userinfo[0..cu].clone()
+        let pass = userinfo[(cu + 1)..userinfo.len()].clone()
+        .Some((method, pass, host, port))
+    } else {
+        let decoded = sr_decode_base64_text(main.clone())?
+        let at2 = sr_rfind_byte(decoded.clone(), 64)
+        if at2 < 0 {
+            return .None
+        }
+        let au = at2.to_u64()
+        let userinfo = decoded[0..au].clone()
+        let hostport = decoded[(au + 1)..decoded.len()].clone()
+        let (host, port) = sr_parse_hostport(hostport)?
+        let colon = sr_find(userinfo.clone(), ":")
+        if colon < 0 {
+            return .None
+        }
+        let cu = colon.to_u64()
+        .Some((userinfo[0..cu].clone(), userinfo[(cu + 1)..userinfo.len()].clone(), host, port))
+    }
+}
+
+fn sr_parse_uri_node(line: str) -> Option<V2Node> {
+    let sep = sr_find(line.clone(), "://")
+    if sep < 0 {
+        return .None
+    }
+    let su = sep.to_u64()
+    let scheme = sr_lower(line[0..su].clone())
+    if scheme.is_empty() {
+        return .None
+    }
+    let rest = line[(su + 3)..line.len()].clone()
+    if rest.is_empty() {
+        return .None
+    }
+    if scheme == "vmess" {
+        return sr_parse_vmess(rest)
+    }
+    let hash = sr_rfind_byte(rest.clone(), 35)
+    let name_from_frag: Option<str> = if hash >= 0 {
+        let h = hash.to_u64()
+        let n = sr_trim(sr_percent_decode(rest[(h + 1)..rest.len()].clone()))
+        if n.is_empty() { .None } else { .Some(n) }
+    } else {
+        .None
+    }
+    let no_frag: str = if hash >= 0 { rest[0..hash.to_u64()].clone() } else { rest.clone() }
+    let qpos = sr_find(no_frag.clone(), "?")
+    let main: str = if qpos >= 0 { no_frag[0..qpos.to_u64()].clone() } else { no_frag.clone() }
+    let query: str = if qpos >= 0 { no_frag[(qpos.to_u64() + 1)..no_frag.len()].clone() } else { "".clone() }
+    if scheme == "ss" {
+        let (method, pass, host, port) = sr_parse_ss(main.clone())?
+        let name = match name_from_frag {
+            .Some(n) => n
+            .None => "ss-${host}:${port}",
+        }
+        return .Some(V2Node {
+            name: name,
+            kind: "ss".clone(),
+            server: host,
+            port: port,
+            uuid: "".clone(),
+            password: pass,
+            cipher: method,
+            alter_id: 0u64,
+            tls: false,
+            network: "tcp".clone(),
+            path: "".clone(),
+            host: "".clone(),
+        })
+    }
+    let at = sr_rfind_byte(main.clone(), 64)
+    if at < 0 {
+        return .None
+    }
+    let au = at.to_u64()
+    let userinfo = sr_percent_decode(main[0..au].clone())
+    let hp = main[(au + 1)..main.len()].clone()
+    let (host, port) = sr_parse_hostport(hp)?
+    let network = sr_query_param(query.clone(), "type".clone()) ?? sr_query_param(query.clone(), "net".clone()) ?? "tcp"
+    let path = sr_query_param(query.clone(), "path".clone()) ?? ""
+    let qhost = sr_query_param(query.clone(), "host".clone()) ?? ""
+    let sec = sr_lower(sr_query_param(query.clone(), "security".clone()) ?? "")
+    let tls = sec == "tls" || sec == "reality" || scheme == "trojan" || scheme == "https"
+    let name = match name_from_frag {
+        .Some(n) => n
+        .None => "${scheme}-${host}:${port}",
+    }
+    let uuid = if scheme == "vless" || scheme == "tuic" { userinfo.clone() } else { "".clone() }
+    let password = if scheme == "vless" || scheme == "tuic" { "".clone() } else { userinfo.clone() }
+    .Some(V2Node {
+        name: name,
+        kind: scheme,
+        server: host,
+        port: port,
+        uuid: uuid,
+        password: password,
+        cipher: sr_query_param(query.clone(), "encryption".clone()) ?? "".clone(),
+        alter_id: 0u64,
+        tls: tls,
+        network: network,
+        path: path,
+        host: qhost,
+    })
+}
+
+fn sr_render_v2ray_yaml(nodes: Vec<V2Node>, mode: str) -> str {
+    let out = "mode: ${mode}\n"
+    if nodes.len() == 0 {
+        out = "${out}proxies: []\n"
+    } else {
+        out = "${out}proxies:\n"
+        let i: u64 = 0
+        while i < nodes.len() {
+            let n = nodes[i].clone()
+            out = "${out}  - name: ${sr_yaml_quote(n.name.clone())}\n"
+            out = "${out}    type: ${n.kind}\n"
+            out = "${out}    server: ${sr_yaml_quote(n.server.clone())}\n"
+            out = "${out}    port: ${n.port}\n"
+            if !n.uuid.is_empty() {
+                out = "${out}    uuid: ${sr_yaml_quote(n.uuid.clone())}\n"
+            }
+            if !n.password.is_empty() {
+                out = "${out}    password: ${sr_yaml_quote(n.password.clone())}\n"
+            }
+            if !n.cipher.is_empty() {
+                out = "${out}    cipher: ${sr_yaml_quote(n.cipher.clone())}\n"
+            }
+            if n.alter_id != 0 {
+                out = "${out}    alterId: ${n.alter_id}\n"
+            }
+            if n.tls {
+                out = "${out}    tls: true\n"
+            }
+            if !n.network.is_empty() && n.network != "tcp" {
+                out = "${out}    network: ${sr_yaml_quote(n.network.clone())}\n"
+            }
+            if !n.path.is_empty() {
+                out = "${out}    path: ${sr_yaml_quote(n.path.clone())}\n"
+            }
+            if !n.host.is_empty() {
+                out = "${out}    host: ${sr_yaml_quote(n.host.clone())}\n"
+            }
+            i += 1
+        }
+    }
+    out = "${out}proxy-groups: []\nrules: []\n"
+    out
+}
+
+fn sr_yaml_scalar_of(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    match doc.kind(id) {
+        .Scalar => doc.as_str(id)
+        _ => .None,
+    }
+}
+
+fn sr_parse_clash(body: str) -> SubscriptionDocument fails { FetchError } {
+    let doc = yaml.parse(body.clone()) catch {
+        yaml.Error { .. } => fail FetchError.ParseFailed { detail: "invalid Clash YAML" },
+    }
+    let .Some(root) = doc.root_id() else {
+        fail FetchError.ParseFailed { detail: "Clash YAML has no root" }
+    }
+    if doc.kind(root) != .Map {
+        fail FetchError.ParseFailed { detail: "Clash YAML root is not a mapping" }
+    }
+    let .Some(proxies_id) = doc.get(root, "proxies") else {
+        fail FetchError.ParseFailed { detail: "Clash YAML missing proxies" }
+    }
+    if doc.kind(proxies_id) != .Seq {
+        fail FetchError.ParseFailed { detail: "Clash proxies is not a list" }
+    }
+    let count = doc.child_count(proxies_id)
+    if count == 0 {
+        fail FetchError.ParseFailed { detail: "Clash proxies is empty" }
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        let .Some(item) = doc.at(proxies_id, i) else {
+            i += 1
+            continue
+        }
+        let nm = "proxy-${i + 1}"
+        if doc.kind(item) == .Map {
+            if doc.get(item, "name") is .Some(nid) {
+                if sr_yaml_scalar_of(doc.clone(), nid) is .Some(s) {
+                    nm = s
+                }
+            }
+        }
+        names.push(nm)
+        i += 1
+    }
+    let group_count: u64 = 0
+    if doc.get(root, "proxy-groups") is .Some(gid) {
+        if doc.kind(gid) == .Seq {
+            group_count = doc.child_count(gid)
+        }
+    }
+    let rule_count: u64 = 0
+    if doc.get(root, "rules") is .Some(rid) {
+        if doc.kind(rid) == .Seq {
+            rule_count = doc.child_count(rid)
+        }
+    }
+    let mode = if doc.get(root, "mode") is .Some(mid) {
+        sr_yaml_scalar_of(doc.clone(), mid) ?? "rule".clone()
+    } else {
+        "rule".clone()
+    }
+    let emitted = yaml.emit(doc)
+    let yaml_text: str = if emitted.is_empty() { "${body.trim()}\n" } else { emitted }
+    SubscriptionDocument {
+        format: .Clash,
+        yaml_text: yaml_text,
+        names: names,
+        mode: mode,
+        proxy_count: count,
+        group_count: group_count,
+        rule_count: rule_count,
+    }
+}
+
+fn sr_parse_v2ray_body(body: str, decoded: str) -> SubscriptionDocument fails { FetchError } {
+    let lines = decoded.lines()
+    let nodes: Vec<V2Node> = []
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = sr_trim(lines[i].clone())
+        if !line.is_empty() && line.contains("://") {
+            if sr_parse_uri_node(line) is .Some(node) {
+                nodes.push(node)
+            }
+        }
+        i += 1
+    }
+    if nodes.len() == 0 {
+        fail FetchError.ParseFailed { detail: "no supported proxy URI in subscription" }
+    }
+    let j: u64 = 0
+    while j < nodes.len() {
+        names.push(nodes[j].name.clone())
+        j += 1
+    }
+    SubscriptionDocument {
+        format: .V2Ray,
+        yaml_text: sr_render_v2ray_yaml(nodes.clone(), "rule".clone()),
+        names: names,
+        mode: "rule".clone(),
+        proxy_count: nodes.len(),
+        group_count: 0u64,
+        rule_count: 0u64,
+    }
+}
+
+fn sr_looks_like_clash(body: str) -> bool {
+    body.contains("proxies:") || body.contains("proxy-groups:") || body.contains("\nrules:") || body.starts_with("rules:")
+}
+
+// Detects and parses a subscription body: Clash YAML (kept as a canonical YAML document emitted by
+// the `yaml` package) or base64-encoded v2ray share links (normalized into proxies YAML).
+pub fn parse_subscription_body(body: str) -> SubscriptionDocument fails { FetchError } {
+    let trimmed = sr_trim(body.clone())
+    if trimmed.is_empty() {
+        fail .EmptyBody
+    }
+    if sr_looks_like_clash(trimmed.clone()) {
+        return sr_parse_clash(trimmed)?
+    }
+    if trimmed.contains("://") {
+        return sr_parse_v2ray_body(trimmed.clone(), trimmed)?
+    }
+    let .Some(decoded) = sr_decode_base64_text(trimmed.clone()) else {
+        fail .ParseFailed { detail: "body is neither Clash YAML nor base64 v2ray links" }
+    }
+    if decoded.contains("proxies:") {
+        return sr_parse_clash(decoded)?
+    }
+    sr_parse_v2ray_body(trimmed, decoded)?
+}
+
+// End-to-end: fetch over loopback HTTP, validate status, parse body, expose userinfo header.
+pub fn fetch_subscription_document(url: str, options: FetchOptions) -> SubscriptionDocument needs { std.sys.Net } fails { FetchError } {
+    let resp = fetch_subscription(url.clone(), options)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status }
+    }
+    if resp.body.trim().is_empty() {
+        fail .EmptyBody
+    }
+    parse_subscription_body(resp.body.clone())?
+}

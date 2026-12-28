@@ -1,0 +1,494 @@
+namespace daili_subscription
+
+// Real HTTP/1.1 fetch path for subscriptions.
+//
+// Transport boundary: `build_http_get` + `parse_http_response` are pure and fully unit-testable.
+// `http_get_once` / `fetch_subscription` perform real loopback TCP via `std.sys.Net.Live`
+// (direct socket: never consults the Windows system proxy / WinINet settings).
+// HTTPS needs a TLS stack; no TLS package is linked in this workspace, so https URLs fail with
+// `FetchError.TlsUnavailable` instead of silently downgrading. Remote host names are refused for
+// the same reason (the pure transport only dials loopback literals); injected transports or a
+// future `http.tls` dependency can replace `resolve_loopback`.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FetchOptions {
+    pub timeout_ms: u64,
+    pub max_bytes: u64,
+    pub max_retries: u64,
+}
+
+pub fn default_fetch_options() -> FetchOptions {
+    FetchOptions { timeout_ms: 15000u64, max_bytes: 4_194_304u64, max_retries: 2u64 }
+}
+
+@derive(Eq, Show)
+pub enum FetchError {
+    EmptyUrl,
+    InvalidUrl,
+    UnsupportedScheme,
+    TlsUnavailable,
+    UnsupportedHost,
+    ConnectFailed,
+    SendFailed,
+    RecvFailed,
+    TooLarge,
+    BadStatusLine,
+    BadHeader,
+    Truncated,
+    HttpStatus { status: u64 },
+    EmptyBody,
+    ParseFailed { detail: str },
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u64,
+    pub headers: Vec<HttpHeader>,
+    pub body: str,
+}
+
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+    pub host_header: str,
+}
+
+fn sub_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn sub_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if to_lower_ascii(s.byte(i)) != to_lower_ascii(prefix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn sub_find_byte_from(s: str, target: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn sub_trim_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+fn sub_is_ascii_host_char(b: u8) -> bool {
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 45 || b == 46 || b == 95 || b == 58
+}
+
+fn sub_has_forbidden_host_byte(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 13 || b == 10 || b == 47 || b == 92 || b == 64 || b == 63 || b == 35 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Parses `http://[user:pass@]host[:port][/path][?query][#frag]`. Credentials and query are
+// dropped from the returned value; use `redact_url_for_log` for log lines.
+pub fn parse_http_url(raw: str) -> ParsedUrl fails { FetchError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .EmptyUrl
+    }
+    if sub_starts_with_ci(s.clone(), "https://") {
+        fail .TlsUnavailable
+    }
+    if !sub_starts_with_ci(s.clone(), "http://") {
+        fail .UnsupportedScheme
+    }
+    let rest = s[7..s.len()]
+    let n = rest.len()
+    let end = n
+    let k: u64 = 0
+    while k < n {
+        let b = rest.byte(k)
+        if b == 47 || b == 63 || b == 35 {
+            end = k
+            k = n
+        } else {
+            k += 1
+        }
+    }
+    let authority = rest[0..end]
+    let path_raw: str = if end < n { rest[end..n].clone() } else { "/".clone() }
+    let hash = sub_find_byte_from(path_raw.clone(), 35, 0)
+    let p0: str = if hash >= 0 { path_raw[0..hash.to_u64()].clone() } else { path_raw.clone() }
+    let path: str = if p0.is_empty() {
+        "/".clone()
+    } else if p0.byte(0) == 63 {
+        "/${p0}"
+    } else {
+        p0
+    }
+    if authority.is_empty() {
+        fail .InvalidUrl
+    }
+    // Drop userinfo.
+    let at = sub_find_byte_from(authority.clone(), 64, 0)
+    let hostport: str = if at >= 0 { authority[(at + 1).to_u64()..authority.len()].clone() } else { authority.clone() }
+    if hostport.is_empty() || sub_has_forbidden_host_byte(hostport.clone()) {
+        fail .InvalidUrl
+    }
+    let host: str = ""
+    let port: u16 = 80u16
+    if hostport.byte(0) == 91 {
+        let close = sub_find_byte_from(hostport.clone(), 93, 0)
+        if close < 0 {
+            fail .InvalidUrl
+        }
+        let cu = close.to_u64()
+        host = hostport[1..cu].clone()
+        if host.is_empty() {
+            fail .InvalidUrl
+        }
+        if cu + 1 < hostport.len() {
+            if hostport.byte(cu + 1) != 58 {
+                fail .InvalidUrl
+            }
+            let ps = hostport[(cu + 2)..hostport.len()]
+            let .Some(parsed) = parse_u64_strict(ps.clone()) else { fail .InvalidUrl }
+            if parsed == 0 || parsed > 65535 {
+                fail .InvalidUrl
+            }
+            port = parsed.to_u16()
+        }
+    } else {
+        let colon = sub_find_byte_from(hostport.clone(), 58, 0)
+        if colon >= 0 {
+            let cu = colon.to_u64()
+            host = hostport[0..cu].clone()
+            let ps = hostport[(cu + 1)..hostport.len()]
+            let .Some(parsed) = parse_u64_strict(ps.clone()) else { fail .InvalidUrl }
+            if parsed == 0 || parsed > 65535 {
+                fail .InvalidUrl
+            }
+            port = parsed.to_u16()
+        } else {
+            host = hostport.clone()
+        }
+    }
+    if host.is_empty() || sub_has_forbidden_host_byte(host.clone()) {
+        fail .InvalidUrl
+    }
+    // Validate characters for hostnames / literals.
+    let hi: u64 = 0
+    while hi < host.len() {
+        if !sub_is_ascii_host_char(host.byte(hi)) && !(host.byte(hi) >= 128) {
+            fail .InvalidUrl
+        }
+        hi += 1
+    }
+    ParsedUrl { host: host, port: port, path: path, host_header: hostport.clone() }
+}
+
+// Log-safe form: scheme + host[:port] + path (no userinfo, no query, no fragment).
+pub fn redact_url_for_log(url: str) -> str {
+    let trimmed = url.trim()
+    let scheme_end = trimmed.find("://") catch { NotFound => return "redacted".clone() }
+    let after = scheme_end + 3
+    if after > trimmed.len() {
+        return "redacted".clone()
+    }
+    let rest = trimmed[after..trimmed.len()]
+    let end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 63 || b == 35 {
+            end = i
+            i = rest.len()
+        } else {
+            i += 1
+        }
+    }
+    let no_query = rest[0..end].clone()
+    let at = sub_find_byte_from(no_query.clone(), 64, 0)
+    let hostpart: str = if at >= 0 { no_query[(at + 1).to_u64()..no_query.len()].clone() } else { no_query.clone() }
+    // Strip credentials in the path too by cutting after the first '/' of the authority.
+    let scheme = trimmed[0..scheme_end].clone()
+    "${scheme}://${hostpart}"
+}
+
+pub fn build_http_get(url: ParsedUrl) -> str {
+    "GET ${url.path} HTTP/1.1\r\nHost: ${url.host_header}\r\nUser-Agent: daili-verge/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+}
+
+fn sub_find_header_end(raw: str) -> Option<(u64, u64)> {
+    let crlf: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound => .None }
+    let lf: Option<u64> = try { .Some(raw.find("\n\n")?) } catch { NotFound => .None }
+    match crlf {
+        .Some(c) => match lf {
+            .Some(l) => if l < c { .Some((l, 2u64)) } else { .Some((c, 4u64)) },
+            .None => .Some((c, 4u64)),
+        },
+        .None => match lf {
+            .Some(l) => .Some((l, 2u64)),
+            .None => .None,
+        },
+    }
+}
+
+fn sub_hex_val(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u64())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 65 + 10).to_u64())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 97 + 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn sub_decode_chunked(body: str) -> str fails { FetchError } {
+    let out = std.bytes.Bytes.new()
+    let n = body.len()
+    let pos: u64 = 0
+    let done = false
+    while !done && pos < n {
+        let line_end = body.find_from("\r\n", pos) catch { NotFound => fail .BadHeader }
+        let line = body[pos..line_end]
+        let semi = sub_find_byte_from(line.clone(), 59, 0)
+        let size_txt = if semi >= 0 { sub_trim_ws(line[0..semi.to_u64()].clone()) } else { sub_trim_ws(line.clone()) }
+        if size_txt.is_empty() {
+            fail .BadHeader
+        }
+        let size: u64 = 0
+        let si: u64 = 0
+        while si < size_txt.len() {
+            let .Some(d) = sub_hex_val(size_txt.byte(si)) else { fail .BadHeader }
+            if size > (18446744073709551615u64 - d) / 16 {
+                fail .BadHeader
+            }
+            size = size * 16 + d
+            si += 1
+        }
+        pos = line_end + 2
+        if size == 0 {
+            done = true
+        } else {
+            if size > n - pos {
+                fail .Truncated
+            }
+            let seg = body[pos..(pos + size)]
+            out.push_str(seg)
+            pos = pos + size
+            if pos + 2 > n {
+                fail .Truncated
+            }
+            if body.byte(pos) != 13 || body.byte(pos + 1) != 10 {
+                fail .BadHeader
+            }
+            pos = pos + 2
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .ParseFailed { detail: "non-utf8 chunked body" } }
+}
+
+fn sub_header_value(headers: Vec<HttpHeader>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len() {
+        if eq_ignore_ascii_case(headers[i].name.clone(), name.clone()) {
+            return .Some(headers[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn http_response_header(resp: HttpResponse, name: str) -> Option<str> {
+    sub_header_value(resp.headers.clone(), name)
+}
+
+// Pure response parser over the complete raw HTTP/1.x message (Connection: close or chunked).
+pub fn parse_http_response(raw: str, max_bytes: u64) -> HttpResponse fails { FetchError } {
+    if raw.is_empty() {
+        fail .BadStatusLine
+    }
+    let (head_end, sep_len) = match sub_find_header_end(raw.clone()) {
+        .Some(p) => p
+        .None => fail .BadStatusLine,
+    }
+    let head = raw[0..head_end]
+    let body_raw = raw[(head_end + sep_len)..raw.len()]
+    let lines = head.lines()
+    if lines.is_empty() {
+        fail .BadStatusLine
+    }
+    let status_line = lines[0].trim()
+    if !status_line.starts_with("HTTP/") {
+        fail .BadStatusLine
+    }
+    let sp = status_line.find(" ") catch { NotFound => fail .BadStatusLine }
+    let rest = sub_trim_ws(status_line[(sp + 1)..status_line.len()].clone())
+    if rest.is_empty() {
+        fail .BadStatusLine
+    }
+    let sp2_opt: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound => .None }
+    let code_txt: str = match sp2_opt {
+        .Some(p) => rest[0..p].clone()
+        .None => rest.clone(),
+    }
+    let .Some(code) = parse_u64_strict(code_txt) else { fail .BadStatusLine }
+    if code < 100 || code > 599 {
+        fail .BadStatusLine
+    }
+    let headers: Vec<HttpHeader> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = line.find(":") catch { NotFound => fail .BadHeader }
+            let hname = sub_trim_ws(line[0..colon].clone())
+            if hname.is_empty() {
+                fail .BadHeader
+            }
+            let hval = sub_trim_ws(line[(colon + 1)..line.len()].clone())
+            headers.push(HttpHeader { name: hname, value: hval })
+        }
+        i += 1
+    }
+    let te = sub_header_value(headers.clone(), "transfer-encoding".clone()) ?? ""
+    let chunked = sub_lower(te).contains("chunked")
+    let body: str = body_raw.clone()
+    if chunked {
+        body = sub_decode_chunked(body_raw.clone())?
+    } else {
+        let cl_opt = sub_header_value(headers.clone(), "content-length".clone())
+        if cl_opt is .Some(cl_txt) {
+            let .Some(cl) = parse_u64_strict(cl_txt.clone()) else { fail .BadHeader }
+            let blen: u64 = body_raw.len()
+            if blen < cl {
+                fail .Truncated
+            }
+            if blen > cl {
+                let cut = std.bytes.of_str(body_raw.clone())
+                body = std.text.from_utf8_slice(cut[0..cl]) catch {
+                    std.Malformed { .. } => fail .ParseFailed { detail: "content-length splits utf8" }
+                }
+            }
+        }
+    }
+    if body.len() > max_bytes {
+        fail .TooLarge
+    }
+    HttpResponse { status: code, headers: headers, body: body }
+}
+
+fn resolve_loopback(url: ParsedUrl) -> std.sys.SocketAddr fails { FetchError } {
+    let h = sub_lower(url.host.clone())
+    if h == "localhost" || h == "127.0.0.1" {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, url.port)
+    } else if h == "::1" {
+        std.sys.SocketAddr.localhost_v6(url.port)
+    } else {
+        fail .UnsupportedHost
+    }
+}
+
+// Real blocking loopback GET. Uses a direct TCP socket to 127.0.0.1 / ::1 only.
+pub fn http_get_once(url_raw: str, options: FetchOptions) -> HttpResponse needs { std.sys.Net } fails { FetchError } {
+    let url = parse_http_url(url_raw.clone())?
+    let addr = resolve_loopback(url.clone())?
+    let timeout = std.sys.poll_timespec(.Some(options.timeout_ms * 1_000_000u64))
+    let fd = std.sys.Net.connect(addr, timeout) catch {
+        std.sys.IoError { .. } => fail .ConnectFailed
+    }
+    defer { std.sys.Net.close_quiet(fd) }
+    let req = build_http_get(url)
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => fail .SendFailed
+    }
+    let buf = std.bytes.Bytes.new()
+    let cap: u64 = if options.max_bytes > 18_446_744_073_708_000_000u64 { options.max_bytes } else { options.max_bytes + 1_048_576u64 }
+    while buf.len() <= cap {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 65536u64) catch {
+            std.sys.IoError { .. } => fail .RecvFailed
+        }
+        if got == 0 {
+            break
+        }
+    }
+    if buf.len() > cap {
+        fail .TooLarge
+    }
+    let raw = buf.to_str() catch {
+        std.Malformed { .. } => fail .ParseFailed { detail: "response is not utf8" }
+    }
+    parse_http_response(raw, options.max_bytes)?
+}
+
+// GET with bounded retries on transport-level failures only (never retries HTTP error status).
+pub fn fetch_subscription(url: str, options: FetchOptions) -> HttpResponse needs { std.sys.Net } fails { FetchError } {
+    let attempts: u64 = options.max_retries + 1
+    let last: FetchError = FetchError.ConnectFailed
+    let i: u64 = 0
+    while i < attempts {
+        try {
+            return http_get_once(url.clone(), options.clone())?
+        } catch {
+            e => {
+                last = e
+            },
+        }
+        i += 1
+    }
+    fail last
+}
+
+pub fn userinfo_from_response(resp: HttpResponse) -> SubscriptionInfo {
+    match sub_header_value(resp.headers.clone(), "subscription-userinfo".clone()) {
+        .Some(v) => parse_userinfo_header(v)
+        .None => empty_info(),
+    }
+}

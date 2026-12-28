@@ -1,0 +1,492 @@
+namespace daili_webdav_backup
+
+// WebDAV backup client: real HTTP/1.1 PUT / GET / PROPFIND / DELETE with Basic auth.
+// Pure seams (header builder, response parser, PROPFIND XML parser, filename planning) are unit
+// tested; the socket transport dials loopback only (https reports `TlsUnavailable` until a TLS
+// stack is linked).
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WebDavOptions {
+    pub timeout_ms: u64
+    pub max_bytes: u64
+}
+
+pub fn default_webdav_options() -> WebDavOptions {
+    WebDavOptions { timeout_ms: 15000u64, max_bytes: 67_108_864u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebDavError {
+    InvalidConfig
+    InvalidFilename
+    TlsUnavailable
+    UnsupportedScheme
+    UnsupportedHost
+    ConnectFailed
+    SendFailed
+    RecvFailed
+    BadResponse
+    Truncated
+    TooLarge
+    HttpStatus { status: u64 }
+}
+
+@derive(Eq, Show)
+pub struct WebDavHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct WebDavResponse {
+    pub status: u64
+    pub headers: Vec<WebDavHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct RemoteBackup {
+    pub name: str
+    pub size: u64
+}
+
+fn wd_parse_u64(raw: str) -> Option<u64> {
+    let t = trim_ascii(raw)
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn wd_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn wd_find_byte(s: str, target: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn wd_find_seq(hay: [u8], needle: [u8], from: u64) -> i64 {
+    let nl = needle.len()
+    if nl == 0 || nl > hay.len() {
+        return -1
+    }
+    let i: u64 = from
+    while i + nl <= hay.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < nl {
+            if hay[i + j] != needle[j] {
+                ok = false
+                j = nl
+            } else {
+                j += 1
+            }
+        }
+        if ok {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn wd_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+        let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn wd_header_value(headers: Vec<WebDavHeader>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len() {
+        if wd_eq_ci(headers[i].name.clone(), name.clone()) {
+            return .Some(headers[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn webdav_join_url(base_url: str, filename: str) -> str fails { WebDavError } {
+    if !is_valid_backup_filename(filename.clone()) {
+        fail .InvalidFilename
+    }
+    let base = trim_ascii(base_url)
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == 47 {
+        end -= 1
+    }
+    "${base[0..end]}/${trim_ascii(filename)}"
+}
+
+fn wd_parse_port(s: str) -> Option<u16> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        if acc > 65535 {
+            return .None
+        }
+        i += 1
+    }
+    if acc == 0 { .None } else { .Some(acc.to_u16()) }
+}
+
+// Resolves a WebDAV URL to loopback `(host, port, path)`. Rejects https and remote hosts.
+pub fn webdav_resolve_loopback(base_url: str) -> (str, u16, str) fails { WebDavError } {
+    let raw = trim_ascii(base_url)
+    if raw.len() > 8 && wd_lower(raw[0..8].clone()) == "https://" {
+        fail .TlsUnavailable
+    }
+    if raw.len() <= 7 || wd_lower(raw[0..7].clone()) != "http://" {
+        fail .UnsupportedScheme
+    }
+    let rest = raw[7..raw.len()]
+    let slash = wd_find_byte(rest.clone(), 47, 0)
+    let authority: str = if slash >= 0 { rest[0..slash.to_u64()].clone() } else { rest.clone() }
+    let path: str = if slash >= 0 { rest[slash.to_u64()..rest.len()].clone() } else { "/".clone() }
+    let colon = wd_find_byte(authority.clone(), 58, 0)
+    let host: str = if colon >= 0 { authority[0..colon.to_u64()].clone() } else { authority.clone() }
+    let port: u16 = 80u16
+    if colon >= 0 {
+        let .Some(p) = wd_parse_port(authority[(colon.to_u64() + 1)..authority.len()].clone()) else {
+            fail .UnsupportedHost
+        }
+        port = p
+    }
+    if host != "127.0.0.1" && host != "localhost" {
+        fail .UnsupportedHost
+    }
+    (host, port, path)
+}
+
+pub fn build_webdav_headers(method: str, host_header: str, path: str, username: str, password: str, body_len: u64, content_type: str) -> str {
+    let creds = "${username}:${password}"
+    let token = std.enc.base64_str(std.bytes.of_str(creds), .Standard)
+    let ct = if content_type.is_empty() { "" } else { "Content-Type: ${content_type}\r\n" }
+    "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAuthorization: Basic ${token}\r\n${ct}Content-Length: ${body_len}\r\nConnection: close\r\n\r\n"
+}
+
+pub fn parse_webdav_response(raw: [u8], max_bytes: u64) -> WebDavResponse fails { WebDavError } {
+    if raw.len() == 0 {
+        fail .BadResponse
+    }
+    let sep_pos = wd_find_seq(raw, [13u8, 10u8, 13u8, 10u8], 0)
+    let sep_len: u64 = 4u64
+    let h0 = sep_pos
+    let sl = sep_len
+    let lf = wd_find_seq(raw, [10u8, 10u8], 0)
+    if lf >= 0 && (h0 < 0 || lf.to_u64() < h0.to_u64()) {
+        h0 = lf
+        sl = 2u64
+    }
+    if h0 < 0 {
+        fail .BadResponse
+    }
+    let he = h0.to_u64()
+    let head = std.text.from_utf8_slice(raw[0..he]) catch {
+        std.Malformed { .. } => fail .BadResponse
+    }
+    let lines = head.lines()
+    if lines.len() == 0 {
+        fail .BadResponse
+    }
+    let status_line = trim_ascii(lines[0].clone())
+    if !status_line.starts_with("HTTP/") {
+        fail .BadResponse
+    }
+    let sp = wd_find_byte(status_line.clone(), 32, 0)
+    if sp < 0 {
+        fail .BadResponse
+    }
+    let after = trim_ascii(status_line[(sp.to_u64() + 1)..status_line.len()].clone())
+    let sp2 = wd_find_byte(after.clone(), 32, 0)
+    let code_txt: str = if sp2 >= 0 { after[0..sp2.to_u64()].clone() } else { after.clone() }
+    let .Some(code) = wd_parse_u64(code_txt.clone()) else { fail .BadResponse }
+    if code < 100 || code > 599 {
+        fail .BadResponse
+    }
+    let headers: Vec<WebDavHeader> = []
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = trim_ascii(lines[li].clone())
+        if !line.is_empty() {
+            let c = wd_find_byte(line.clone(), 58, 0)
+            if c < 0 {
+                fail .BadResponse
+            }
+            let cu = c.to_u64()
+            let n = trim_ascii(line[0..cu].clone())
+            if n.is_empty() {
+                fail .BadResponse
+            }
+            headers.push(WebDavHeader { name: n, value: trim_ascii(line[(cu + 1)..line.len()].clone()) })
+        }
+        li += 1
+    }
+    let bstart = he + sl
+    let bend: u64 = raw.len()
+    let cl_opt = wd_header_value(headers.clone(), "content-length".clone())
+    let expected_len: u64 = 0
+    let has_cl = false
+    if cl_opt is .Some(cl_txt) {
+        let .Some(cl) = wd_parse_u64(cl_txt.clone()) else { fail .BadResponse }
+        expected_len = cl
+        has_cl = true
+        if raw.len() < bstart + cl {
+            fail .Truncated
+        }
+        bend = bstart + cl
+    }
+    if has_cl && expected_len > max_bytes {
+        fail .TooLarge
+    }
+    let body_len = bend - bstart
+    if body_len > max_bytes {
+        fail .TooLarge
+    }
+    let body: Vec<u8> = []
+    let i: u64 = 0
+    while i < body_len {
+        body.push(raw[bstart + i])
+        i += 1
+    }
+    WebDavResponse { status: code, headers: headers, body: body }
+}
+
+fn wd_xml_local_name(tag: str) -> str {
+    let colon = wd_find_byte(tag.clone(), 58, 0)
+    if colon >= 0 {
+        trim_ascii(tag[(colon.to_u64() + 1)..tag.len()].clone())
+    } else {
+        trim_ascii(tag)
+    }
+}
+
+fn wd_last_path_segment(href: str) -> str {
+    let trimmed = trim_ascii(href)
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let last = 0u64
+    let i: u64 = 0
+    while i < end {
+        if trimmed.byte(i) == 47 {
+            last = i + 1
+        }
+        i += 1
+    }
+    trimmed[last..end].clone()
+}
+
+// Extracts `.zip` backup entries (and their sizes when present) from a PROPFIND multistatus XML.
+pub fn parse_propfind_backups(xml: str) -> Vec<RemoteBackup> {
+    let out: Vec<RemoteBackup> = []
+    let n = xml.len()
+    let i: u64 = 0
+    let last_idx: i64 = -1
+    while i < n {
+        let lt = wd_find_byte(xml.clone(), 60, i)
+        if lt < 0 {
+            break
+        }
+        let ltu = lt.to_u64()
+        let gt = wd_find_byte(xml.clone(), 62, ltu + 1)
+        if gt < 0 {
+            break
+        }
+        let gtu = gt.to_u64()
+        let tag_raw = trim_ascii(xml[(ltu + 1)..gtu].clone())
+        i = gtu + 1
+        if tag_raw.is_empty() || tag_raw.byte(0) == 63 || tag_raw.byte(0) == 47 {
+            continue
+        }
+        let is_close = tag_raw.byte(0) == 47
+        if is_close {
+            continue
+        }
+        // Split name from attributes.
+        let name_end = tag_raw.len()
+        let k: u64 = 0
+        while k < tag_raw.len() {
+            let b = tag_raw.byte(k)
+            if b == 32 || b == 9 || b == 47 {
+                name_end = k
+                k = tag_raw.len()
+            } else {
+                k += 1
+            }
+        }
+        let tag_name = wd_xml_local_name(tag_raw[0..name_end].clone())
+        let self_closing = tag_raw.len() > 0 && tag_raw.byte(tag_raw.len() - 1) == 47
+        if self_closing {
+            continue
+        }
+        // Read element text up to the next '<'.
+        let text_start = i
+        let next_lt = wd_find_byte(xml.clone(), 60, text_start)
+        let text_end: u64 = if next_lt < 0 { n } else { next_lt.to_u64() }
+        let text = trim_ascii(xml[text_start..text_end].clone())
+        i = text_end
+        if tag_name == "href" {
+            let name = wd_last_path_segment(text.clone())
+            if is_valid_backup_filename(name.clone()) {
+                out.push(RemoteBackup { name: name, size: 0u64 })
+                last_idx = out.len().to_i64() - 1
+            }
+        } else if tag_name == "getcontentlength" {
+            if last_idx >= 0 {
+                if wd_parse_u64(text.clone()) is .Some(sz) {
+                    let idx = last_idx.to_u64()
+                    let cur = out[idx].clone()
+                    out[idx] = RemoteBackup { name: cur.name, size: sz }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wd_read_response(fd: std.os.Fd, max_bytes: u64) -> WebDavResponse needs { std.sys.Net } fails { WebDavError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= max_bytes + 65_536u64 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 65_536u64) catch {
+            std.sys.IoError { .. } => fail .RecvFailed
+        }
+        if got == 0 {
+            break
+        }
+    }
+    if buf.len() > max_bytes + 65_536u64 {
+        fail .TooLarge
+    }
+    parse_webdav_response(buf.view_of(), max_bytes)?
+}
+
+// Real loopback WebDAV exchange. URL must be `http://127.0.0.1:PORT/...` or localhost.
+pub fn webdav_exchange_loopback(base_url: str, username: str, password: str, method: str, rel_path: str, content_type: str, body: Vec<u8>, options: WebDavOptions) -> WebDavResponse needs { std.sys.Net } fails { WebDavError } {
+    let (host, port, base_path) = webdav_resolve_loopback(base_url)?
+    let prefix_end = base_path.len()
+    while prefix_end > 0 && base_path.byte(prefix_end - 1) == 47 {
+        prefix_end -= 1
+    }
+    let full_path = "${base_path[0..prefix_end]}/${rel_path}"
+    let host_header = "${host}:${port}"
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let timeout = std.sys.poll_timespec(.Some(options.timeout_ms * 1_000_000u64))
+    let fd = std.sys.Net.connect(addr, timeout) catch {
+        std.sys.IoError { .. } => fail .ConnectFailed
+    }
+    defer { std.sys.Net.close_quiet(fd) }
+    let hdr = build_webdav_headers(method, host_header, full_path, username, password, body.len(), content_type)
+    std.sys.Net.send(fd, hdr) catch {
+        std.sys.IoError { .. } => fail .SendFailed
+    }
+    if body.len() > 0 {
+        std.sys.Net.send(fd, body) catch {
+            std.sys.IoError { .. } => fail .SendFailed
+        }
+    }
+    wd_read_response(fd, options.max_bytes)?
+}
+
+pub fn webdav_put_loopback(base_url: str, username: str, password: str, filename: str, data: Vec<u8>, options: WebDavOptions) -> WebDavResponse needs { std.sys.Net } fails { WebDavError } {
+    if !is_valid_backup_filename(filename.clone()) {
+        fail .InvalidFilename
+    }
+    let resp = webdav_exchange_loopback(base_url, username, password, "PUT", filename, "application/zip", data, options)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status }
+    }
+    resp
+}
+
+pub fn webdav_propfind_loopback(base_url: str, username: str, password: str, options: WebDavOptions) -> Vec<RemoteBackup> needs { std.sys.Net } fails { WebDavError } {
+    let empty: Vec<u8> = []
+    let resp = webdav_exchange_loopback(base_url, username, password, "PROPFIND", "", "application/xml; charset=utf-8", empty, options)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status }
+    }
+    let xml = std.text.from_utf8(resp.body) catch {
+        std.Malformed { .. } => fail .BadResponse
+    }
+    parse_propfind_backups(xml)
+}
+
+pub fn webdav_get_loopback(base_url: str, username: str, password: str, filename: str, options: WebDavOptions) -> Vec<u8> needs { std.sys.Net } fails { WebDavError } {
+    if !is_valid_backup_filename(filename.clone()) {
+        fail .InvalidFilename
+    }
+    let empty: Vec<u8> = []
+    let resp = webdav_exchange_loopback(base_url, username, password, "GET", filename, "", empty, options)?
+    if resp.status == 404 {
+        fail .HttpStatus { status: 404 }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status }
+    }
+    resp.body
+}
+
+pub fn webdav_delete_loopback(base_url: str, username: str, password: str, filename: str, options: WebDavOptions) -> bool needs { std.sys.Net } {
+    if !is_valid_backup_filename(filename.clone()) {
+        return false
+    }
+    let empty: Vec<u8> = []
+    let r = try {
+        let resp = webdav_exchange_loopback(base_url, username, password, "DELETE", filename, "", empty, options)?
+        resp.status >= 200 && resp.status < 300
+    } catch {
+        _ => false,
+    }
+    r
+}

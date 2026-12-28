@@ -4,5 +4,6 @@ Package {
     caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "bloodjs", source: .Git { url: "https://github.com/bona-sh/bloodjs.git", rev: "fe44a896875fef14e26b304c192d15215ce6f789" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "yaml", source: .Blood },
     ]
 }

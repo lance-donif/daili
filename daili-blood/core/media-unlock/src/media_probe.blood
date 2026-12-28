@@ -1,0 +1,307 @@
+namespace daili_media_unlock
+
+// 13-site media unlock probe pipeline.
+// Transport is injected through the `ProbeTransport` trait (tests use a scripted transport);
+// `probe_batch_http` runs the same pipeline over real loopback HTTP sockets via `std.sys.Net`
+// guided by `ProbeSpec.url`. HTTPS specs report `tls_unavailable` until a TLS stack is linked.
+
+@derive(Eq, Show)
+pub struct ProbeSpec {
+    pub platform: MediaPlatform
+    pub url: str
+    pub region_from_body: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeBatchOptions {
+    pub timeout_ms: u64
+    pub max_concurrency: u64
+}
+
+pub fn default_probe_options() -> ProbeBatchOptions {
+    ProbeBatchOptions { timeout_ms: 8000u64, max_concurrency: 4u64 }
+}
+
+@derive(Eq, Show)
+pub struct ProbeHttpResult {
+    pub status: u64
+    pub body: str
+    pub error: str
+}
+
+pub fn probe_http_ok(status: u64, body: str) -> ProbeHttpResult {
+    ProbeHttpResult { status: status, body: body.clone(), error: "".clone() }
+}
+
+pub fn probe_http_err(error: str) -> ProbeHttpResult {
+    ProbeHttpResult { status: 0u64, body: "".clone(), error: error.clone() }
+}
+
+pub fn probe_spec(p: MediaPlatform) -> ProbeSpec {
+    match p {
+        .Netflix => ProbeSpec { platform: .Netflix, url: "https://www.netflix.com/title/81280792".clone(), region_from_body: false }
+        .YouTube => ProbeSpec { platform: .YouTube, url: "https://www.youtube.com/".clone(), region_from_body: false }
+        .DisneyPlus => ProbeSpec { platform: .DisneyPlus, url: "https://www.disneyplus.com/".clone(), region_from_body: false }
+        .ChatGpt => ProbeSpec { platform: .ChatGpt, url: "https://chat.openai.com/cdn-cgi/trace".clone(), region_from_body: true }
+        .Claude => ProbeSpec { platform: .Claude, url: "https://claude.ai/cdn-cgi/trace".clone(), region_from_body: true }
+        .Spotify => ProbeSpec { platform: .Spotify, url: "https://www.spotify.com/".clone(), region_from_body: false }
+        .Bilibili => ProbeSpec { platform: .Bilibili, url: "https://www.bilibili.com/".clone(), region_from_body: false }
+        .TikTok => ProbeSpec { platform: .TikTok, url: "https://www.tiktok.com/".clone(), region_from_body: false }
+        .PrimeVideo => ProbeSpec { platform: .PrimeVideo, url: "https://www.primevideo.com/".clone(), region_from_body: false }
+        .HBO => ProbeSpec { platform: .HBO, url: "https://www.max.com/".clone(), region_from_body: false }
+        .AppleTV => ProbeSpec { platform: .AppleTV, url: "https://tv.apple.com/".clone(), region_from_body: false }
+        .Reddit => ProbeSpec { platform: .Reddit, url: "https://www.reddit.com/".clone(), region_from_body: false }
+        .Steam => ProbeSpec { platform: .Steam, url: "https://store.steampowered.com/".clone(), region_from_body: false }
+    }
+}
+
+pub fn all_probe_specs() -> Vec<ProbeSpec> {
+    let out: Vec<ProbeSpec> = []
+    let ps = all_platforms()
+    let i: u64 = 0
+    while i < ps.len() {
+        out.push(probe_spec(ps[i]))
+        i += 1
+    }
+    out
+}
+
+// Injected transport boundary: one HTTP GET per platform probe.
+pub trait ProbeTransport {
+    fn fetch(mut t: Self, spec: ProbeSpec, timeout_ms: u64) -> ProbeHttpResult
+}
+
+pub fn classify_status_only(status: u64) -> UnlockStatus {
+    if status == 0 || status >= 500 {
+        return .Failed
+    }
+    if status == 403 || status == 451 {
+        return .No
+    }
+    if status >= 200 && status < 300 {
+        return .Yes
+    }
+    .Unknown
+}
+
+pub fn classify_probe_result(p: MediaPlatform, region_from_body: bool, r: ProbeHttpResult) -> UnlockResult {
+    if !r.error.is_empty() {
+        return UnlockResult { platform: p, status: .Failed, region_code: "".clone(), http_status: 0u64 }
+    }
+    if region_from_body {
+        let rgn = parse_trace_region(r.body.clone())
+        let status = classify_probe(p, r.status, rgn.len() > 0)
+        UnlockResult { platform: p, status: status, region_code: rgn, http_status: r.status }
+    } else {
+        let status = classify_status_only(r.status)
+        UnlockResult { platform: p, status: status, region_code: "".clone(), http_status: r.status }
+    }
+}
+
+fn clamp_concurrency(n: u64) -> u64 {
+    if n == 0 {
+        return 1u64
+    }
+    if n > 64u64 {
+        return 64u64
+    }
+    n
+}
+
+// Runs probes in bounded batches: at most `max_concurrency` transfers are in flight per round.
+pub fn probe_batch_with<T: ProbeTransport>(mut t: T, specs: Vec<ProbeSpec>, opts: ProbeBatchOptions) -> Vec<UnlockResult> {
+    let out: Vec<UnlockResult> = []
+    let width = clamp_concurrency(opts.max_concurrency)
+    let n = specs.len()
+    let base: u64 = 0
+    while base < n {
+        let count = width
+        if base + count > n {
+            count = n - base
+        }
+        let j: u64 = 0
+        while j < count {
+            let spec = specs[base + j].clone()
+            let resp = t.fetch(spec.clone(), opts.timeout_ms)
+            out.push(classify_probe_result(spec.platform, spec.region_from_body, resp))
+            j += 1
+        }
+        base += count
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Real plain-HTTP transport (loopback only, direct socket; never uses the system proxy).
+
+fn mp_starts_with(s: str, p: str) -> bool {
+    if s.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < p.len() {
+        if s.byte(i) != p.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn mp_find(s: str, needle: str) -> i64 {
+    let hit: Option<u64> = try { .Some(s.find(needle)?) } catch { NotFound => .None }
+    match hit {
+        .Some(p) => p.to_i64()
+        .None => -1,
+    }
+}
+
+fn mp_parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn mp_status_code(raw: str) -> u64 {
+    let sp = mp_find(raw.clone(), " ")
+    if sp < 0 {
+        return 0u64
+    }
+    let su = (sp + 1).to_u64()
+    if su >= raw.len() {
+        return 0u64
+    }
+    let rest = raw[su..raw.len()]
+    let sp2 = mp_find(rest.clone(), " ")
+    let code_txt: str = if sp2 < 0 { rest.clone() } else { rest[0..sp2.to_u64()].clone() }
+    mp_parse_u64(code_txt.trim()) ?? 0u64
+}
+
+pub fn platform_ordinal(p: MediaPlatform) -> u64 {
+    match p {
+        .Netflix => 0
+        .YouTube => 1
+        .DisneyPlus => 2
+        .ChatGpt => 3
+        .Claude => 4
+        .Spotify => 5
+        .Bilibili => 6
+        .TikTok => 7
+        .PrimeVideo => 8
+        .HBO => 9
+        .AppleTV => 10
+        .Reddit => 11
+        .Steam => 12
+    }
+}
+
+// Purely validates the probe URL scheme/host. Returns `.Some(err_result)` when the URL cannot be
+// probed by the plain-HTTP loopback transport (https needs a TLS stack, remote hosts are refused).
+pub fn probe_url_precheck(url: str) -> Option<ProbeHttpResult> {
+    if mp_starts_with(url.clone(), "https://") {
+        return .Some(probe_http_err("tls_unavailable"))
+    }
+    if !mp_starts_with(url.clone(), "http://") {
+        return .Some(probe_http_err("unsupported_scheme"))
+    }
+    let rest = url[7..url.len()]
+    let slash = mp_find(rest.clone(), "/")
+    let authority: str = if slash >= 0 { rest[0..slash.to_u64()].clone() } else { rest.clone() }
+    let colon = mp_find(authority.clone(), ":")
+    let host: str = if colon >= 0 { authority[0..colon.to_u64()].clone() } else { authority.clone() }
+    if host != "127.0.0.1" && host != "localhost" {
+        return .Some(probe_http_err("unsupported_host"))
+    }
+    .None
+}
+
+// Performs a real HTTP/1.1 GET against a loopback `http://` URL. Returns `.error` for
+// non-loopback hosts, https and transport failures.
+pub fn http_fetch_probe(url: str, timeout_ms: u64) -> ProbeHttpResult needs { std.sys.Net } {
+    if probe_url_precheck(url.clone()) is .Some(rejected) {
+        return rejected
+    }
+    let rest = url[7..url.len()]
+    let slash = mp_find(rest.clone(), "/")
+    let authority: str = if slash >= 0 { rest[0..slash.to_u64()].clone() } else { rest.clone() }
+    let path: str = if slash >= 0 { rest[slash.to_u64()..rest.len()].clone() } else { "/".clone() }
+    let colon = mp_find(authority.clone(), ":")
+    let host: str = if colon >= 0 { authority[0..colon.to_u64()].clone() } else { authority.clone() }
+    let port: u64 = 80u64
+    if colon >= 0 {
+        let .Some(p) = mp_parse_u64(authority[(colon.to_u64() + 1)..authority.len()].clone()) else {
+            return probe_http_err("invalid_port")
+        }
+        if p == 0 || p > 65535 {
+            return probe_http_err("invalid_port")
+        }
+        port = p
+    }
+    if host != "127.0.0.1" && host != "localhost" {
+        return probe_http_err("unsupported_host")
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port.to_u16())
+    let tmo: u64 = if timeout_ms < 1u64 { 1u64 } else if timeout_ms > 60000u64 { 60000u64 } else { timeout_ms }
+    let timeout = std.sys.poll_timespec(.Some(tmo * 1_000_000u64))
+    let fd = std.sys.Net.connect(addr, timeout) catch {
+        std.sys.IoError { .. } => return probe_http_err("connect_failed")
+    }
+    defer { std.sys.Net.close_quiet(fd) }
+    let req = "GET ${path} HTTP/1.1\r\nHost: ${authority}\r\nUser-Agent: daili-verge/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return probe_http_err("send_failed")
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= 1_048_576u64 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 16384u64) catch {
+            std.sys.IoError { .. } => return probe_http_err("recv_failed")
+        }
+        if got == 0 {
+            break
+        }
+    }
+    let raw = buf.to_str() catch {
+        std.Malformed { .. } => return probe_http_err("non_utf8")
+    }
+    let code = mp_status_code(raw.clone())
+    if code == 0 {
+        return probe_http_err("bad_response")
+    }
+    let sep = mp_find(raw.clone(), "\r\n\r\n")
+    let body: str = if sep >= 0 { raw[(sep.to_u64() + 4)..raw.len()].clone() } else { "".clone() }
+    probe_http_ok(code, body)
+}
+
+// Real batch probe: bounded batches over `http_fetch_probe` results.
+pub fn probe_batch_real(specs: Vec<ProbeSpec>, opts: ProbeBatchOptions) -> Vec<UnlockResult> needs { std.sys.Net } {
+    let out: Vec<UnlockResult> = []
+    let width = clamp_concurrency(opts.max_concurrency)
+    let n = specs.len()
+    let base: u64 = 0
+    while base < n {
+        let count = width
+        if base + count > n {
+            count = n - base
+        }
+        let j: u64 = 0
+        while j < count {
+            let spec = specs[base + j].clone()
+            let resp = http_fetch_probe(spec.url.clone(), opts.timeout_ms)
+            out.push(classify_probe_result(spec.platform, spec.region_from_body, resp))
+            j += 1
+        }
+        base += count
+    }
+    out
+}

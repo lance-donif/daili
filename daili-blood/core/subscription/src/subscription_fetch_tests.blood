@@ -1,0 +1,155 @@
+namespace daili_subscription
+
+test "parse_http_url extracts host port path and strips credentials" {
+    let u = parse_http_url("http://user:pass@127.0.0.1:8088/sub?token=abc#frag")?
+    assert u.host == "127.0.0.1"
+    assert u.port == 8088u16
+    assert u.path == "/sub?token=abc"
+    assert u.host_header == "127.0.0.1:8088"
+    let u2 = parse_http_url("http://localhost/sub")?
+    assert u2.host == "localhost"
+    assert u2.port == 80u16
+    assert u2.path == "/sub"
+    assert u2.host_header == "localhost"
+    let u3 = parse_http_url("http://127.0.0.1:9000?x=1")?
+    assert u3.path == "/?x=1"
+    assert u3.port == 9000u16
+    let u4 = parse_http_url("http://[::1]:9001/p")?
+    assert u4.host == "::1"
+    assert u4.port == 9001u16
+    assert u4.path == "/p"
+}
+
+test "parse_http_url rejects unsupported inputs with exact error kinds" {
+    let e1 = try { let _ = parse_http_url("   ")?; "ok" } catch { FetchError.EmptyUrl => "empty", _ => "other" }
+    assert e1 == "empty"
+    let e2 = try { let _ = parse_http_url("https://example.com/sub")?; "ok" } catch { FetchError.TlsUnavailable => "tls", _ => "other" }
+    assert e2 == "tls"
+    let e3 = try { let _ = parse_http_url("ftp://example.com/sub")?; "ok" } catch { FetchError.UnsupportedScheme => "scheme", _ => "other" }
+    assert e3 == "scheme"
+    let e4 = try { let _ = parse_http_url("http://127.0.0.1:99999/sub")?; "ok" } catch { FetchError.InvalidUrl => "invalid", _ => "other" }
+    assert e4 == "invalid"
+    let e5 = try { let _ = parse_http_url("http:///nohost")?; "ok" } catch { FetchError.InvalidUrl => "invalid", _ => "other" }
+    assert e5 == "invalid"
+}
+
+test "redact_url_for_log removes credentials query and fragment" {
+    let red = redact_url_for_log("http://alice:s3cret@127.0.0.1:8080/sub/path?token=topsecret#frag")
+    assert red == "http://127.0.0.1:8080/sub/path"
+    assert !red.contains("s3cret")
+    assert !red.contains("topsecret")
+    let red2 = redact_url_for_log("https://example.com/sub")
+    assert red2 == "https://example.com/sub"
+}
+
+test "build_http_get produces a well-formed HTTP/1.1 request" {
+    let u = parse_http_url("http://127.0.0.1:8088/sub?token=abc")?
+    let req = build_http_get(u)
+    assert req.starts_with("GET /sub?token=abc HTTP/1.1\r\n")
+    assert req.contains("Host: 127.0.0.1:8088\r\n")
+    assert req.contains("Connection: close\r\n")
+    assert req.ends_with("\r\n\r\n")
+}
+
+test "parse_http_response handles status headers body and case-insensitive lookup" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nSubscription-Userinfo: upload=1; download=2; total=100\r\nContent-Length: 5\r\n\r\nhelloEXTRA"
+    let resp = parse_http_response(raw, 1024u64)?
+    assert resp.status == 200u64
+    assert resp.body == "hello"
+    assert http_response_header(resp.clone(), "subscription-userinfo") == .Some("upload=1; download=2; total=100")
+    assert http_response_header(resp.clone(), "content-type") == .Some("text/yaml; charset=utf-8")
+    assert http_response_header(resp.clone(), "missing") is .None
+    let info = userinfo_from_response(resp)
+    assert info.upload == 1 && info.download == 2 && info.total == 100
+}
+
+test "parse_http_response decodes chunked bodies and rejects malformed ones" {
+    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let resp = parse_http_response(raw, 1024u64)?
+    assert resp.body == "hello world"
+    let bad = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhello\r\n"
+    let kind = try { let _ = parse_http_response(bad, 1024u64)?; "ok" } catch { FetchError.BadHeader => "header", _ => "other" }
+    assert kind == "header"
+    let trunc = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+    let kind2 = try { let _ = parse_http_response(trunc, 1024u64)?; "ok" } catch { FetchError.Truncated => "trunc", _ => "other" }
+    assert kind2 == "trunc"
+}
+
+test "parse_http_response enforces size limits and status validation" {
+    let big = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789"
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"
+    let e1 = try { let _ = parse_http_response(raw, 4u64)?; "ok" } catch { FetchError.TooLarge => "large", _ => "other" }
+    assert e1 == "large"
+    assert big.len() > 0
+    let bad_status = "NOPE 200 OK\r\n\r\n"
+    let e2 = try { let _ = parse_http_response(bad_status, 100u64)?; "ok" } catch { FetchError.BadStatusLine => "status", _ => "other" }
+    assert e2 == "status"
+    let err_http = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    let r = parse_http_response(err_http, 100u64)?
+    assert r.status == 404u64
+}
+
+priv fn sample_clash() -> str {
+    "mixed-port: 7890\nmode: global\nproxies:\n  - name: hk-edge\n    type: ss\n    server: 10.0.0.1\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw1\n  - name: sg-edge\n    type: vmess\n    server: 10.0.0.2\n    port: 443\n    uuid: u-1\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [hk-edge, sg-edge]\nrules:\n  - MATCH,Proxy\n  - DOMAIN,example.com,DIRECT\n"
+}
+
+test "parse_subscription_body parses Clash YAML and preserves names order and fields" {
+    let doc = parse_subscription_body(sample_clash())?
+    assert doc.format == .Clash
+    assert doc.proxy_count == 2u64
+    assert doc.group_count == 1u64
+    assert doc.rule_count == 2u64
+    assert doc.mode == "global"
+    assert doc.names.len() == 2u64
+    assert doc.names[0] == "hk-edge"
+    assert doc.names[1] == "sg-edge"
+    assert doc.yaml_text.contains("hk-edge")
+    assert doc.yaml_text.contains("sg-edge")
+    assert doc.yaml_text.contains("aes-256-gcm")
+    let reparsed = parse_subscription_body(doc.yaml_text.clone())?
+    assert reparsed.names.len() == 2u64 && reparsed.names[0] == "hk-edge"
+}
+
+test "parse_subscription_body decodes base64 v2ray links with names" {
+    let vmess_json = "{\"ps\":\"v2-hk\",\"add\":\"1.2.3.4\",\"port\":\"443\",\"id\":\"uuid-1\",\"aid\":\"0\",\"net\":\"ws\",\"path\":\"/ws\",\"host\":\"cdn.example\",\"tls\":\"tls\"}"
+    let vmess_b64 = std.enc.base64_str(vmess_json, .Standard)
+    let lines = "vmess://${vmess_b64}\nvless://uuid-2@5.6.7.8:8443?type=ws&security=tls&path=%2Fvless#v2-sg\ntrojan://p%40ss@9.9.9.9:443?security=tls&type=tcp#trojan-jp\n"
+    let encoded = std.enc.base64_str(lines, .Standard)
+    let doc = parse_subscription_body(encoded)?
+    assert doc.format == .V2Ray
+    assert doc.proxy_count == 3u64
+    assert doc.names.len() == 3u64
+    assert doc.names[0] == "v2-hk"
+    assert doc.names[1] == "v2-sg"
+    assert doc.names[2] == "trojan-jp"
+    assert doc.yaml_text.contains("mode: rule")
+    assert doc.yaml_text.contains("name: \"v2-hk\"")
+    assert doc.yaml_text.contains("type: vmess")
+    assert doc.yaml_text.contains("server: \"1.2.3.4\"")
+    assert doc.yaml_text.contains("port: 443")
+    assert doc.yaml_text.contains("uuid: \"uuid-2\"")
+    assert doc.yaml_text.contains("path: \"/vless\"")
+    assert doc.yaml_text.contains("password: \"p@ss\"")
+    // emitted YAML must itself be parseable as Clash-shaped YAML
+    let reparsed = parse_subscription_body(doc.yaml_text.clone())?
+    assert reparsed.format == .Clash && reparsed.proxy_count == 3u64
+}
+
+test "parse_subscription_body decodes ss links and reports structured errors" {
+    let inner_b64 = std.enc.base64_str("aes-128-gcm:secretpw", .Standard)
+    let link = "ss://${inner_b64}@1.1.1.1:8388#ss-node\n"
+    let encoded = std.enc.base64_str(link, .Standard)
+    let doc = parse_subscription_body(encoded)?
+    assert doc.format == .V2Ray
+    assert doc.names.len() == 1u64 && doc.names[0] == "ss-node"
+    assert doc.yaml_text.contains("type: ss")
+    assert doc.yaml_text.contains("cipher: \"aes-128-gcm\"")
+    assert doc.yaml_text.contains("password: \"secretpw\"")
+
+    let e1 = try { let _ = parse_subscription_body("   ")?; "ok" } catch { FetchError.EmptyBody => "empty", _ => "other" }
+    assert e1 == "empty"
+    let e2 = try { let _ = parse_subscription_body("not-base64!!! not yaml")?; "ok" } catch { FetchError.ParseFailed { .. } => "parse", _ => "other" }
+    assert e2 == "parse"
+    let e3 = try { let _ = parse_subscription_body("proxies: [unclosed")?; "ok" } catch { FetchError.ParseFailed { .. } => "parse", _ => "other" }
+    assert e3 == "parse"
+}

@@ -2,5 +2,5 @@ Package {
     name: "daili_limiter"
     version: "0.1.0"
     caps: []
-    deps: []
+    deps: [Dep { name: "ratelimit", source: .Blood }]
 }

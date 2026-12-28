@@ -1,0 +1,236 @@
+namespace daili_types
+
+// Shared cross-package contract types for IPC, runtime control and observability.
+// Keep this file dependency-free (no caps, no std.* host calls) so every
+// workspace package can depend on `daili_types` with caps: [].
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IpcErrorCode {
+    ParseError
+    InvalidRequest
+    MethodNotFound
+    InvalidParams
+    InternalError
+    NotImplemented
+    NotAllowed
+    Unavailable
+    Timeout
+    Cancelled
+}
+
+pub fn ipc_error_number(code: IpcErrorCode) -> i64 {
+    match code {
+        IpcErrorCode.ParseError => -32700
+        IpcErrorCode.InvalidRequest => -32600
+        IpcErrorCode.MethodNotFound => -32601
+        IpcErrorCode.InvalidParams => -32602
+        IpcErrorCode.InternalError => -32603
+        IpcErrorCode.NotImplemented => -32001
+        IpcErrorCode.NotAllowed => -32002
+        IpcErrorCode.Unavailable => -32003
+        IpcErrorCode.Timeout => -32004
+        IpcErrorCode.Cancelled => -32005
+    }
+}
+
+pub fn ipc_error_name(code: IpcErrorCode) -> str {
+    match code {
+        IpcErrorCode.ParseError => "parse_error"
+        IpcErrorCode.InvalidRequest => "invalid_request"
+        IpcErrorCode.MethodNotFound => "method_not_found"
+        IpcErrorCode.InvalidParams => "invalid_params"
+        IpcErrorCode.InternalError => "internal_error"
+        IpcErrorCode.NotImplemented => "not_implemented"
+        IpcErrorCode.NotAllowed => "not_allowed"
+        IpcErrorCode.Unavailable => "unavailable"
+        IpcErrorCode.Timeout => "timeout"
+        IpcErrorCode.Cancelled => "cancelled"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcErrorPayload {
+    pub code: i64
+    pub kind: IpcErrorCode
+    pub message: str
+}
+
+pub fn ipc_error_payload(kind: IpcErrorCode, message: str) -> IpcErrorPayload {
+    IpcErrorPayload {
+        code: ipc_error_number(kind)
+        kind: kind
+        message: message.clone()
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CoreState {
+    Stopped
+    Starting
+    Running
+    Stopping
+    Failed
+}
+
+pub fn core_state_name(state: CoreState) -> str {
+    match state {
+        CoreState.Stopped => "stopped"
+        CoreState.Starting => "starting"
+        CoreState.Running => "running"
+        CoreState.Stopping => "stopping"
+        CoreState.Failed => "failed"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CoreStatus {
+    pub state: CoreState
+    pub pid: u64
+    pub restarts: u64
+    pub uptime_secs: u64
+    pub last_error: str
+}
+
+pub fn stopped_core_status() -> CoreStatus {
+    CoreStatus {
+        state: .Stopped
+        pid: 0
+        restarts: 0
+        uptime_secs: 0
+        last_error: ""
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuntimeConfigSummary {
+    pub config_version: u64
+    pub mixed_port: u64
+    pub mode: ProxyMode
+    pub dns_mode: DnsMode
+    pub node_count: u64
+    pub rule_count: u64
+    pub active_profile: str
+}
+
+pub fn summary_of_config(cfg: ClientConfig, active_profile: str) -> RuntimeConfigSummary {
+    RuntimeConfigSummary {
+        config_version: cfg.version
+        mixed_port: cfg.mixed_port
+        mode: cfg.mode
+        dns_mode: cfg.dns_mode
+        node_count: cfg.nodes.len()
+        rule_count: cfg.rules.len()
+        active_profile: active_profile.clone()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProxyDelayResult {
+    pub name: str
+    pub delay_ms: u64
+    pub alive: bool
+    pub timed_out: bool
+    pub error: str
+}
+
+pub fn delay_ok(name: str, delay_ms: u64) -> ProxyDelayResult {
+    ProxyDelayResult {
+        name: name.clone()
+        delay_ms: delay_ms
+        alive: true
+        timed_out: false
+        error: ""
+    }
+}
+
+pub fn delay_failed(name: str, timed_out: bool, error: str) -> ProxyDelayResult {
+    ProxyDelayResult {
+        name: name.clone()
+        delay_ms: 0
+        alive: false
+        timed_out: timed_out
+        error: error.clone()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrafficSample {
+    pub timestamp_ms: u64
+    pub upload_total: u64
+    pub download_total: u64
+    pub upload_rate_bps: u64
+    pub download_rate_bps: u64
+    pub active_connections: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+}
+
+pub fn log_level_name(level: LogLevel) -> str {
+    match level {
+        LogLevel.Trace => "trace"
+        LogLevel.Debug => "debug"
+        LogLevel.Info => "info"
+        LogLevel.Warn => "warn"
+        LogLevel.Error => "error"
+    }
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn log_level_from_name(raw: str) -> LogLevel {
+    let name = raw.trim()
+    if eq_ascii_ci(name, "trace") {
+        .Trace
+    } else if eq_ascii_ci(name, "debug") {
+        .Debug
+    } else if eq_ascii_ci(name, "warn") || eq_ascii_ci(name, "warning") {
+        .Warn
+    } else if eq_ascii_ci(name, "error") || eq_ascii_ci(name, "err") {
+        .Error
+    } else {
+        .Info
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogEvent {
+    pub timestamp_ms: u64
+    pub level: LogLevel
+    pub target: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SubscriptionMeta {
+    pub id: str
+    pub name: str
+    pub url_redacted: str
+    pub upload: u64
+    pub download: u64
+    pub total: u64
+    pub expire: u64
+    pub updated_at_ms: u64
+}

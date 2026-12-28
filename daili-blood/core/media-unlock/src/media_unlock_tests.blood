@@ -1,7 +1,7 @@
 namespace daili_media_unlock
 
 priv fn platform_from_index(idx: u64) -> MediaPlatform {
-    match idx % 8 {
+    match idx % 13 {
         0 => .Netflix
         1 => .YouTube
         2 => .DisneyPlus
@@ -9,7 +9,12 @@ priv fn platform_from_index(idx: u64) -> MediaPlatform {
         4 => .Claude
         5 => .Spotify
         6 => .Bilibili
-        _ => .TikTok
+        7 => .TikTok
+        8 => .PrimeVideo
+        9 => .HBO
+        10 => .AppleTV
+        11 => .Reddit
+        _ => .Steam
     }
 }
 
@@ -29,12 +34,12 @@ test "media_unlock unit tests" {
     assert classify_probe(.Claude, 200, false) == .Failed
     assert classify_probe(.DisneyPlus, 403, true) == .No
     assert parse_trace_region("fl=12\nh=claude.ai\nloc=us\n") == "US"
-    assert all_default_items().len() == 8
+    assert all_default_items().len() == 13
 }
 
 test "pbt classify_probe totality" (seed: u64, mut random: std.Tape) {
     let _ = seed
-    let p = platform_from_index(random.pick(8))
+    let p = platform_from_index(random.pick(13))
     let status: u64 = random.pick(600)
     let has_region: bool = random.pick(2) == 1
     let v = classify_probe(p, status, has_region)
@@ -58,7 +63,7 @@ test "pbt count_unlocked <= len" (seed: u64, mut random: std.Tape) {
         if st == .Yes {
             expected += 1
         }
-        items.push(UnlockResult { platform: platform_from_index(random.pick(8)), status: st, region_code: "", http_status: 200 })
+        items.push(UnlockResult { platform: platform_from_index(random.pick(13)), status: st, region_code: "", http_status: 200 })
         i += 1
     }
     let unlocked = count_unlocked(items.clone())

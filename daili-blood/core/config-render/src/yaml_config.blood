@@ -1,0 +1,631 @@
+namespace daili_config_render
+
+// Structured YAML config pipeline built on the `yaml` package.
+// `yaml.parse` produces the AST; this module converts it into an owned tree (`ConfigValue`),
+// merges runtime overrides in that tree, serializes YAML, and re-parses the output with `yaml`
+// to guarantee the result is a valid YAML document.
+
+@derive(Copy, Eq, Show)
+pub enum RenderError {
+    EmptyConfig
+    InvalidYaml
+    NotAMapping
+    UnsupportedKey
+    AliasDepth
+}
+
+@derive(Eq, Show)
+pub enum ConfigValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    RawInt { text: str }
+    Float { text: str }
+    Str { value: str }
+    Seq { items: Vec<ConfigValue> }
+    Map { keys: Vec<str>, values: Vec<ConfigValue> }
+}
+
+pub fn config_null() -> ConfigValue {
+    ConfigValue.Null
+}
+
+pub fn config_str(value: str) -> ConfigValue {
+    ConfigValue.Str { value: value.clone() }
+}
+
+pub fn config_int(value: i64) -> ConfigValue {
+    ConfigValue.Int { value: value }
+}
+
+pub fn config_bool(value: bool) -> ConfigValue {
+    ConfigValue.Bool { value: value }
+}
+
+pub fn config_seq(move items: Vec<ConfigValue>) -> ConfigValue {
+    ConfigValue.Seq { items: items }
+}
+
+pub fn config_map() -> ConfigValue {
+    ConfigValue.Map { keys: [], values: [] }
+}
+
+pub fn config_map_get(v: ConfigValue, key: str) -> Option<ConfigValue> {
+    match v {
+        .Map { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// Inserts or replaces a key, preserving the position of an existing key.
+pub fn config_map_set(v: ConfigValue, key: str, value: ConfigValue) -> ConfigValue {
+    match v {
+        .Map { keys, values } => {
+            let next_keys: Vec<str> = []
+            let next_vals: Vec<ConfigValue> = []
+            let found: bool = false
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key && !found {
+                    next_keys.push(key.clone())
+                    next_vals.push(value.clone())
+                    found = true
+                } else {
+                    next_keys.push(keys[i].clone())
+                    next_vals.push(values[i].clone())
+                }
+                i += 1
+            }
+            if !found {
+                next_keys.push(key.clone())
+                next_vals.push(value.clone())
+            }
+            ConfigValue.Map { keys: next_keys, values: next_vals }
+        }
+        _ => ConfigValue.Map { keys: [key.clone()], values: [value.clone()] },
+    }
+}
+
+pub fn config_map_remove(v: ConfigValue, key: str) -> ConfigValue {
+    match v {
+        .Map { keys, values } => {
+            let next_keys: Vec<str> = []
+            let next_vals: Vec<ConfigValue> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != key {
+                    next_keys.push(keys[i].clone())
+                    next_vals.push(values[i].clone())
+                }
+                i += 1
+            }
+            ConfigValue.Map { keys: next_keys, values: next_vals }
+        }
+        _ => v,
+    }
+}
+
+fn ycfg_node_to_value(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> ConfigValue fails { RenderError } {
+    if depth > 64u64 {
+        fail .AliasDepth
+    }
+    match doc.kind(id) {
+        .Scalar => {
+            if doc.is_null(id) {
+                return .Null
+            }
+            if doc.as_bool(id) is .Some(b) {
+                return ConfigValue.Bool { value: b }
+            }
+            if doc.as_i64(id) is .Some(n) {
+                return ConfigValue.Int { value: n }
+            }
+            if doc.as_u64(id) is .Some(u) {
+                return ConfigValue.RawInt { text: "${u}" }
+            }
+            let text = doc.as_str(id) ?? ""
+            if doc.as_f64(id) is .Some(f) {
+                return ConfigValue.Float { text: text.clone() }
+            }
+            ConfigValue.Str { value: text }
+        }
+        .Seq => {
+            let items: Vec<ConfigValue> = []
+            let n = doc.child_count(id)
+            let i: u64 = 0
+            while i < n {
+                let .Some(child) = doc.at(id, i) else {
+                    fail .InvalidYaml
+                }
+                items.push(ycfg_node_to_value(doc.clone(), child, depth + 1)?)
+                i += 1
+            }
+            ConfigValue.Seq { items: items }
+        }
+        .Map => {
+            let keys: Vec<str> = []
+            let values: Vec<ConfigValue> = []
+            let n = doc.pair_count(id)
+            let i: u64 = 0
+            while i < n {
+                let .Some(knode0) = doc.at(id, i * 2) else {
+                    fail .InvalidYaml
+                }
+                let .Some(vnode) = doc.at(id, i * 2 + 1) else {
+                    fail .InvalidYaml
+                }
+                let knode = knode0
+                if doc.kind(knode) == .Alias {
+                    let .Some(resolved) = doc.resolve(knode) else {
+                        fail .UnsupportedKey
+                    }
+                    knode = resolved
+                }
+                let .Some(key_text) = doc.as_str(knode) else {
+                    fail .UnsupportedKey
+                }
+                keys.push(key_text)
+                values.push(ycfg_node_to_value(doc.clone(), vnode, depth + 1)?)
+                i += 1
+            }
+            ConfigValue.Map { keys: keys, values: values }
+        }
+        .Alias => {
+            let .Some(target) = doc.resolve(id) else {
+                fail .InvalidYaml
+            }
+            ycfg_node_to_value(doc.clone(), target, depth + 1)?
+        }
+        .Doc => fail .InvalidYaml,
+    }
+}
+
+// Converts a parsed YAML AST into an owned ConfigValue tree.
+pub fn parse_yaml_value(text: str) -> ConfigValue fails { RenderError } {
+    if text.trim().is_empty() {
+        fail .EmptyConfig
+    }
+    let doc = yaml.parse(text) catch {
+        yaml.Error { .. } => fail .InvalidYaml,
+    }
+    let .Some(root) = doc.root_id() else {
+        fail .EmptyConfig
+    }
+    ycfg_node_to_value(doc.clone(), root, 0u64)?
+}
+
+fn cfg_lower_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == 32 || s.byte(start) == 9 || s.byte(start) == 13 || s.byte(start) == 10) {
+        start += 1
+    }
+    let end = n
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9 || s.byte(end - 1) == 13 || s.byte(end - 1) == 10) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn cfg_yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+fn cfg_plain_safe(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if first == 32 || first == 9 || first == 45 || first == 63 || first == 58 || first == 44
+        || first == 91 || first == 93 || first == 123 || first == 125 || first == 35
+        || first == 38 || first == 42 || first == 33 || first == 124 || first == 62
+        || first == 39 || first == 34 || first == 37 || first == 64 || first == 96 {
+        return false
+    }
+    let last = s.byte(s.len() - 1)
+    if last == 32 || last == 58 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10 || b == 13 || b == 9 || b == 34 || b == 39 || b == 92 || b == 35 || b == 123 || b == 125 || b == 91 || b == 93 || b == 44 {
+            return false
+        }
+        if b == 58 && i + 1 < s.len() {
+            let nb = s.byte(i + 1)
+            if nb == 32 || nb == 9 {
+                return false
+            }
+        }
+        i += 1
+    }
+    let low = cfg_lower_trim(s.clone())
+    if low == "null" || low == "~" || low == "true" || low == "false" || low == ".inf" || low == ".nan" || low == "-.inf" {
+        return false
+    }
+    let all_num = true
+    let j: u64 = 0
+    while j < s.len() {
+        let b = s.byte(j)
+        let numeric = (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69
+        if !numeric {
+            all_num = false
+        }
+        j += 1
+    }
+    !all_num
+}
+
+fn cfg_yaml_scalar(s: str) -> str {
+    if cfg_plain_safe(s.clone()) {
+        s
+    } else {
+        cfg_yaml_quote(s)
+    }
+}
+
+fn cfg_pad(level: u64) -> str {
+    let pad = ""
+    let i: u64 = 0
+    while i < level {
+        pad = "${pad}  "
+        i += 1
+    }
+    pad
+}
+
+// Returns the YAML scalar text for leaf values, or `.None` for Seq/Map.
+fn cfg_scalar_text(v: ConfigValue) -> Option<str> {
+    match v {
+        .Null => .Some("null".clone())
+        .Bool { value } => .Some(if value { "true".clone() } else { "false".clone() })
+        .Int { value } => .Some("${value}")
+        .RawInt { text } => .Some(text.clone())
+        .Float { text } => .Some(text.clone())
+        .Str { value } => .Some(cfg_yaml_scalar(value.clone()))
+        _ => .None,
+    }
+}
+
+fn cfg_empty_literal(v: ConfigValue) -> str {
+    match v {
+        .Seq { .. } => "[]".clone()
+        .Map { .. } => "{}".clone()
+        _ => "null".clone(),
+    }
+}
+
+fn cfg_emit_node(v: ConfigValue, level: u64, out: str) -> str {
+    match v {
+        .Seq { items } => {
+            let res = out.clone()
+            let i: u64 = 0
+            while i < items.len() {
+                let child = items[i].clone()
+                match cfg_scalar_text(child.clone()) {
+                    .Some(t) => {
+                        res = "${res}${cfg_pad(level)}- ${t}\n"
+                    }
+                    .None => {
+                        let empty: bool = match child {
+                            .Seq { items: sub } => sub.len() == 0,
+                            .Map { keys: sub } => sub.len() == 0,
+                            _ => true,
+                        }
+                        if empty {
+                            res = "${res}${cfg_pad(level)}- ${cfg_empty_literal(child.clone())}\n"
+                        } else {
+                            res = "${res}${cfg_pad(level)}-\n"
+                            res = cfg_emit_node(child.clone(), level + 1, res)
+                        }
+                    }
+                }
+                i += 1
+            }
+            res
+        }
+        .Map { keys, values } => {
+            let res = out.clone()
+            let i: u64 = 0
+            while i < keys.len() {
+                let kt = cfg_yaml_scalar(keys[i].clone())
+                let child = values[i].clone()
+                match cfg_scalar_text(child.clone()) {
+                    .Some(t) => {
+                        res = "${res}${cfg_pad(level)}${kt}: ${t}\n"
+                    }
+                    .None => {
+                        let empty: bool = match child {
+                            .Seq { items: sub } => sub.len() == 0,
+                            .Map { keys: sub } => sub.len() == 0,
+                            _ => true,
+                        }
+                        if empty {
+                            res = "${res}${cfg_pad(level)}${kt}: ${cfg_empty_literal(child.clone())}\n"
+                        } else {
+                            res = "${res}${cfg_pad(level)}${kt}:\n"
+                            res = cfg_emit_node(child.clone(), level + 1, res)
+                        }
+                    }
+                }
+                i += 1
+            }
+            res
+        }
+        _ => out,
+    }
+}
+
+// Serializes a ConfigValue tree to YAML, then validates the text by parsing it with `yaml`.
+pub fn emit_yaml_value(v: ConfigValue) -> str fails { RenderError } {
+    let text = match cfg_scalar_text(v.clone()) {
+        .Some(t) => "${t}\n"
+        .None => {
+            let empty: bool = match v.clone() {
+                .Seq { items } => items.len() == 0,
+                .Map { keys } => keys.len() == 0,
+                _ => false,
+            }
+            if empty {
+                "${cfg_empty_literal(v.clone())}\n"
+            } else {
+                cfg_emit_node(v.clone(), 0u64, "")
+            }
+        }
+    }
+    yaml.parse(text.clone()) catch {
+        yaml.Error { .. } => fail .InvalidYaml,
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// JSON bridge (JSON in / JSON out for BloodJS profile scripts)
+
+pub fn config_to_json(v: ConfigValue) -> str {
+    let out = std.bytes.Bytes.new()
+    cfg_write_json(v, mut out)
+    out.to_str() catch { std.Malformed { .. } => "null" }
+}
+
+fn cfg_write_json(v: ConfigValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Int { value } => out.push_i64(value)
+        .RawInt { text } => out.push_str(text.clone())
+        .Float { text } => out.push_str(text.clone())
+        .Str { value } => std.json.push_str(mut out, value.clone())
+        .Seq { items } => {
+            out.push_byte(91)
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push_byte(44)
+                }
+                cfg_write_json(items[i].clone(), mut out)
+                i += 1
+            }
+            out.push_byte(93)
+        }
+        .Map { keys, values } => {
+            out.push_byte(123)
+            let i: u64 = 0
+            while i < keys.len() {
+                if i > 0 {
+                    out.push_byte(44)
+                }
+                std.json.push_str(mut out, keys[i].clone())
+                out.push_byte(58)
+                cfg_write_json(values[i].clone(), mut out)
+                i += 1
+            }
+            out.push_byte(125)
+        }
+    }
+}
+
+fn cfg_json_value_to_config(v: std.json.Value) -> ConfigValue {
+    match v {
+        .Null => .Null
+        .Bool { value } => ConfigValue.Bool { value: value }
+        .Number { value } => {
+            let text = value.text.clone()
+            let has_frac = text.contains(".") || text.contains("e") || text.contains("E")
+            let parsed_int: Option<i64> = try {
+                .Some(std.num.parse_i64(text.clone())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if has_frac {
+                ConfigValue.Float { text: text }
+            } else if parsed_int is .Some(n) {
+                ConfigValue.Int { value: n }
+            } else {
+                ConfigValue.RawInt { text: text }
+            }
+        }
+        .Str { value } => ConfigValue.Str { value: value.clone() }
+        .List { items } => {
+            let out: Vec<ConfigValue> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(cfg_json_value_to_config(items[i].clone()))
+                i += 1
+            }
+            ConfigValue.Seq { items: out }
+        }
+        .Object { keys, values } => {
+            let ok: Vec<str> = []
+            let ov: Vec<ConfigValue> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                ok.push(keys[i].clone())
+                ov.push(cfg_json_value_to_config(values[i].clone()))
+                i += 1
+            }
+            ConfigValue.Map { keys: ok, values: ov }
+        }
+    }
+}
+
+pub fn json_to_config_value(json_text: str) -> ConfigValue fails { RenderError } {
+    let v = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail .InvalidYaml,
+    }
+    cfg_json_value_to_config(v)
+}
+
+// ---------------------------------------------------------------------------
+// Structured merge of runtime overrides into a profile YAML document.
+
+fn cfg_rule_texts(v: ConfigValue) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Seq { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value)
+                    _ => {}
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn cfg_str_seq(items: Vec<str>) -> ConfigValue {
+    let vals: Vec<ConfigValue> = []
+    let i: u64 = 0
+    while i < items.len() {
+        vals.push(ConfigValue.Str { value: items[i].clone() })
+        i += 1
+    }
+    ConfigValue.Seq { items: vals }
+}
+
+// Builds the DNS override block (fake-ip defaults mirroring upstream Clash Verge).
+pub fn build_dns_value(opts: RenderOptions) -> ConfigValue {
+    let dns = config_map()
+    dns = config_map_set(dns, "enable", config_bool(opts.dns_enable))
+    if opts.dns_enable {
+        let range = trim_ascii(opts.fake_ip_range.clone())
+        let eff = if range.is_empty() { "198.18.0.1/16".clone() } else { range }
+        dns = config_map_set(dns, "ipv6", config_bool(opts.ipv6))
+        dns = config_map_set(dns, "enhanced-mode", config_str("fake-ip".clone()))
+        dns = config_map_set(dns, "fake-ip-range", config_str(eff))
+        let ns = cfg_str_seq(["https://dns.alidns.com/dns-query".clone(), "https://doh.pub/dns-query".clone()])
+        dns = config_map_set(dns, "nameserver", ns)
+    }
+    dns
+}
+
+// Merges header ports, mode, log level, DNS and rules into the existing profile tree while
+// preserving proxies / proxy-groups / proxy-providers / rule-providers and unknown keys.
+pub fn merge_runtime_tree(base: ConfigValue, opts: RenderOptions, prepend_rules: Vec<str>, base_rules: Vec<str>, append_rules: Vec<str>) -> ConfigValue {
+    let root: ConfigValue = match base {
+        .Map { .. } => base
+        _ => config_map(),
+    }
+    root = config_map_set(root, "mixed-port", config_int(opts.mixed_port.to_i64()))
+    root = config_map_set(root, "socks-port", config_int(opts.socks_port.to_i64()))
+    root = config_map_set(root, "port", config_int(opts.http_port.to_i64()))
+    root = config_map_set(root, "allow-lan", config_bool(opts.allow_lan))
+    root = config_map_set(root, "ipv6", config_bool(opts.ipv6))
+    root = config_map_set(root, "mode", config_str(normalize_mode(opts.mode.clone())))
+    root = config_map_set(root, "log-level", config_str(normalize_log_level(opts.log_level.clone())))
+    let ctrl = trim_ascii(opts.controller_addr.clone())
+    if ctrl.len() > 0 {
+        root = config_map_set(root, "external-controller", config_str(ctrl))
+    }
+    if opts.dns_enable {
+        root = config_map_set(root, "dns", build_dns_value(opts.clone()))
+    }
+    let profile_rules: Vec<str> = if base_rules.len() > 0 {
+        base_rules
+    } else {
+        match config_map_get(root.clone(), "rules") {
+            .Some(rv) => cfg_rule_texts(rv)
+            .None => [],
+        }
+    }
+    let merged_rules = render_rule_lines(prepend_rules, profile_rules, append_rules)
+    root = config_map_set(root, "rules", cfg_str_seq(merged_rules))
+    root
+}
+
+// Parses a profile YAML text, merges runtime settings in the AST tree, emits YAML and validates it.
+pub fn render_profile_config(base_yaml: str, opts: RenderOptions, prepend_rules: Vec<str>, append_rules: Vec<str>) -> str fails { RenderError } {
+    let parsed = parse_yaml_value(base_yaml)?
+    match parsed {
+        .Map { .. } => {}
+        _ => fail .NotAMapping,
+    }
+    let merged = merge_runtime_tree(parsed, opts, prepend_rules, [], append_rules)
+    emit_yaml_value(merged)?
+}
+
+// Extracts top-level proxy names from a Clash-style profile YAML.
+pub fn profile_proxy_names(base_yaml: str) -> Vec<str> fails { RenderError } {
+    let parsed = parse_yaml_value(base_yaml)?
+    let out: Vec<str> = []
+    match config_map_get(parsed, "proxies") {
+        .Some(ConfigValue.Seq { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                match config_map_get(items[i].clone(), "name") {
+                    .Some(ConfigValue.Str { value }) => out.push(value)
+                    _ => {}
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}

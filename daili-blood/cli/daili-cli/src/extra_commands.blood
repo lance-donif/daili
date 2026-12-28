@@ -1,0 +1,408 @@
+namespace daili_cli_extra
+
+// Networked / scripted CLI commands layered on the pure core packages:
+//   ipc-serve [--port N] [--token T]      loopback JSON-RPC server (127.0.0.1, ephemeral port)
+//   ipc-call <port> <token> <method> [params_json]
+//   sub-fetch <url> <out.yaml>            real loopback HTTP subscription fetch + parse
+//   profile-build <profile.yaml> <script.js|-> <out.yaml>
+// Test hooks (`--check`) stay side-effect free.
+
+pub struct CliResult {
+    pub stdout: str,
+    pub stderr: str,
+    pub exit_code: u8,
+}
+
+fn cli_ok(stdout: str) -> CliResult {
+    CliResult { stdout: stdout.clone(), stderr: "".clone(), exit_code: 0 }
+}
+
+fn cli_err(stderr: str, code: u8) -> CliResult {
+    CliResult { stdout: "".clone(), stderr: stderr.clone(), exit_code: code }
+}
+
+fn parse_u64_arg(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+// ---------------------------------------------------------------------------
+// ipc-serve / ipc-call
+
+fn random_token() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16u64) catch { std.os.Errno { .. } => [] }
+    if bytes.len() == 16u64 {
+        std.enc.hex_str(bytes)
+    } else {
+        "daili-${std.perf.now_ns()}".clone()
+    }
+}
+
+pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let port_req: u64 = 0u64
+    let token = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--port" && i + 1 < args.len() {
+            let .Some(p) = parse_u64_arg(args[i + 1].clone()) else {
+                return cli_err("ipc-serve: invalid --port value", 2)
+            }
+            port_req = p
+            i += 2
+        } else if a.starts_with("--port=") {
+            let .Some(p) = parse_u64_arg(a[7..a.len()].clone()) else {
+                return cli_err("ipc-serve: invalid --port value", 2)
+            }
+            port_req = p
+            i += 1
+        } else if a == "--token" && i + 1 < args.len() {
+            token = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--token=") {
+            token = a[8..a.len()].clone()
+            i += 1
+        } else {
+            return cli_err("usage: daili-cli ipc-serve [--port N] [--token T]", 2)
+        }
+    }
+    if port_req > 65535u64 {
+        return cli_err("ipc-serve: port out of range", 2)
+    }
+    let tok: str = if token.is_empty() { random_token() } else { token }
+    let home = daili_runtime.home()
+    std.sys.Fs.make_dir_all(home.clone()) catch {
+        std.sys.IoError { .. } => return cli_err("ipc-serve: cannot create data directory", 1),
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port_req.to_u16())
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => return cli_err("ipc-serve: cannot bind 127.0.0.1:${port_req}", 1),
+    }
+    let port_u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(listener)
+            return cli_err("ipc-serve: cannot read bound port", 1)
+        },
+    }
+    let actual: u64 = port_u16.to_u64()
+    let banner = "{\"port\":${actual},\"host\":\"127.0.0.1\",\"token\":${json_escape(tok.clone())}}\n"
+    std.sys.Stdio.write_out(banner) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(listener)
+            return cli_err("ipc-serve: stdout closed", 1)
+        },
+    }
+    // Serve exactly one client connection; exits when the client closes its side.
+    let conn_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Net.close_quiet(listener)
+    let .Some(conn) = conn_opt else {
+        return cli_err("ipc-serve: accept failed", 1)
+    }
+    defer { std.sys.Net.close_quiet(conn) }
+    let acc = std.bytes.Bytes.new()
+    let scan_from: u64 = 0
+    let open = true
+    while open {
+        let got = std.sys.Net.recv_upto(conn, mut acc, 65_536u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let full = acc.to_str() catch { std.Malformed { .. } => return cli_err("ipc-serve: non-utf8 request", 1) }
+        let scan = scan_from
+        let more_lines = true
+        while more_lines && scan < full.len() {
+            let hit: Option<u64> = try { .Some(full.find_from("\n", scan)?) } catch { NotFound => .None }
+            match hit {
+                .Some(nl) => {
+                    let raw_line = full[scan..nl]
+                    let line = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == 13 {
+                        raw_line[0..(raw_line.len() - 1)]
+                    } else {
+                        raw_line
+                    }
+                    send_response(conn, home.clone(), tok.clone(), line)
+                    scan = nl + 1
+                }
+                .None => {
+                    more_lines = false
+                }
+            }
+        }
+        scan_from = scan
+        if got == 0u64 {
+            // peer closed: process a trailing unterminated line if any
+            if scan_from < full.len() {
+                let tail = full[scan_from..full.len()]
+                send_response(conn, home.clone(), tok.clone(), tail)
+            }
+            open = false
+        }
+    }
+    cli_ok("".clone())
+}
+
+fn send_response(conn: std.os.Fd, home: str, tok: str, line: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let resp_opt = daili_ipc_router.dispatch_line(home, tok, trimmed)
+    if resp_opt is .Some(resp) {
+        let out = "${resp}\n"
+        std.sys.Net.send(conn, out) catch {
+            std.sys.IoError { .. } => {
+                let _ = std.sys.Stdio.eprintln("ipc-serve: write failed")
+            },
+        }
+    }
+}
+
+pub fn run_ipc_call(args: [str]) -> CliResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 4 || args.len() > 5 {
+        return cli_err("usage: daili-cli ipc-call <port> <token> <method> [params_json]", 2)
+    }
+    let .Some(port_u) = parse_u64_arg(args[1].clone()) else {
+        return cli_err("ipc-call: invalid port", 2)
+    }
+    if port_u == 0u64 || port_u > 65535u64 {
+        return cli_err("ipc-call: port out of range", 2)
+    }
+    let token = args[2].clone()
+    let method = args[3].clone()
+    let params_json: str = if args.len() == 5 { args[4].clone() } else { "".clone() }
+    let params_part = if params_json.is_empty() { "".clone() } else { ",\"params\":${params_json}" }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${json_escape(method)},\"token\":${json_escape(token)}${params_part}}\n"
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port_u.to_u16())
+    let timeout = std.sys.poll_timespec(.Some(5_000_000_000u64))
+    let conn = std.sys.Net.connect(addr, timeout) catch {
+        std.sys.IoError { .. } => return cli_err("ipc-call: cannot connect to 127.0.0.1:${port_u}", 1),
+    }
+    std.sys.Net.send(conn, req) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(conn)
+            return cli_err("ipc-call: send failed", 1)
+        },
+    }
+    let acc = std.bytes.Bytes.new()
+    let have_line = false
+    let tries: u64 = 0
+    while !have_line && tries < 2048u64 {
+        let got = std.sys.Net.recv_upto(conn, mut acc, 65_536u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 {
+            have_line = true
+        } else {
+            let text = acc.to_str() catch { std.Malformed { .. } => "" }
+            let hit: Option<u64> = try { .Some(text.find("\n")?) } catch { NotFound => .None }
+            if hit is .Some(_) {
+                have_line = true
+            }
+        }
+        tries += 1
+    }
+    std.sys.Net.close_quiet(conn)
+    let text = acc.to_str() catch { std.Malformed { .. } => "" }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return cli_err("ipc-call: empty response", 1)
+    }
+    cli_ok("${trimmed}\n")
+}
+
+// ---------------------------------------------------------------------------
+// sub-fetch
+
+pub fn run_sub_fetch(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Net } {
+    if args.len() != 3 {
+        return cli_err("usage: daili-cli sub-fetch <url> <out.yaml>", 2)
+    }
+    let url = args[1].clone()
+    let out_path = args[2].clone()
+    let opts = daili_subscription.default_fetch_options()
+    let doc = daili_subscription.fetch_subscription_document(url.clone(), opts) catch {
+        daili_subscription.FetchError.EmptyUrl => return cli_err("sub-fetch: empty url", 1),
+        daili_subscription.FetchError.InvalidUrl => return cli_err("sub-fetch: ${daili_subscription.redact_url_for_log(url.clone())} invalid url", 1),
+        daili_subscription.FetchError.UnsupportedScheme => return cli_err("sub-fetch: unsupported scheme (http only)", 1),
+        daili_subscription.FetchError.TlsUnavailable => return cli_err("sub-fetch: https requires a TLS stack (unavailable)", 1),
+        daili_subscription.FetchError.UnsupportedHost => return cli_err("sub-fetch: host not reachable by loopback transport", 1),
+        daili_subscription.FetchError.ConnectFailed => return cli_err("sub-fetch: connect failed for ${daili_subscription.redact_url_for_log(url.clone())}", 1),
+        daili_subscription.FetchError.SendFailed => return cli_err("sub-fetch: send failed", 1),
+        daili_subscription.FetchError.RecvFailed => return cli_err("sub-fetch: receive failed", 1),
+        daili_subscription.FetchError.TooLarge => return cli_err("sub-fetch: response too large", 1),
+        daili_subscription.FetchError.BadStatusLine => return cli_err("sub-fetch: bad HTTP status line", 1),
+        daili_subscription.FetchError.BadHeader => return cli_err("sub-fetch: bad HTTP header", 1),
+        daili_subscription.FetchError.Truncated => return cli_err("sub-fetch: truncated HTTP response", 1),
+        daili_subscription.FetchError.HttpStatus { status } => return cli_err("sub-fetch: HTTP status ${status}", 1),
+        daili_subscription.FetchError.EmptyBody => return cli_err("sub-fetch: empty response body", 1),
+        daili_subscription.FetchError.ParseFailed { detail } => return cli_err("sub-fetch: ${detail}", 1),
+    }
+    if doc.yaml_text.trim().is_empty() {
+        return cli_err("sub-fetch: parser produced empty document", 1)
+    }
+    std.sys.write_text(out_path.clone(), doc.yaml_text.clone()) catch {
+        std.sys.IoError { .. } => return cli_err("sub-fetch: cannot write ${out_path}", 1),
+    }
+    let fmt = match doc.format {
+        .Clash => "clash"
+        .V2Ray => "v2ray"
+        .Unknown => "unknown",
+    }
+    cli_ok("sub-fetch ok format=${fmt} proxies=${doc.proxy_count} groups=${doc.group_count} rules=${doc.rule_count} out=${out_path}\n")
+}
+
+// ---------------------------------------------------------------------------
+// profile-build
+
+fn is_config_map(v: daili_config_render.ConfigValue) -> bool {
+    match v {
+        .Map { .. } => true
+        _ => false,
+    }
+}
+
+pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() != 4 {
+        return cli_err("usage: daili-cli profile-build <profile.yaml> <script.js|-> <out.yaml>", 2)
+    }
+    let profile_path = args[1].clone()
+    let script_path = args[2].clone()
+    let out_path = args[3].clone()
+    let profile_text = std.sys.Fs.read_text(profile_path.clone()) catch {
+        std.sys.IoError { .. } => return cli_err("profile-build: cannot read ${profile_path}", 1),
+        std.Malformed { .. } => return cli_err("profile-build: ${profile_path} is not valid UTF-8", 1),
+    }
+    let script_src: str = if script_path == "-" {
+        "".clone()
+    } else {
+        std.sys.Fs.read_text(script_path.clone()) catch {
+            std.sys.IoError { .. } => return cli_err("profile-build: cannot read ${script_path}", 1),
+            std.Malformed { .. } => return cli_err("profile-build: ${script_path} is not valid UTF-8", 1),
+        }
+    }
+    let base = daili_config_render.parse_yaml_value(profile_text.clone()) catch {
+        daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: profile YAML is empty", 1),
+        daili_config_render.RenderError.InvalidYaml => return cli_err("profile-build: profile YAML is invalid", 1),
+        daili_config_render.RenderError.NotAMapping => return cli_err("profile-build: profile YAML root is not a mapping", 1),
+        daili_config_render.RenderError.UnsupportedKey => return cli_err("profile-build: unsupported YAML key", 1),
+        daili_config_render.RenderError.AliasDepth => return cli_err("profile-build: YAML alias depth exceeded", 1),
+    }
+    if !is_config_map(base.clone()) {
+        return cli_err("profile-build: profile YAML root is not a mapping", 1)
+    }
+    let json_in = daili_config_render.config_to_json(base.clone())
+    let final_yaml: str = ""
+    let used_fallback = false
+    let warn = ""
+    if script_src.trim().is_empty() {
+        // No script: canonical YAML round-trip of the profile.
+        let reparsed = daili_config_render.json_to_config_value(json_in.clone()) catch {
+            _ => daili_config_render.ConfigValue.Null,
+        }
+        let emitted = daili_config_render.emit_yaml_value(reparsed) catch {
+            _ => profile_text.clone(),
+        }
+        final_yaml = emitted
+    } else if !daili_enhance_engine.is_safe_script_source(script_src.clone()) {
+        final_yaml = profile_text.clone()
+        used_fallback = true
+        warn = "profile-build: script rejected by safety filter; wrote original profile\n"
+    } else {
+        let res = daili_enhance_engine.run_bloodjs_profile_script(script_src.clone(), json_in, daili_enhance_engine.default_bloodjs_policy())
+        if !res.ok {
+            final_yaml = profile_text.clone()
+            used_fallback = true
+            warn = "profile-build: script failed (${res.error_kind}: ${res.error_message}); wrote original profile\n"
+        } else {
+            let parsed_out = daili_config_render.json_to_config_value(res.config_json.clone()) catch {
+                _ => daili_config_render.ConfigValue.Null,
+            }
+            if is_config_map(parsed_out.clone()) {
+                let emitted = daili_config_render.emit_yaml_value(parsed_out) catch {
+                    _ => {
+                        final_yaml = profile_text.clone()
+                        used_fallback = true
+                        warn = "profile-build: script output is not valid YAML; wrote original profile\n"
+                        "".clone()
+                    },
+                }
+                if !used_fallback {
+                    final_yaml = emitted
+                }
+            } else {
+                final_yaml = profile_text.clone()
+                used_fallback = true
+                warn = "profile-build: script returned a non-object config; wrote original profile\n"
+            }
+        }
+    }
+    if final_yaml.trim().is_empty() {
+        final_yaml = profile_text.clone()
+        used_fallback = true
+        if warn.is_empty() {
+            warn = "profile-build: empty result; wrote original profile\n"
+        }
+    }
+    // Validate the final text is YAML before writing.
+    let valid = try {
+        let _ = daili_config_render.parse_yaml_value(final_yaml.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !valid {
+        final_yaml = profile_text.clone()
+    }
+    if !final_yaml.ends_with("\n") {
+        final_yaml = "${final_yaml}\n"
+    }
+    std.sys.write_text(out_path.clone(), final_yaml.clone()) catch {
+        std.sys.IoError { .. } => return cli_err("profile-build: cannot write ${out_path}", 1),
+    }
+    let state = if used_fallback { "fallback" } else { "applied" }
+    CliResult {
+        stdout: "profile-build ok script=${state} out=${out_path}\n",
+        stderr: warn,
+        exit_code: 0,
+    }
+}
+
+pub fn is_extra_command(name: str) -> bool {
+    name == "ipc-serve" || name == "ipc-call" || name == "sub-fetch" || name == "profile-build"
+}
+
+pub fn run_extra_command(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let cmd = args[0].clone()
+    if cmd == "ipc-serve" {
+        run_ipc_serve(args)
+    } else if cmd == "ipc-call" {
+        let r = run_ipc_call(args)
+        if !r.stdout.is_empty() {
+            std.sys.Stdio.write_out(r.stdout.clone()) catch { std.sys.IoError { .. } => return cli_err("ipc-call: stdout closed", 1) }
+        }
+        if !r.stderr.is_empty() {
+            std.sys.Stdio.eprintln(r.stderr.trim())
+        }
+        CliResult { stdout: "".clone(), stderr: "".clone(), exit_code: r.exit_code }
+    } else if cmd == "sub-fetch" {
+        run_sub_fetch(args)
+    } else if cmd == "profile-build" {
+        run_profile_build(args)
+    } else {
+        cli_err("unknown command '${cmd}'", 2)
+    }
+}

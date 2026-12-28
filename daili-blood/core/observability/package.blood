@@ -2,5 +2,5 @@ Package {
     name: "daili_observability"
     version: "0.1.0"
     caps: [.Fs]
-    deps: []
+    deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }]
 }

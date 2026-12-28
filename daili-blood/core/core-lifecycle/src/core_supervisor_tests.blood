@@ -1,0 +1,68 @@
+namespace daili_core_lifecycle
+
+test "launch plan builds mihomo and xray arguments and validates binaries" {
+    let m = build_launch_plan("C:\\Tools\\mihomo.exe".clone(), "C:/d/config.yaml".clone(), "C:/d".clone())?
+    assert validate_launch_plan(m.clone())
+    assert m.args.len() == 4u64
+    assert m.args[0] == "-d" && m.args[1] == "C:/d"
+    assert m.args[2] == "-f" && m.args[3] == "C:/d/config.yaml"
+    assert describe_plan(m.clone()) == "mihomo.exe -d C:/d -f C:/d/config.yaml"
+    let x = build_launch_plan("C:/bin/xray.exe".clone(), "c.yaml".clone(), "C:/d".clone())?
+    assert x.args.len() == 2u64 && x.args[0] == "-c" && x.args[1] == "c.yaml"
+    let a = build_launch_plan("verge-mihomo-alpha.exe".clone(), "c.yaml".clone(), "".clone())?
+    assert a.args.len() == 2u64 && a.args[0] == "-f"
+    assert is_allowed_binary_path("C:\\Apps\\xray.exe".clone())
+    assert !is_allowed_binary_path("C:\\Windows\\notepad.exe".clone())
+    assert !is_allowed_binary_path("../mihomo".clone())
+}
+
+test "launch plan rejects disallowed or incomplete definitions with exact errors" {
+    let e1 = try { let _ = build_launch_plan("  ".clone(), "c.yaml".clone(), "".clone())?; "ok" } catch { CoreLaunchError.EmptyBinaryPath => "empty", _ => "other" }
+    assert e1 == "empty"
+    let e2 = try { let _ = build_launch_plan("C:/evil.exe".clone(), "c.yaml".clone(), "".clone())?; "ok" } catch { CoreLaunchError.DisallowedBinary => "disallowed", _ => "other" }
+    assert e2 == "disallowed"
+    let e3 = try { let _ = build_launch_plan("mihomo.exe".clone(), "  ".clone(), "".clone())?; "ok" } catch { CoreLaunchError.InvalidConfigPath => "config", _ => "other" }
+    assert e3 == "config"
+    let bad = CoreLaunchPlan { binary_path: "mihomo.exe".clone(), args: ["-d", "a\nb"], work_dir: "".clone(), config_path: "c.yaml".clone() }
+    assert !validate_launch_plan(bad)
+    let bad2 = CoreLaunchPlan { binary_path: "evil.exe".clone(), args: [], work_dir: "".clone(), config_path: "c.yaml".clone() }
+    assert !validate_launch_plan(bad2)
+}
+
+test "restart decision wires next_restart_backoff_ms and stop policies" {
+    let p = SupervisorPolicy { max_restarts: 5u64, stable_run_ms: 60000u64 }
+    let s0 = initial_state("mihomo")
+    let crash = CoreExit { code: 1i32, signal: 0i32 }
+    let d0 = decide_after_exit(s0.clone(), crash, 500u64, p.clone(), false)
+    assert d0 is RestartDecision.Restart { delay_ms: 1000 }
+    let s3 = CoreState { backend: .Sidecar, health: .Starting, restart_count: 3u64, last_error: "".clone(), binary_name: "mihomo".clone() }
+    let d3 = decide_after_exit(s3.clone(), crash, 500u64, p.clone(), false)
+    assert d3 is RestartDecision.Restart { delay_ms: 8000 }
+    let s6 = CoreState { backend: .Sidecar, health: .Starting, restart_count: 6u64, last_error: "".clone(), binary_name: "mihomo".clone() }
+    assert decide_after_exit(s6, crash, 500u64, p.clone(), false) is RestartDecision.GiveUp
+    assert decide_after_exit(s0.clone(), CoreExit { code: 0i32, signal: 0i32 }, 70000u64, p.clone(), false) is RestartDecision.Stopped
+    assert decide_after_exit(s0.clone(), CoreExit { code: 0i32, signal: 0i32 }, 100u64, p.clone(), false) is RestartDecision.Restart { delay_ms: 1000 }
+    assert decide_after_exit(s0.clone(), crash, 500u64, p.clone(), true) is RestartDecision.Stopped
+}
+
+test "apply_decision and health_after_probe update state machine" {
+    let s0 = transition_start(initial_state("mihomo"), .Sidecar)
+    let crash = CoreExit { code: 1i32, signal: 0i32 }
+    let d = RestartDecision.Restart { delay_ms: 1000 }
+    let s1 = apply_decision(s0.clone(), crash, d)
+    assert s1.backend == .Sidecar && s1.health == .Failed && s1.restart_count == 1u64
+    assert s1.last_error == "exit 1"
+    let s2 = apply_decision(s0.clone(), CoreExit { code: 0i32, signal: 9i32 }, d)
+    assert s2.last_error == "signal 9"
+    let given_up = apply_decision(s0.clone(), crash, RestartDecision.GiveUp)
+    assert given_up.backend == .Stopped && given_up.health == .Failed && given_up.restart_count == 1u64
+    let stopped = apply_decision(s0.clone(), crash, RestartDecision.Stopped)
+    assert stopped.backend == .Stopped && stopped.health == .Idle
+    assert health_after_probe(s0.clone(), true, 0u64, 2u64) == .Running
+    assert health_after_probe(s0.clone(), false, 1u64, 2u64) == .Degraded
+    let running = CoreState { backend: .Sidecar, health: .Running, restart_count: 0u64, last_error: "".clone(), binary_name: "mihomo".clone() }
+    assert health_after_probe(running.clone(), false, 1u64, 2u64) == .Degraded
+    assert health_after_probe(running, false, 2u64, 2u64) == .Failed
+    assert exit_from_std(std.sys.Exit.Code { code: 7u8 }) == CoreExit { code: 7i32, signal: 0i32 }
+    assert exit_from_std(std.sys.Exit.Signal { number: 9u8 }) == CoreExit { code: -1i32, signal: 9i32 }
+}

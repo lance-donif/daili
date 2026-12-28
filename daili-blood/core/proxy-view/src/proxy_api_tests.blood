@@ -1,0 +1,120 @@
+namespace daili_proxy_view
+
+test "api request builders include auth content type and encoded paths" {
+    let c = mihomo_client(9090u16, "s3cret".clone())
+    let req = build_api_request(c.clone(), "GET", "/version", "")
+    assert req.starts_with("GET /version HTTP/1.1\r\n")
+    assert req.contains("Host: 127.0.0.1:9090\r\n")
+    assert req.contains("Authorization: Bearer s3cret\r\n")
+    assert req.contains("Content-Length: 0\r\n")
+    let put = build_api_request(c.clone(), "PUT", api_proxy_path("HK 01"), "{\"name\":\"SG 02\"}")
+    assert put.contains("PUT /proxies/HK%2001 HTTP/1.1\r\n")
+    assert put.contains("Content-Type: application/json\r\n")
+    assert put.contains("Content-Length: 17\r\n")
+    let open = build_api_request(mihomo_client(9090u16, "".clone()), "GET", "/configs", "")
+    assert !open.contains("Authorization:")
+    assert api_percent_encode("香港/01") == "%E9%A6%99%E6%B8%AF%2F01"
+    assert build_delay_path("节点", "https://gstatic.com/generate_204", 3000u64).contains("timeout=3000")
+    assert build_group_delay_path("Proxy", "http://x/y", 5000u64).starts_with("/group/Proxy/delay?")
+    assert build_logs_path("warning") == "/logs?level=warning"
+}
+
+test "parse_api_response handles json body chunked and errors" {
+    let r = parse_api_response("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"version\":1}")?
+    assert r.status == 200u64 && r.body == "{\"version\":1}" && api_response_ok(r.clone())
+    let r2 = parse_api_response("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?
+    assert r2.status == 204u64 && r2.body == ""
+    let r3 = parse_api_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")?
+    assert r3.body == "{}"
+    let e = try { let _ = parse_api_response("garbage")?; "ok" } catch { ApiError.BadResponse => "bad", _ => "other" }
+    assert e == "bad"
+    assert !api_response_ok(ApiResponse { status: 500u64, body: "".clone() })
+    assert parse_delay_payload("{\"delay\":88}").delay_ms == 88u64
+    assert parse_delay_payload("{\"delay\":88}").ok
+    assert !parse_delay_payload("{\"message\":\"timeout\"}").ok
+}
+
+test "parse_proxies_payload decodes proxy items and selector groups" {
+    let json = "{\"proxies\":{\"GLOBAL\":{\"type\":\"Selector\",\"now\":\"Proxy\",\"all\":[\"Proxy\",\"DIRECT\"],\"history\":[]},\"Proxy\":{\"type\":\"URLTest\",\"now\":\"hk-01\",\"all\":[\"hk-01\",\"sg-01\"]},\"DIRECT\":{\"type\":\"Direct\",\"alive\":true,\"history\":[]},\"hk-01\":{\"type\":\"Vless\",\"alive\":true,\"history\":[{\"delay\":100},{\"delay\":80}]},\"sg-01\":{\"type\":\"Trojan\",\"alive\":false,\"history\":[]}}}"
+    let (items, groups) = parse_proxies_payload(json)?
+    assert items.len() == 3u64
+    assert groups.len() == 2u64
+    assert groups[0].name == "GLOBAL" && groups[0].kind == "Selector" && groups[0].now == "Proxy"
+    assert groups[0].all.len() == 2u64 && groups[0].all[0] == "Proxy" && groups[0].all[1] == "DIRECT"
+    assert groups[1].name == "Proxy" && groups[1].all.len() == 2u64
+    let hk = items[0].clone()
+    let sg = items[1].clone()
+    let direct = items[2].clone()
+    assert hk.name == "DIRECT" || hk.name == "hk-01" || hk.name == "sg-01"
+    // locate by name
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].name == "hk-01" {
+            hk = items[i].clone()
+        }
+        if items[i].name == "sg-01" {
+            sg = items[i].clone()
+        }
+        if items[i].name == "DIRECT" {
+            direct = items[i].clone()
+        }
+        i += 1
+    }
+    assert hk.delay_ms == 80u64 && hk.alive && hk.protocol == "Vless"
+    assert sg.delay_ms == 0u64 && !sg.alive && sg.protocol == "Trojan"
+    assert direct.alive && direct.protocol == "Direct"
+    assert hk.protocol != sg.protocol
+    let sorted = sort_items(items.clone(), .DelayAsc)
+    assert sorted[0].name == "hk-01"
+    let e = try { let _ = parse_proxies_payload("{}")?; "ok" } catch { ApiError.BadResponse => "bad", _ => "other" }
+    assert e == "bad"
+}
+
+test "parse_connections_payload decodes totals and rows" {
+    let json = "{\"uploadTotal\":1024,\"downloadTotal\":2048,\"connections\":[{\"id\":\"c1\",\"upload\":10,\"download\":20,\"rule\":\"MATCH\",\"metadata\":{\"host\":\"example.com\",\"network\":\"tcp\"}},{\"id\":\"c2\",\"upload\":0,\"download\":0,\"rule\":\"DOMAIN\",\"metadata\":{\"host\":\"a.test\",\"network\":\"udp\"}}]}"
+    let (totals, rows) = parse_connections_payload(json)?
+    assert totals.upload_total == 1024u64 && totals.download_total == 2048u64 && totals.connection_count == 2u64
+    assert rows.len() == 2u64
+    assert rows[0].id == "c1" && rows[0].host == "example.com" && rows[0].network == "tcp" && rows[0].rule == "MATCH"
+    assert rows[0].upload == 10u64 && rows[0].download == 20u64
+    assert rows[1].id == "c2" && rows[1].host == "a.test" && rows[1].network == "udp"
+}
+
+test "traffic poller computes per-second rates and re-primes on reset" {
+    let p0 = new_traffic_poller()
+    let (p1, s1) = poll_traffic_rate(p0, 1000u64, 2000u64, 1_000_000_000u64)
+    assert s1.upload_rate_bps == 0u64 && s1.download_rate_bps == 0u64 && p1.primed
+    let (p2, s2) = poll_traffic_rate(p1, 3000u64, 6000u64, 3_000_000_000u64)
+    assert s2.upload_rate_bps == 1000u64
+    assert s2.download_rate_bps == 2000u64
+    let (p3, s3) = poll_traffic_rate(p2, 100u64, 200u64, 4_000_000_000u64)
+    assert s3.upload_rate_bps == 0u64 && s3.download_rate_bps == 0u64
+    assert p3.last_up == 100u64 && p3.last_down == 200u64
+    let (_, s4) = poll_traffic_rate(p3, 100u64, 200u64, 4_000_000_000u64)
+    assert s4.upload_rate_bps == 0u64
+}
+
+test "log stream chunk decoder extracts typed lines and skips non-json as info" {
+    let chunk = "{\"type\":\"info\",\"payload\":\"dial tcp ok\"}\n{\"type\":\"warning\",\"payload\":\"timeout\"}\nplain line\n\n"
+    let lines = parse_log_stream_chunk(chunk)
+    assert lines.len() == 3u64
+    assert lines[0].level == "info" && lines[0].payload == "dial tcp ok"
+    assert lines[1].level == "warning" && lines[1].payload == "timeout"
+    assert lines[2].level == "info" && lines[2].payload == "plain line"
+}
+
+test "xray adapter builds stats query and decodes stats response" {
+    assert core_kind_of("verge-mihomo") == .Mihomo
+    assert core_kind_of("xray") == .Xray
+    let a = xray_adapter("127.0.0.1:10085".clone())
+    assert xray_controller_endpoint(a.clone()) == "grpc://127.0.0.1:10085"
+    assert a.timeout_ms == 5000u64
+    assert xray_stats_query_json("user>>>", true) == "{\"pattern\":\"user>>>\",\"reset\":true}"
+    assert xray_stats_query_json("user>>>", false) == "{\"pattern\":\"user>>>\",\"reset\":false}"
+    let stats = parse_xray_stats_response("{\"stat\":[{\"name\":\"user>>>a>>>traffic>>>uplink\",\"value\":\"1234\"},{\"name\":\"user>>>a>>>traffic>>>downlink\",\"value\":5678}]}")?
+    assert stats.len() == 2u64
+    assert stats[0].0 == "user>>>a>>>traffic>>>uplink" && stats[0].1 == 1234u64
+    assert stats[1].1 == 5678u64
+    let e = try { let _ = parse_xray_stats_response("{}")?; "ok" } catch { ApiError.BadResponse => "bad", _ => "other" }
+    assert e == "bad"
+}

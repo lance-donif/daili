@@ -1,64 +1,779 @@
 namespace daili_ipc_router
 
-pub struct DailiRpcHandler {
-    pub active_mode: str,
+// Production JSON-RPC 2.0 bridge for the 54 known core routes.
+// Every route is dispatched explicitly: implemented routes call real local services
+// (config/profile/backup/logs/media unlock/...), unimplemented or unavailable routes return a
+// structured JSON-RPC error (`-32001` NotImplemented / `-32003` Unavailable). No route ever
+// answers a bare `true` placeholder.
+// Token auth reuses `daili_runtime_utils.authorize_controller_request` over loopback hosts;
+// the token may be sent as a top-level `"token"` field or as `params.token`.
+
+pub enum RouteResult {
+    Ok { result_json: str },
+    Err { code: i64, message: str },
 }
 
-impl jsonrpc.Handler for DailiRpcHandler {
-    fn call(mut h: DailiRpcHandler, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
-        let mb = std.bytes.Bytes.new()
-        let i = 0u64
-        while i < req.method_raw.len() {
-            mb.push_byte(req.method_raw[i])
-            i = i + 1u64
-        }
-        let m = mb.to_str() ?? ""
-        if m == "daili.ping" {
-            out.str("pong")
-        } else if m == "daili.mode" {
-            out.str(h.active_mode.clone())
-        } else if m == "daili.routes.count" {
-            out.u64(54u64)
-        } else {
-            let route = resolve_route(m.clone())
-            if route.domain != .Unknown {
-                out.bool(true)
-            } else {
-                fail jsonrpc.RpcError {
-                    code: jsonrpc.ERR_METHOD_NOT_FOUND,
-                    message: "method not found",
-                    data: .None,
-                }
+pub fn route_ok(result_json: str) -> RouteResult {
+    RouteResult.Ok { result_json: result_json.clone() }
+}
+
+pub fn route_err(code: i64, message: str) -> RouteResult {
+    RouteResult.Err { code: code, message: message.clone() }
+}
+
+pub fn route_not_implemented(name: str) -> RouteResult {
+    RouteResult.Err { code: daili_types.ipc_error_number(.NotImplemented), message: "not implemented: ${name}" }
+}
+
+pub fn route_unavailable(name: str, why: str) -> RouteResult {
+    RouteResult.Err { code: daili_types.ipc_error_number(.Unavailable), message: "${name} unavailable: ${why}" }
+}
+
+fn bridge_json_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+fn rpc_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+fn rpc_err(id_json: str, code: i64, message: str) -> str {
+    let msg = bridge_json_string(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${msg}}}"
+}
+
+// ---------------------------------------------------------------------------
+// Local state helpers (all file access is rooted under the data home directory).
+
+fn bridge_path(home: str, rel: str) -> str {
+    std.path.join(home, rel)
+}
+
+fn bridge_read(home: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let p = bridge_path(home, rel)
+    let exists = std.sys.Fs.exists(p.clone()) catch { std.sys.IoError { .. } => return .None }
+    if !exists {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn bridge_write(home: str, rel: str, data: str) -> bool needs { std.sys.Fs } {
+    let p = bridge_path(home, rel)
+    let parent: Option<str> = try { .Some(std.path.parent(p.clone())?) } catch { NotFound => .None }
+    if parent is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            let ok = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => return false }
+            if !ok {
+                std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
             }
         }
     }
-
-    fn notify(mut h: DailiRpcHandler, req: jsonrpc.RequestView) {
-        let _ = h
-        let _ = req
+    try {
+        std.sys.write_text(p, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
-pub fn dispatch_jsonrpc_str(active_mode: str, payload: str) -> Option<str> {
-    let handler = DailiRpcHandler { active_mode: active_mode.clone() }
-    let srv = jsonrpc.Server.new<DailiRpcHandler>(move handler)
-    srv.handle_str(payload)
+fn trim_lower(s: str) -> str {
+    let t = s.trim()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
-test "official jsonrpc server dispatches ping and known IPC routes" {
-    let ping_resp = dispatch_jsonrpc_str("rule", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daili.ping\"}")
-    match ping_resp {
-        .Some(body) => assert(body.contains("\"result\":\"pong\""))
-        .None => assert(false)
+fn read_active_mode(home: str) -> str needs { std.sys.Fs } {
+    match bridge_read(home, "active_mode") {
+        .Some(v) => {
+            let l = trim_lower(v)
+            if l == "global" || l == "direct" || l == "rule" {
+                l
+            } else {
+                "rule".clone()
+            }
+        }
+        .None => "rule".clone(),
     }
-    let route_resp = dispatch_jsonrpc_str("rule", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_verge_config\"}")
-    match route_resp {
-        .Some(body) => assert(body.contains("\"result\":true"))
-        .None => assert(false)
+}
+
+fn write_active_mode(home: str, raw: str) -> bool needs { std.sys.Fs } {
+    let l = trim_lower(raw)
+    if l != "rule" && l != "global" && l != "direct" {
+        return false
     }
-    let miss_resp = dispatch_jsonrpc_str("rule", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown.cmd\"}")
-    match miss_resp {
-        .Some(body) => assert(body.contains("-32601"))
-        .None => assert(false)
+    bridge_write(home, "active_mode", "${l}\n")
+}
+
+fn load_settings(home: str) -> daili_config_store.VergeSettings needs { std.sys.Fs } {
+    match bridge_read(home, "settings.yaml") {
+        .Some(raw) => match daili_config_store.checked_settings(raw) {
+            .Some(s) => s
+            .None => daili_config_store.default_verge_settings(),
+        },
+        .None => daili_config_store.default_verge_settings(),
+    }
+}
+
+fn theme_name(t: daili_config_store.VergeTheme) -> str {
+    match t {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+fn bjson(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn settings_json(s: daili_config_store.VergeSettings, mode: str) -> str {
+    let lang = bridge_json_string(s.language.clone())
+    "{\"theme\":\"${theme_name(s.theme)}\",\"language\":${lang},\"enable_tun\":${bjson(s.enable_tun)},\"enable_sys_proxy\":${bjson(s.enable_sys_proxy)},\"enable_proxy_guard\":${bjson(s.enable_proxy_guard)},\"proxy_guard_duration_sec\":${s.proxy_guard_duration_sec},\"mixed_port\":${s.mixed_port},\"socks_port\":${s.socks_port},\"http_port\":${s.http_port},\"auto_launch\":${bjson(s.auto_launch)},\"silent_start\":${bjson(s.silent_start)},\"mode\":\"${mode}\"}"
+}
+
+fn settings_write_checked(home: str, s: daili_config_store.VergeSettings) -> bool needs { std.sys.Fs } {
+    let issues = daili_config_store.validate_verge_settings(s.clone())
+    if !issues.is_empty() {
+        return false
+    }
+    if daili_config_store.has_port_collision(s.clone()) {
+        return false
+    }
+    let text = daili_config_store.render_verge_settings_yaml(s)
+    if daili_config_store.checked_settings(text.clone()) is .None {
+        return false
+    }
+    bridge_write(home, "settings.yaml", text)
+}
+
+// ---------------------------------------------------------------------------
+// Params decoding over std.json.Doc
+
+fn p_str(root: std.json.DocNode, key: str) -> Option<str> {
+    match root.get("params") {
+        .Some(p) => match p.get(key) {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn p_u64(root: std.json.DocNode, key: str) -> Option<u64> {
+    match root.get("params") {
+        .Some(p) => match p.get(key) {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => .Some(n),
+                .None => match v.as_str() {
+                    .Some(s) => try {
+                        .Some(std.num.parse_u64(s.trim())?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    },
+                    .None => .None,
+                },
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn p_bool(root: std.json.DocNode, key: str) -> Option<bool> {
+    match root.get("params") {
+        .Some(p) => match p.get(key) {
+            .Some(v) => v.as_bool(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profiles
+
+fn load_profiles(home: str) -> daili_profile.ProfileStore needs { std.sys.Fs } {
+    match bridge_read(home, "profiles.json") {
+        .Some(raw) => {
+            let store = std.json.decode<daili_profile.ProfileStore>(raw) catch {
+                std.json.Bad { .. } => return daili_profile.new_store(),
+            }
+            let ok = try {
+                daili_profile.validate_profile_store(store.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok { store } else { daili_profile.new_store() }
+        }
+        .None => daili_profile.new_store(),
+    }
+}
+
+fn save_profiles(home: str, store: daili_profile.ProfileStore) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        daili_profile.validate_profile_store(store.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        return false
+    }
+    bridge_write(home, "profiles.json", std.json.encode(store))
+}
+
+fn parse_profile_kind(raw: str) -> Option<daili_profile.ProfileKind> {
+    match trim_lower(raw) {
+        "remote" => .Some(.Remote)
+        "local" => .Some(.Local)
+        "merge" => .Some(.Merge)
+        "script" => .Some(.Script)
+        _ => .None,
+    }
+}
+
+fn safe_relative_path(path: str) -> bool {
+    let p = path.trim()
+    if p.is_empty() || p.contains("..") || p.contains(":") {
+        return false
+    }
+    let b0 = p.byte(0)
+    b0 != 47 && b0 != 92
+}
+
+// ---------------------------------------------------------------------------
+// Media unlock helpers
+
+fn unlock_status_name(st: daili_media_unlock.UnlockStatus) -> str {
+    match st {
+        .Yes => "yes"
+        .No => "no"
+        .Failed => "failed"
+        .Pending => "pending"
+        .Unknown => "unknown"
+    }
+}
+
+fn unlock_item_json(u: daili_media_unlock.UnlockResult) -> str {
+    let name = daili_media_unlock.platform_name(u.platform)
+    let reg = bridge_json_string(u.region_code.clone())
+    "{\"platform\":\"${name}\",\"status\":\"${unlock_status_name(u.status)}\",\"region\":${reg},\"http_status\":${u.http_status}}"
+}
+
+fn unlock_items_json(items: Vec<daili_media_unlock.UnlockResult>) -> str {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(91)
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            body.push_byte(44)
+        }
+        body.push_str(unlock_item_json(items[i].clone()))
+        i += 1
+    }
+    body.push_byte(93)
+    let arr = body.to_str() catch { std.Malformed { .. } => "[]" }
+    "{\"items\":${arr}}"
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+
+fn route_dispatch(home: str, method: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let m = method
+    // --- daili.* control methods
+    if m == "daili.ping" {
+        return route_ok("\"pong\"".clone())
+    }
+    if m == "daili.mode" {
+        return route_ok(bridge_json_string(read_active_mode(home)))
+    }
+    if m == "daili.routes.count" {
+        return route_ok("54".clone())
+    }
+    if m == "daili.routes.list" {
+        let routes = all_core_routes()
+        let body = std.bytes.Bytes.new()
+        body.push_byte(91)
+        let i: u64 = 0
+        while i < routes.len() {
+            if i > 0 {
+                body.push_byte(44)
+            }
+            body.push_str(bridge_json_string(routes[i].name.clone()))
+            i += 1
+        }
+        body.push_byte(93)
+        let arr = body.to_str() catch { std.Malformed { .. } => "[]" }
+        return route_ok("{\"count\":54,\"routes\":${arr}}")
+    }
+    if classify_command(m.clone()) == .Unknown {
+        return route_err(-32601, "method not found: ${m}")
+    }
+
+    // --- Config domain
+    if m == "get_clash_info" {
+        let s = load_settings(home.clone())
+        let mode = read_active_mode(home.clone())
+        let store = load_profiles(home.clone())
+        let active_name = match store.active_id {
+            .Some(aid) => match daili_profile.find_profile(store.clone(), aid) {
+                .Some(e) => e.name
+                .None => "".clone()
+            }
+            .None => "".clone()
+        }
+        let an = bridge_json_string(active_name)
+        let base = settings_json(s, mode)
+        // splice extra fields into the settings object
+        let cut = base.len() - 1
+        let inner = base[0..cut]
+        return route_ok("${inner},\"active_profile\":${an},\"profiles\":${store.entries.len()}}")
+    }
+    if m == "patch_clash_config" {
+        let s0 = load_settings(home.clone())
+        let s1 = daili_config_store.patch_port(s0.clone(), "mixed", p_u64(root.clone(), "mixed_port") ?? s0.mixed_port)
+        let mode_patch = p_str(root.clone(), "mode")
+        if mode_patch is .Some(mv) {
+            if !write_active_mode(home.clone(), mv) {
+                return route_err(-32602, "invalid mode")
+            }
+        }
+        if p_u64(root.clone(), "mixed_port") is .Some(_) {
+            if !settings_write_checked(home.clone(), s1.clone()) {
+                return route_err(-32602, "invalid mixed_port")
+            }
+            return route_ok(settings_json(s1, read_active_mode(home.clone())))
+        }
+        route_ok(settings_json(s1, read_active_mode(home.clone())))
+    }
+    if m == "patch_clash_mode" {
+        let mv: str = match p_str(root.clone(), "mode") {
+            .Some(v) => v
+            .None => match p_str(root.clone(), "clash_mode") {
+                .Some(v) => v
+                .None => "".clone()
+            },
+        }
+        if mv.is_empty() || !write_active_mode(home.clone(), mv) {
+            return route_err(-32602, "invalid mode")
+        }
+        route_ok("{\"mode\":\"${read_active_mode(home.clone())}\"}")
+    }
+    if m == "get_verge_config" {
+        let s = load_settings(home.clone())
+        return route_ok(settings_json(s, read_active_mode(home.clone())))
+    }
+    if m == "patch_verge_config" {
+        let s0 = load_settings(home.clone())
+        let s1 = s0.clone()
+        if p_u64(root.clone(), "mixed_port") is .Some(n) {
+            s1.mixed_port = n
+        }
+        if p_u64(root.clone(), "socks_port") is .Some(n) {
+            s1.socks_port = n
+        }
+        if p_u64(root.clone(), "http_port") is .Some(n) {
+            s1.http_port = n
+        }
+        if p_u64(root.clone(), "proxy_guard_duration_sec") is .Some(n) {
+            s1.proxy_guard_duration_sec = n
+        }
+        if p_str(root.clone(), "language") is .Some(v) {
+            s1.language = v.clone()
+        }
+        if p_str(root.clone(), "theme") is .Some(v) {
+            match trim_lower(v) {
+                "light" => s1.theme = .Light
+                "dark" => s1.theme = .Dark
+                "system" => s1.theme = .System
+                _ => return route_err(-32602, "invalid theme"),
+            }
+        }
+        if p_bool(root.clone(), "enable_tun") is .Some(v) { s1.enable_tun = v }
+        if p_bool(root.clone(), "enable_sys_proxy") is .Some(v) { s1.enable_sys_proxy = v }
+        if p_bool(root.clone(), "enable_proxy_guard") is .Some(v) { s1.enable_proxy_guard = v }
+        if p_bool(root.clone(), "auto_launch") is .Some(v) { s1.auto_launch = v }
+        if p_bool(root.clone(), "silent_start") is .Some(v) { s1.silent_start = v }
+        if !settings_write_checked(home.clone(), s1.clone()) {
+            return route_err(-32602, "invalid verge config")
+        }
+        route_ok(settings_json(s1, read_active_mode(home.clone())))
+    }
+    if m == "get_dns_config" {
+        let raw = bridge_read(home.clone(), "dns.json") ?? "{\"enable\":false,\"nameserver\":[]}".clone()
+        return route_ok(raw)
+    }
+    if m == "update_dns_config" {
+        let .Some(pn) = root.get("params") else {
+            return route_err(-32602, "missing params")
+        }
+        if !pn.is_object() {
+            return route_err(-32602, "dns config must be an object")
+        }
+        let raw = pn.encode()
+        if !bridge_write(home.clone(), "dns.json", raw.clone()) {
+            return route_err(-32603, "cannot persist dns config")
+        }
+        return route_ok("{\"updated\":true,\"config\":${raw}}")
+    }
+
+    // --- Profile domain
+    if m == "get_profiles" {
+        return route_ok(std.json.encode(load_profiles(home.clone())))
+    }
+    if m == "enhance_profiles" {
+        return route_unavailable(m.clone(), "profile enhancement requires a running script engine session")
+    }
+    if m == "patch_profiles_config" {
+        let .Some(id) = p_u64(root.clone(), "id") else {
+            return route_err(-32602, "missing profile id")
+        }
+        let store = load_profiles(home.clone())
+        let ok = try {
+            daili_profile.set_active_profile(mut store, id)?
+            true
+        } catch {
+            daili_profile.ProfileError.NotFound => false,
+            daili_profile.ProfileError.EmptyName => false,
+            daili_profile.ProfileError.EmptyLocation => false,
+            daili_profile.ProfileError.EmptyPath => false,
+            daili_profile.ProfileError.InvalidStore => false,
+        }
+        if !ok {
+            return route_err(-32602, "profile ${id} not found")
+        }
+        if !save_profiles(home.clone(), store.clone()) {
+            return route_err(-32603, "cannot save profiles")
+        }
+        return route_ok(std.json.encode(store))
+    }
+    if m == "create_profile" {
+        let name = p_str(root.clone(), "name") ?? "".clone()
+        let kind_raw = p_str(root.clone(), "kind") ?? p_str(root.clone(), "type") ?? "local".clone()
+        let .Some(kind) = parse_profile_kind(kind_raw) else {
+            return route_err(-32602, "invalid profile kind")
+        }
+        let url = p_str(root.clone(), "url") ?? "".clone()
+        let fp = p_str(root.clone(), "file_path") ?? "".clone()
+        let store = load_profiles(home.clone())
+        let created: Option<u64> = try {
+            .Some(daili_profile.add_profile(mut store, name.clone(), kind, url.clone(), fp.clone(), 0u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(id) = created else {
+            return route_err(-32602, "invalid profile definition")
+        }
+        if !save_profiles(home.clone(), store.clone()) {
+            return route_err(-32603, "cannot save profiles")
+        }
+        return route_ok("{\"id\":${id},\"store\":${std.json.encode(store)}}")
+    }
+    if m == "import_profile" {
+        let name = p_str(root.clone(), "name") ?? "imported".clone()
+        let content = p_str(root.clone(), "content") ?? p_str(root.clone(), "yaml") ?? "".clone()
+        let valid = try {
+            daili_profile.validate_raw_safe(content.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        if !valid {
+            return route_err(-32602, "invalid profile content")
+        }
+        let store = load_profiles(home.clone())
+        let id = store.next_id
+        let rel = "profiles/${id}.yaml"
+        if !bridge_write(home.clone(), rel.clone(), content.clone()) {
+            return route_err(-32603, "cannot write profile file")
+        }
+        let added: Option<u64> = try {
+            .Some(daili_profile.add_profile(mut store, name.clone(), .Local, "".clone(), rel.clone(), 0u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(new_id) = added else {
+            return route_err(-32602, "invalid profile definition")
+        }
+        if !save_profiles(home.clone(), store.clone()) {
+            return route_err(-32603, "cannot save profiles")
+        }
+        return route_ok("{\"id\":${new_id},\"file\":\"${rel}\",\"store\":${std.json.encode(store)}}")
+    }
+    if m == "delete_profile" {
+        let .Some(id) = p_u64(root.clone(), "id") else {
+            return route_err(-32602, "missing profile id")
+        }
+        let store = load_profiles(home.clone())
+        let removed: Option<daili_profile.ProfileEntry> = try {
+            .Some(daili_profile.remove_profile(mut store, id)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(entry) = removed else {
+            return route_err(-32602, "profile ${id} not found")
+        }
+        if !save_profiles(home.clone(), store.clone()) {
+            return route_err(-32603, "cannot save profiles")
+        }
+        return route_ok("{\"removed\":${id},\"name\":${bridge_json_string(entry.name)}}")
+    }
+    if m == "read_profile_file" {
+        let rel = ""
+        if p_u64(root.clone(), "id") is .Some(id) {
+            let store = load_profiles(home.clone())
+            if daili_profile.find_profile(store.clone(), id) is .Some(entry) {
+                if safe_relative_path(entry.file_path.clone()) {
+                    rel = entry.file_path.clone()
+                } else {
+                    rel = "profiles/${id}.yaml".clone()
+                }
+            }
+        } else if p_str(root.clone(), "path") is .Some(p) {
+            if safe_relative_path(p.clone()) {
+                rel = p
+            }
+        }
+        if rel.is_empty() {
+            return route_err(-32602, "missing or unsafe profile path")
+        }
+        return match bridge_read(home.clone(), rel.clone()) {
+            .Some(text) => route_ok("{\"path\":${bridge_json_string(rel)},\"content\":${bridge_json_string(text)}}")
+            .None => route_err(-32602, "profile file not found: ${rel}"),
+        }
+    }
+
+    // --- Proxy domain: requires a configured controller endpoint (never auto-dials fixed ports)
+    if m == "get_proxies" || m == "get_providers_proxies" || m == "select_node_for_group"
+        || m == "clash_api_get_proxy_delay" || m == "proxy_delay_test" || m == "update_proxy_chain_config_in_runtime" {
+        return route_unavailable(m.clone(), "no managed core controller endpoint configured")
+    }
+
+    // --- Backup domain
+    if m == "save_webdav_config" {
+        let url = p_str(root.clone(), "url") ?? "".clone()
+        if !daili_webdav_backup.is_valid_webdav_url(url.clone()) {
+            return route_err(-32602, "invalid webdav url")
+        }
+        let username = p_str(root.clone(), "username") ?? "".clone()
+        let keep = p_u64(root.clone(), "retention_count") ?? 3u64
+        let has_pw = p_str(root.clone(), "password") is .Some(pw) && pw.len() > 0
+        let cfg = "{\"url\":${bridge_json_string(url)},\"username\":${bridge_json_string(username)},\"has_password\":${bjson(has_pw)},\"retention_count\":${keep}}"
+        if !bridge_write(home.clone(), "webdav.json", cfg.clone()) {
+            return route_err(-32603, "cannot save webdav config")
+        }
+        return route_ok(cfg)
+    }
+    if m == "create_webdav_backup" || m == "list_webdav_backup" || m == "delete_webdav_backup" || m == "restore_webdav_backup" {
+        return route_unavailable(m.clone(), "remote webdav backup is disabled for loopback-only transport")
+    }
+    if m == "create_local_backup" {
+        let fname = p_str(root.clone(), "filename") ?? "backup-local.zip".clone()
+        if !daili_webdav_backup.is_valid_backup_filename(fname.clone()) {
+            return route_err(-32602, "invalid backup filename")
+        }
+        let settings_text = bridge_read(home.clone(), "settings.yaml") ?? daili_config_store.render_verge_settings_yaml(load_settings(home.clone()))
+        let .Some(profile_text) = bridge_read(home.clone(), "profile.yaml") else {
+            return route_err(-32603, "missing profile.yaml")
+        }
+        let data = try {
+            daili_backup.pack_zip_deflated([
+                daili_backup.ZipFileEntry { path: "settings.yaml".clone(), content: settings_text.clone() },
+                daili_backup.ZipFileEntry { path: "profile.yaml".clone(), content: profile_text.clone() },
+            ])?
+        } catch {
+            _ => {
+                return route_err(-32603, "zip creation failed")
+            },
+        }
+        let rel = "backups/${fname}"
+        let p = bridge_path(home.clone(), rel.clone())
+        let parent_opt: Option<str> = try { .Some(std.path.parent(p.clone())?) } catch { NotFound => .None }
+        if parent_opt is .Some(dir) {
+            if !dir.is_empty() {
+                let exists = std.sys.Fs.exists(dir.clone()) catch { std.sys.IoError { .. } => return route_err(-32603, "cannot inspect backup dir") }
+                if !exists {
+                    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return route_err(-32603, "cannot create backup dir") }
+                }
+            }
+        }
+        std.sys.Fs.write(p, data) catch {
+            std.sys.IoError { .. } => return route_err(-32603, "cannot write backup archive"),
+        }
+        return route_ok("{\"file\":${bridge_json_string(rel)},\"bytes\":${data.len()},\"name\":${bridge_json_string(fname)}}")
+    }
+    if m == "list_local_backup" {
+        return route_unavailable(m.clone(), "local backup directory listing requires directory enumeration support")
+    }
+
+    // --- Logging domain
+    if m == "get_clash_logs" || m == "get_runtime_logs" {
+        let text = bridge_read(home.clone(), "events.log") ?? "".clone()
+        return route_ok("{\"log\":${bridge_json_string(text)}}")
+    }
+    if m == "clear_logs" {
+        if !bridge_write(home.clone(), "events.log", "".clone()) {
+            return route_err(-32603, "cannot clear logs")
+        }
+        return route_ok("{\"cleared\":true}")
+    }
+    if m == "get_app_dir" {
+        return route_ok(bridge_json_string(home.clone()))
+    }
+    if m == "export_diagnostic_info" {
+        let s = load_settings(home.clone())
+        let settings_size = (bridge_read(home.clone(), "settings.yaml") ?? "").len()
+        let profile_size = (bridge_read(home.clone(), "profile.yaml") ?? "").len()
+        let log_size = (bridge_read(home.clone(), "events.log") ?? "").len()
+        return route_ok("{\"home\":${bridge_json_string(home.clone())},\"mode\":\"${read_active_mode(home.clone())}\",\"routes\":54,\"settings_bytes\":${settings_size},\"profile_bytes\":${profile_size},\"log_bytes\":${log_size},\"mixed_port\":${s.mixed_port}}")
+    }
+
+    // --- Media unlock domain
+    if m == "get_unlock_items" {
+        return route_ok(unlock_items_json(daili_media_unlock.all_default_items()))
+    }
+    if m == "check_media_unlock" {
+        let items = daili_media_unlock.probe_batch_real(daili_media_unlock.all_probe_specs(), daili_media_unlock.default_probe_options())
+        return route_ok(unlock_items_json(items))
+    }
+    if m == "check_youtube_unlock" {
+        let specs: Vec<daili_media_unlock.ProbeSpec> = [daili_media_unlock.probe_spec(.YouTube)]
+        let items = daili_media_unlock.probe_batch_real(specs, daili_media_unlock.default_probe_options())
+        return route_ok(unlock_items_json(items))
+    }
+    if m == "check_netflix_unlock" {
+        let specs: Vec<daili_media_unlock.ProbeSpec> = [daili_media_unlock.probe_spec(.Netflix)]
+        let items = daili_media_unlock.probe_batch_real(specs, daili_media_unlock.default_probe_options())
+        return route_ok(unlock_items_json(items))
+    }
+    if m == "check_disney_unlock" {
+        let specs: Vec<daili_media_unlock.ProbeSpec> = [daili_media_unlock.probe_spec(.DisneyPlus)]
+        let items = daili_media_unlock.probe_batch_real(specs, daili_media_unlock.default_probe_options())
+        return route_ok(unlock_items_json(items))
+    }
+
+    // --- Ui / notices
+    if m == "get_system_info" {
+        let os_name: str = match std.os.target() {
+            .Windows => "windows"
+            .Linux => "linux"
+            _ => "other",
+        }
+        return route_ok("{\"os\":\"${os_name}\",\"home\":${bridge_json_string(home.clone())},\"arch\":\"x64\"}")
+    }
+    if m == "get_pending_notices" {
+        return route_ok("{\"notices\":[]}".clone())
+    }
+    if m == "dismiss_notice" {
+        return route_ok("{\"dismissed\":true}".clone())
+    }
+    if m == "copy_clash_env" || m == "update_ui_stage" {
+        return route_not_implemented(m.clone())
+    }
+
+    // --- Core service domain: no supervisor is hosted inside the IPC bridge process
+    if m == "start_core" || m == "stop_core" || m == "restart_core" || m == "change_clash_core" || m == "install_service" || m == "uninstall_service" {
+        return route_unavailable(m.clone(), "no managed core supervisor in this process")
+    }
+
+    // --- System / updater domain
+    if m == "get_sys_proxy" || m == "get_auto_proxy" {
+        return route_unavailable(m.clone(), "platform system proxy bridge is not hosted in the IPC bridge process")
+    }
+    if m == "open_web_url" || m == "open_devtools" || m == "check_update" || m == "invoke_uwp_tool" {
+        return route_not_implemented(m.clone())
+    }
+    route_err(-32601, "method not found: ${m}")
+}
+
+// Newline-framed entry point used by `daili-cli ipc-serve` and `ipc-call`.
+// Returns `.None` for notifications and empty lines; otherwise one JSON response line.
+pub fn dispatch_line(home: str, expected_token: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else {
+        return .Some(rpc_err("null", -32700, "parse error"))
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Some(rpc_err("null", -32600, "invalid request"))
+    }
+    let id_json = match root.get("id") {
+        .Some(v) => v.encode()
+        .None => "null".clone()
+    }
+    let is_notification = root.get("id") is .None
+    let method = match root.get("method") {
+        .Some(mv) => mv.as_str() ?? ""
+        .None => "",
+    }
+    if method.is_empty() {
+        return .Some(rpc_err(id_json, -32600, "missing method"))
+    }
+    let ver = match root.get("jsonrpc") {
+        .Some(v) => v.as_str() ?? ""
+        .None => "",
+    }
+    if ver != "2.0" {
+        return .Some(rpc_err(id_json, -32600, "invalid jsonrpc version"))
+    }
+    let top_token: Option<str> = match root.get("token") {
+        .Some(v) => v.as_str()
+        .None => .None,
+    }
+    let param_token: Option<str> = match root.get("params") {
+        .Some(p) => match p.get("token") {
+            .Some(v) => v.as_str()
+            .None => .None,
+        }
+        .None => .None,
+    }
+    let provided = top_token ?? param_token ?? ""
+    if !daili_runtime_utils.authorize_controller_request("127.0.0.1".clone(), expected_token.clone(), provided) {
+        if is_notification {
+            return .None
+        }
+        return .Some(rpc_err(id_json, daili_types.ipc_error_number(.NotAllowed), "unauthorized"))
+    }
+    let result = route_dispatch(home, method, root)
+    match result {
+        .Ok { result_json } => {
+            if is_notification {
+                .None
+            } else {
+                .Some(rpc_ok(id_json, result_json))
+            }
+        }
+        .Err { code, message } => {
+            if is_notification {
+                .None
+            } else {
+                .Some(rpc_err(id_json, code, message))
+            }
+        }
     }
 }

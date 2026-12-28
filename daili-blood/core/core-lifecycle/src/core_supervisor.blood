@@ -1,0 +1,309 @@
+namespace daili_core_lifecycle
+
+// Real proxy-core process supervisor.
+// Pure layers: launch plan/argument builders, binary whitelist checks, exit classification,
+// restart decisions over `next_restart_backoff_ms`, health-probe state machine.
+// Live layer: `spawn_core` / `run_core_to_exit` / `supervise_bounded` use `std.sys.Process`
+// (only whitelisted mihomo/xray binaries can ever be launched).
+
+@derive(Eq, Show)
+pub struct CoreLaunchPlan {
+    pub binary_path: str
+    pub args: Vec<str>
+    pub work_dir: str
+    pub config_path: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoreLaunchError {
+    EmptyBinaryPath
+    DisallowedBinary
+    InvalidConfigPath
+    SpawnFailed
+    WaitFailed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CoreExit {
+    pub code: i32
+    pub signal: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SupervisorPolicy {
+    pub max_restarts: u64
+    pub stable_run_ms: u64
+}
+
+pub fn default_supervisor_policy() -> SupervisorPolicy {
+    SupervisorPolicy { max_restarts: 5u64, stable_run_ms: 60000u64 }
+}
+
+pub fn basename_of(path: str) -> str {
+    let trimmed = path.trim()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47 || b == 92 {
+            start = i + 1
+        }
+        i += 1
+    }
+    trimmed[start..trimmed.len()].clone()
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+        let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn strip_exe_suffix(name: str) -> str {
+    if name.len() > 4 && ascii_eq_ci(name[(name.len() - 4)..name.len()], ".exe") {
+        name[0..(name.len() - 4)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+// Whitelist check on a full path (basename without an optional `.exe` must be whitelisted).
+pub fn is_allowed_binary_path(path: str) -> bool {
+    let base = basename_of(path.clone())
+    if base.is_empty() {
+        return false
+    }
+    is_allowed_binary(strip_exe_suffix(base))
+}
+
+// Builds the launch plan for a core binary; xray uses `-c <config>`, mihomo uses `-d <dir> -f <cfg>`.
+pub fn build_launch_plan(binary_path: str, config_path: str, work_dir: str) -> CoreLaunchPlan fails { CoreLaunchError } {
+    if binary_path.trim().is_empty() {
+        fail .EmptyBinaryPath
+    }
+    if !is_allowed_binary_path(binary_path.clone()) {
+        fail .DisallowedBinary
+    }
+    if config_path.trim().len() == 0 {
+        fail .InvalidConfigPath
+    }
+    let base = basename_of(binary_path.clone())
+    let kind_name = strip_exe_suffix(base)
+    let args: Vec<str> = []
+    if kind_name == "xray" {
+        args.push("-c".clone())
+        args.push(config_path.clone())
+    } else {
+        if work_dir.trim().len() > 0 {
+            args.push("-d".clone())
+            args.push(work_dir.clone())
+        }
+        args.push("-f".clone())
+        args.push(config_path.clone())
+    }
+    CoreLaunchPlan { binary_path: binary_path.trim(), args: args, work_dir: work_dir.trim(), config_path: config_path.trim() }
+}
+
+pub fn validate_launch_plan(plan: CoreLaunchPlan) -> bool {
+    if plan.binary_path.trim().is_empty() || !is_allowed_binary_path(plan.binary_path.clone()) {
+        return false
+    }
+    if plan.config_path.trim().len() == 0 {
+        return false
+    }
+    // Every argument must be a single literal token (no NUL / newline injection).
+    let i: u64 = 0
+    while i < plan.args.len() {
+        let a = plan.args[i].clone()
+        let j: u64 = 0
+        while j < a.len() {
+            let b = a.byte(j)
+            if b == 0 || b == 10 || b == 13 {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn describe_plan(plan: CoreLaunchPlan) -> str {
+    let base = basename_of(plan.binary_path.clone())
+    "${base} ${std.text.join(plan.args, " ")}"
+}
+
+// ---------------------------------------------------------------------------
+// Exit classification + restart policy (wired to the existing state machine).
+
+pub fn exit_from_std(exit: std.sys.Exit) -> CoreExit {
+    match exit {
+        .Code { code } => CoreExit { code: code.to_i32(), signal: 0i32 }
+        .Signal { number } => CoreExit { code: -1i32, signal: number.to_i32() }
+        .Unknown => CoreExit { code: -1i32, signal: 0i32 }
+    }
+}
+
+pub fn exit_is_clean(e: CoreExit) -> bool {
+    e.code == 0 && e.signal == 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestartDecision {
+    Restart { delay_ms: u64 }
+    GiveUp
+    Stopped
+}
+
+// Decides what to do after a child exits. `requested_stop` marks an operator-initiated stop.
+pub fn decide_after_exit(st: CoreState, exit: CoreExit, ran_ms: u64, policy: SupervisorPolicy, requested_stop: bool) -> RestartDecision {
+    if requested_stop {
+        return .Stopped
+    }
+    if exit_is_clean(exit.clone()) && ran_ms >= policy.stable_run_ms {
+        return .Stopped
+    }
+    if st.restart_count > policy.max_restarts {
+        return .GiveUp
+    }
+    .Restart { delay_ms: next_restart_backoff_ms(st.restart_count) }
+}
+
+pub fn apply_decision(st: CoreState, exit: CoreExit, decision: RestartDecision) -> CoreState {
+    match decision {
+        .Restart { .. } => {
+            let msg = if exit.signal != 0 { "signal ${exit.signal}" } else { "exit ${exit.code}" }
+            transition_fail(st, msg)
+        }
+        .GiveUp => {
+            let failed = transition_fail(st.clone(), "restart limit reached")
+            CoreState { backend: .Stopped, health: .Failed, restart_count: failed.restart_count, last_error: failed.last_error, binary_name: failed.binary_name }
+        }
+        .Stopped => transition_stop(st),
+    }
+}
+
+// Health probe: `failures` consecutive failed probes (HTTP controller poll) decide Degraded/Failed.
+pub fn health_after_probe(st: CoreState, ok: bool, failures: u64, degrade_threshold: u64) -> CoreHealth {
+    if ok {
+        return .Running
+    }
+    if st.health == .Idle || st.health == .Starting {
+        return .Degraded
+    }
+    if degrade_threshold > 0u64 && failures >= degrade_threshold {
+        .Failed
+    } else {
+        .Degraded
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live process control through std.sys.Process.
+
+// Spawns a validated plan with piped stdio. Caller owns the returned child handle.
+pub fn spawn_core(plan: CoreLaunchPlan) -> std.sys.IoChild needs { std.sys.Process } fails { CoreLaunchError } {
+    if !validate_launch_plan(plan.clone()) {
+        fail .DisallowedBinary
+    }
+    let cmd = std.sys.command(plan.binary_path.clone())
+    let i: u64 = 0
+    while i < plan.args.len() {
+        std.sys.arg(mut cmd, plan.args[i].clone())
+        i += 1
+    }
+    if plan.work_dir.len() > 0 {
+        std.sys.in_dir(mut cmd, plan.work_dir.clone())
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail .SpawnFailed
+    }
+}
+
+// Forces termination of a running child (closes pipes and reaps it).
+pub fn terminate_core(move child: std.sys.IoChild) -> CoreExit needs { std.sys.Process } {
+    child.abort()
+    CoreExit { code: -9i32, signal: 9i32 }
+}
+
+// Waits for the child to exit on its own and reaps it.
+pub fn wait_core(move child: std.sys.IoChild) -> CoreExit needs { std.sys.Process } fails { CoreLaunchError } {
+    let exit = child.close_exit() catch {
+        std.sys.IoError { .. } => fail .WaitFailed
+    }
+    exit_from_std(exit)
+}
+
+@derive(Eq, Show)
+pub struct CoreSupervisionReport {
+    pub state: CoreState
+    pub spawn_count: u64
+    pub total_backoff_ms: u64
+    pub last_exit: CoreExit
+}
+
+// Real bounded supervision loop: spawn -> wait -> decide -> sleep backoff -> respawn.
+pub fn supervise_bounded(plan: CoreLaunchPlan, policy: SupervisorPolicy, max_spawns: u64) -> CoreSupervisionReport needs { std.sys.Process, std.sys.Clock } {
+    let state = initial_state(basename_of(plan.binary_path.clone()))
+    let limit: u64 = if max_spawns == 0u64 { 1u64 } else { max_spawns }
+    let spawns: u64 = 0
+    let total_backoff: u64 = 0
+    let last_exit = CoreExit { code: 0i32, signal: 0i32 }
+    let stop = false
+    while spawns < limit && !stop {
+        state = transition_start(state.clone(), .Sidecar)
+        if state.health == .Failed {
+            stop = true
+        } else {
+            let started_ns = std.perf.now_ns()
+            let child_opt: Option<std.sys.IoChild> = try {
+                .Some(spawn_core(plan.clone())?)
+            } catch {
+                CoreLaunchError.SpawnFailed => .None,
+                CoreLaunchError.EmptyBinaryPath => .None,
+                CoreLaunchError.DisallowedBinary => .None,
+                CoreLaunchError.InvalidConfigPath => .None,
+                CoreLaunchError.WaitFailed => .None,
+            }
+            let exit: CoreExit = match child_opt {
+                .Some(child) => wait_core(child) catch {
+                    CoreLaunchError.WaitFailed => CoreExit { code: -1i32, signal: 0i32 },
+                    CoreLaunchError.EmptyBinaryPath => CoreExit { code: -1i32, signal: 0i32 },
+                    CoreLaunchError.DisallowedBinary => CoreExit { code: -1i32, signal: 0i32 },
+                    CoreLaunchError.InvalidConfigPath => CoreExit { code: -1i32, signal: 0i32 },
+                    CoreLaunchError.SpawnFailed => CoreExit { code: -1i32, signal: 0i32 },
+                },
+                .None => CoreExit { code: -1i32, signal: 0i32 },
+            }
+            let ran_ms = (std.perf.now_ns() - started_ns) / 1_000_000u64
+            last_exit = exit
+            let decision = decide_after_exit(state.clone(), exit, ran_ms, policy.clone(), false)
+            state = apply_decision(state.clone(), exit, decision)
+            spawns = spawns + 1
+            match decision {
+                .Restart { delay_ms } => {
+                    if spawns < limit {
+                        total_backoff = total_backoff + delay_ms
+                        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+                    }
+                }
+                _ => {
+                    stop = true
+                }
+            }
+        }
+    }
+    CoreSupervisionReport { state: state, spawn_count: spawns, total_backoff_ms: total_backoff, last_exit: last_exit }
+}

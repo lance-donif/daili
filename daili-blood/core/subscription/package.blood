@@ -1,6 +1,6 @@
 Package {
     name: "daili_subscription"
     version: "0.1.0"
-    caps: []
-    deps: []
+    caps: [.Net]
+    deps: [Dep { name: "yaml", source: .Blood }]
 }

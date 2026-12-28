@@ -1,0 +1,52 @@
+namespace daili_webdav_backup
+
+test "webdav url resolution and header builder" {
+    let (host, port, path) = webdav_resolve_loopback("http://127.0.0.1:8080/dav/")?
+    assert host == "127.0.0.1" && port == 8080u16 && path == "/dav/"
+    let (h2, p2, path2) = webdav_resolve_loopback("http://localhost/dav")?
+    assert h2 == "localhost" && p2 == 80u16 && path2 == "/dav"
+    let e1 = try { let _ = webdav_resolve_loopback("https://dav.example.com/x")?; "ok" } catch { WebDavError.TlsUnavailable => "tls", _ => "other" }
+    assert e1 == "tls"
+    let e2 = try { let _ = webdav_resolve_loopback("ftp://x/y")?; "ok" } catch { WebDavError.UnsupportedScheme => "scheme", _ => "other" }
+    assert e2 == "scheme"
+    let e3 = try { let _ = webdav_resolve_loopback("http://example.com/x")?; "ok" } catch { WebDavError.UnsupportedHost => "host", _ => "other" }
+    assert e3 == "host"
+    assert webdav_join_url("http://127.0.0.1:8080/dav///", "backup-1.zip")? == "http://127.0.0.1:8080/dav/backup-1.zip"
+    let bad = try { let _ = webdav_join_url("http://127.0.0.1/dav", "../evil.zip")?; "ok" } catch { WebDavError.InvalidFilename => "name", _ => "other" }
+    assert bad == "name"
+    let hdr = build_webdav_headers("PUT", "127.0.0.1:8080", "/dav/b.zip", "alice", "s3cret", 12u64, "application/zip")
+    assert hdr.starts_with("PUT /dav/b.zip HTTP/1.1\r\n")
+    assert hdr.contains("Host: 127.0.0.1:8080\r\n")
+    // base64("alice:s3cret") = YWxpY2U6czNjcmV0
+    assert hdr.contains("Authorization: Basic YWxpY2U6czNjcmV0\r\n")
+    assert hdr.contains("Content-Type: application/zip\r\n")
+    assert hdr.contains("Content-Length: 12\r\n")
+    assert hdr.ends_with("\r\n\r\n")
+}
+
+test "parse_webdav_response handles binary bodies chunked and content length" {
+    let raw = "HTTP/1.1 201 Created\r\nContent-Type: application/zip\r\nContent-Length: 1\r\n\r\nZ"
+    let bytes = std.bytes.of_str(raw.clone())
+    let r = parse_webdav_response(bytes, 1024u64)?
+    assert r.status == 201u64 && r.body.len() == 1u64 && r.body[0] == 90u8
+    let raw2 = "HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    let b2 = std.bytes.of_str(raw2.clone())
+    let r2 = parse_webdav_response(b2, 1024u64)?
+    assert r2.status == 207u64 && r2.body.len() == 5u64 && r2.body[0] == 104u8
+    let trunc = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+    let e = try { let _ = parse_webdav_response(trunc, 1024u64)?; "ok" } catch { WebDavError.Truncated => "trunc", _ => "other" }
+    assert e == "trunc"
+    let big = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+    let e2 = try { let _ = parse_webdav_response(big, 5u64)?; "ok" } catch { WebDavError.TooLarge => "large", _ => "other" }
+    assert e2 == "large"
+}
+
+test "parse_propfind_backups extracts zip hrefs and sizes" {
+    let xml = "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/daili-1700000000.zip</d:href><d:propstat><d:prop><d:getcontentlength>2048</d:getcontentlength></d:prop></d:propstat></d:response><d:response><d:href>/dav/notes.txt</d:href><d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength></d:prop></d:propstat></d:response><d:response><d:href>/dav/snap-1700000100.zip</d:href><d:propstat><d:prop><d:getcontentlength>4096</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"
+    let list = parse_propfind_backups(xml)
+    assert list.len() == 2u64
+    assert list[0].name == "daili-1700000000.zip" && list[0].size == 2048u64
+    assert list[1].name == "snap-1700000100.zip" && list[1].size == 4096u64
+    let none = parse_propfind_backups("<multistatus></multistatus>")
+    assert none.len() == 0u64
+}

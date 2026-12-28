@@ -1,4 +1,10 @@
-"""Run the real native client with an empty private home."""
+"""Run the real native client with an empty private home.
+
+Set DAILI_CLI_BIN to the native daili-cli executable (default: /tmp/daili-cli
+for the Linux build, or pass e.g. C:/temp/daili-cli.exe on Windows).
+All state lives in a fresh tempfile directory; ambient proxy variables are
+cleared for the child process only and no network is used.
+"""
 import os
 from pathlib import Path
 import subprocess
@@ -6,12 +12,27 @@ import tempfile
 import zipfile
 
 CLI = os.environ.get("DAILI_CLI_BIN", "/tmp/daili-cli")
+PROXY_VARS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "ftp_proxy",
+)
+
+
+def _clean_env(home: Path) -> dict:
+    env = dict(os.environ)
+    for key in PROXY_VARS:
+        env.pop(key, None)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["DAILI_HOME"] = str(home)
+    return env
 
 
 def test_store():
-    with tempfile.TemporaryDirectory() as tmp:
+    if not Path(CLI).is_file():
+        raise SystemExit(f"daili-cli binary not found: {CLI} (set DAILI_CLI_BIN)")
+    with tempfile.TemporaryDirectory(prefix="daili-local-store-") as tmp:
         base = Path(tmp)
-        env = dict(os.environ, DAILI_HOME=str(base / "配置 storage"))
+        env = _clean_env(base / "配置 storage")
         root = Path(env["DAILI_HOME"])
 
         def run(*args, ok=True):

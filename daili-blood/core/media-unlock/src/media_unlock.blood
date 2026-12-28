@@ -10,6 +10,11 @@ pub enum MediaPlatform {
     Spotify
     Bilibili
     TikTok
+    PrimeVideo
+    HBO
+    AppleTV
+    Reddit
+    Steam
 }
 
 @derive(Copy, Eq, Show)
@@ -39,6 +44,11 @@ pub fn platform_name(p: MediaPlatform) -> str {
         .Spotify => "Spotify"
         .Bilibili => "Bilibili"
         .TikTok => "TikTok"
+        .PrimeVideo => "PrimeVideo"
+        .HBO => "HBO"
+        .AppleTV => "AppleTV"
+        .Reddit => "Reddit"
+        .Steam => "Steam"
     }
 }
 
@@ -110,16 +120,21 @@ pub fn parse_trace_region(body: str) -> str {
     ""
 }
 
+pub fn all_platforms() -> Vec<MediaPlatform> {
+    [
+        .Netflix, .YouTube, .DisneyPlus, .ChatGpt, .Claude, .Spotify, .Bilibili, .TikTok,
+        .PrimeVideo, .HBO, .AppleTV, .Reddit, .Steam,
+    ]
+}
+
 pub fn all_default_items() -> Vec<UnlockResult> {
     let items: Vec<UnlockResult> = []
-    items.push(UnlockResult { platform: .Netflix, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .YouTube, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .DisneyPlus, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .ChatGpt, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .Claude, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .Spotify, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .Bilibili, status: .Pending, region_code: "", http_status: 0 })
-    items.push(UnlockResult { platform: .TikTok, status: .Pending, region_code: "", http_status: 0 })
+    let list = all_platforms()
+    let i: u64 = 0
+    while i < list.len() {
+        items.push(UnlockResult { platform: list[i], status: .Pending, region_code: "", http_status: 0 })
+        i += 1
+    }
     items
 }
 

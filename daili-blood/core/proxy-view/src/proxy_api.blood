@@ -1,0 +1,680 @@
+namespace daili_proxy_view
+
+// Mihomo external-controller HTTP API client + Xray adapter seam.
+// Pure layers: request builders, response parser, JSON payload decoders, rate poller, log chunk
+// decoder. Real layer: `api_request` dials the controller on loopback via `std.sys.Net`.
+
+@derive(Eq, Show)
+pub struct MihomoClient {
+    pub host: str
+    pub port: u16
+    pub secret: str
+    pub timeout_ms: u64
+}
+
+pub fn mihomo_client(port: u16, secret: str) -> MihomoClient {
+    MihomoClient { host: "127.0.0.1".clone(), port: port, secret: secret.clone(), timeout_ms: 5000u64 }
+}
+
+@derive(Eq, Show)
+pub struct ApiResponse {
+    pub status: u64
+    pub body: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApiError {
+    InvalidTarget
+    ConnectFailed
+    SendFailed
+    RecvFailed
+    BadResponse
+    TooLarge
+}
+
+pub fn api_response_ok(r: ApiResponse) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+fn api_hex(b: u8) -> u8 {
+    if b < 10 {
+        48 + b
+    } else {
+        65 + (b - 10)
+    }
+}
+
+// Percent-encodes a path segment / query value (RFC 3986 unreserved characters kept).
+pub fn api_percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(api_hex(b >> 4))
+            out.push_byte(api_hex(b & 15))
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn api_proxy_path(name: str) -> str {
+    "/proxies/${api_percent_encode(name)}"
+}
+
+pub fn api_pair_ws(secret: str) -> str {
+    if secret.is_empty() {
+        "".clone()
+    } else {
+        "Authorization: Bearer ${secret}\r\n".clone()
+    }
+}
+
+pub fn build_api_request(c: MihomoClient, method: str, path: str, body: str) -> str {
+    let ct = if body.len() > 0 { "Content-Type: application/json\r\n".clone() } else { "".clone() }
+    "${method} ${path} HTTP/1.1\r\nHost: ${c.host}:${c.port}\r\n${api_pair_ws(c.secret.clone())}Accept: application/json\r\n${ct}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+fn api_find_byte(s: str, target: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn api_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn api_find_header_end(raw: str) -> Option<(u64, u64)> {
+    let crlf: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound => .None }
+    let lf: Option<u64> = try { .Some(raw.find("\n\n")?) } catch { NotFound => .None }
+    match crlf {
+        .Some(c) => match lf {
+            .Some(l) => if l < c { .Some((l, 2u64)) } else { .Some((c, 4u64)) },
+            .None => .Some((c, 4u64)),
+        },
+        .None => match lf {
+            .Some(l) => .Some((l, 2u64)),
+            .None => .None,
+        },
+    }
+}
+
+// Parses a complete HTTP/1.x response (headers + body).
+pub fn parse_api_response(raw: str) -> ApiResponse fails { ApiError } {
+    if raw.is_empty() {
+        fail .BadResponse
+    }
+    let .Some(pair) = api_find_header_end(raw.clone()) else {
+        fail .BadResponse
+    }
+    let (he, sl) = pair
+    let head = raw[0..he]
+    let body_raw = raw[(he + sl)..raw.len()]
+    let lines = head.lines()
+    if lines.len() == 0 {
+        fail .BadResponse
+    }
+    let sl0 = lines[0].trim()
+    if !sl0.starts_with("HTTP/") {
+        fail .BadResponse
+    }
+    let sp = api_find_byte(sl0.clone(), 32, 0)
+    if sp < 0 {
+        fail .BadResponse
+    }
+    let after = sl0[(sp.to_u64() + 1)..sl0.len()].trim()
+    let sp2 = api_find_byte(after.clone(), 32, 0)
+    let code_txt: str = if sp2 >= 0 { after[0..sp2.to_u64()].clone() } else { after.clone() }
+    let .Some(code) = api_parse_u64(code_txt) else { fail .BadResponse }
+    if code < 100 || code > 599 {
+        fail .BadResponse
+    }
+    // Chunked bodies are reassembled; otherwise Content-Length trims.
+    let chunked = false
+    let cl: i64 = -1
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = lines[li].trim()
+        let colon = api_find_byte(line.clone(), 58, 0)
+        if colon > 0 {
+            let name = line[0..colon.to_u64()].trim()
+            let val = line[(colon.to_u64() + 1)..line.len()].trim()
+            if name == "Transfer-Encoding" || name == "transfer-encoding" {
+                if val.contains("chunked") {
+                    chunked = true
+                }
+            } else if name == "Content-Length" || name == "content-length" {
+                if api_parse_u64(val.clone()) is .Some(n) {
+                    cl = n.to_i64()
+                }
+            }
+        }
+        li += 1
+    }
+    let body: str = body_raw.clone()
+    if chunked {
+        body = api_decode_chunked(body_raw.clone())?
+    } else if cl >= 0 {
+        let clu = cl.to_u64()
+        if body_raw.len() < clu {
+            fail .BadResponse
+        }
+        if body_raw.len() > clu {
+            let bytes = std.bytes.of_str(body_raw.clone())
+            body = std.text.from_utf8_slice(bytes[0..clu]) catch {
+                std.Malformed { .. } => fail .BadResponse
+            }
+        }
+    }
+    ApiResponse { status: code, body: body }
+}
+
+fn api_decode_chunked(body: str) -> str fails { ApiError } {
+    let out = std.bytes.Bytes.new()
+    let n = body.len()
+    let pos: u64 = 0
+    let done = false
+    while !done && pos < n {
+        let le = body.find_from("\r\n", pos) catch { NotFound => fail .BadResponse }
+        let line = body[pos..le]
+        let semi = api_find_byte(line.clone(), 59, 0)
+        let size_txt = if semi >= 0 { line[0..semi.to_u64()].trim() } else { line.trim() }
+        let size: u64 = 0
+        let si: u64 = 0
+        while si < size_txt.len() {
+            let b = size_txt.byte(si)
+            let d: u64 = if b >= 48 && b <= 57 {
+                (b - 48).to_u64()
+            } else if b >= 65 && b <= 70 {
+                (b - 65 + 10).to_u64()
+            } else if b >= 97 && b <= 102 {
+                (b - 97 + 10).to_u64()
+            } else {
+                fail .BadResponse
+            }
+            size = size * 16 + d
+            si += 1
+        }
+        pos = le + 2
+        if size == 0 {
+            done = true
+        } else {
+            if size > n - pos {
+                fail .BadResponse
+            }
+            out.push_str(body[pos..(pos + size)])
+            pos = pos + size
+            if pos + 2 > n {
+                fail .BadResponse
+            }
+            if body.byte(pos) != 13 || body.byte(pos + 1) != 10 {
+                fail .BadResponse
+            }
+            pos = pos + 2
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .BadResponse }
+}
+
+// Real loopback HTTP call to the Mihomo external controller.
+pub fn api_request(c: MihomoClient, method: str, path: str, body: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    if c.host != "127.0.0.1" && c.host != "localhost" {
+        fail .InvalidTarget
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, c.port)
+    let timeout = std.sys.poll_timespec(.Some(c.timeout_ms * 1_000_000u64))
+    let fd = std.sys.Net.connect(addr, timeout) catch {
+        std.sys.IoError { .. } => fail .ConnectFailed
+    }
+    defer { std.sys.Net.close_quiet(fd) }
+    let req = build_api_request(c.clone(), method.clone(), path.clone(), body.clone())
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => fail .SendFailed
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= 8_388_608u64 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 65_536u64) catch {
+            std.sys.IoError { .. } => fail .RecvFailed
+        }
+        if got == 0 {
+            break
+        }
+    }
+    if buf.len() > 8_388_608u64 {
+        fail .TooLarge
+    }
+    let raw = buf.to_str() catch {
+        std.Malformed { .. } => fail .BadResponse
+    }
+    parse_api_response(raw)?
+}
+
+pub fn fetch_version(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "GET", "/version", "")?
+}
+
+pub fn fetch_configs(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "GET", "/configs", "")?
+}
+
+pub fn patch_configs(c: MihomoClient, patch_json: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "PATCH", "/configs", patch_json)?
+}
+
+pub fn reload_config(c: MihomoClient, path: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    let payload = "{\"path\":\"${api_percent_encode(path)}\"}"
+    api_request(c, "PUT", "/configs?force=true", payload)?
+}
+
+pub fn fetch_proxies_json(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "GET", "/proxies", "")?
+}
+
+pub fn fetch_rules_json(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "GET", "/rules", "")?
+}
+
+pub fn select_proxy(c: MihomoClient, group: str, target: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    let body = "{\"name\":\"${api_percent_encode(target)}\"}"
+    api_request(c, "PUT", api_proxy_path(group), body)?
+}
+
+pub fn fetch_connections_json(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "GET", "/connections", "")?
+}
+
+pub fn close_all_connections(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "DELETE", "/connections", "")?
+}
+
+pub fn close_connection(c: MihomoClient, id: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
+    api_request(c, "DELETE", "/connections/${api_percent_encode(id)}", "")?
+}
+
+pub fn build_delay_path(name: str, url: str, timeout_ms: u64) -> str {
+    "/proxies/${api_percent_encode(name)}/delay?timeout=${timeout_ms}&url=${api_percent_encode(url)}"
+}
+
+pub fn build_group_delay_path(group: str, url: str, timeout_ms: u64) -> str {
+    "/group/${api_percent_encode(group)}/delay?timeout=${timeout_ms}&url=${api_percent_encode(url)}"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProxyDelayOutcome {
+    pub ok: bool
+    pub delay_ms: u64
+}
+
+pub fn parse_delay_payload(body: str) -> ProxyDelayOutcome {
+    let doc = std.json.Doc.parse(body.clone()) catch { std.json.Bad { .. } => return ProxyDelayOutcome { ok: false, delay_ms: 0u64 } }
+    let root = doc.root()
+    match root.get("delay") {
+        .Some(d) => match d.as_u64() {
+            .Some(n) => ProxyDelayOutcome { ok: n > 0u64, delay_ms: n }
+            .None => ProxyDelayOutcome { ok: false, delay_ms: 0u64 },
+        },
+        .None => ProxyDelayOutcome { ok: false, delay_ms: 0u64 },
+    }
+}
+
+pub fn proxy_delay(c: MihomoClient, name: str, url: str, timeout_ms: u64) -> ProxyDelayOutcome needs { std.sys.Net } fails { ApiError } {
+    let resp = api_request(c, "GET", build_delay_path(name, url, timeout_ms), "")?
+    if !api_response_ok(resp.clone()) {
+        return ProxyDelayOutcome { ok: false, delay_ms: 0u64 }
+    }
+    parse_delay_payload(resp.body)
+}
+
+pub fn group_delay(c: MihomoClient, group: str, url: str, timeout_ms: u64) -> ProxyDelayOutcome needs { std.sys.Net } fails { ApiError } {
+    let resp = api_request(c, "GET", build_group_delay_path(group, url, timeout_ms), "")?
+    if !api_response_ok(resp.clone()) {
+        return ProxyDelayOutcome { ok: false, delay_ms: 0u64 }
+    }
+    parse_delay_payload(resp.body)
+}
+
+// ---------------------------------------------------------------------------
+// Payload decoders over std.json.Doc
+
+@derive(Eq, Show)
+pub struct ProxyGroupInfo {
+    pub name: str
+    pub kind: str
+    pub now: str
+    pub all: Vec<str>
+}
+
+fn api_node_get(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> {
+    node.get(key)
+}
+
+// Decodes GET /proxies into flat proxy status items plus selector group info.
+pub fn parse_proxies_payload(json: str) -> (Vec<ProxyStatusItem>, Vec<ProxyGroupInfo>) fails { ApiError } {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .BadResponse }
+    let root = doc.root()
+    let .Some(proxies) = api_node_get(root.clone(), "proxies") else {
+        fail .BadResponse
+    }
+    let items: Vec<ProxyStatusItem> = []
+    let groups: Vec<ProxyGroupInfo> = []
+    let it = proxies.fields()
+    let mut_item = it
+    let more = true
+    while more {
+        let next = mut_item.next(proxies.clone())
+        match next {
+            .Some(field) => {
+                let name = field.key_str()
+                let val = field.value
+                let kind = match api_node_get(val.clone(), "type") {
+                    .Some(t) => t.as_str() ?? "",
+                    .None => "",
+                }
+                let delay_ms: u64 = match api_node_get(val.clone(), "history") {
+                    .Some(hist) => {
+                        let n = hist.len()
+                        if n > 0u64 {
+                            match hist.at(n - 1u64) {
+                                .Some(last) => match api_node_get(last, "delay") {
+                                    .Some(d) => d.as_u64() ?? 0u64,
+                                    .None => 0u64,
+                                },
+                                .None => 0u64,
+                            }
+                        } else {
+                            0u64
+                        }
+                    }
+                    .None => 0u64,
+                }
+                let alive_flag = match api_node_get(val.clone(), "alive") {
+                    .Some(a) => a.as_bool() ?? (delay_ms > 0u64),
+                    .None => delay_ms > 0u64,
+                }
+                match api_node_get(val.clone(), "all") {
+                    .Some(all_node) => {
+                        let names: Vec<str> = []
+                        let mut_elems = all_node.elems()
+                        let going = true
+                        while going {
+                            let next_el = mut_elems.next(all_node.clone())
+                            match next_el {
+                                .Some(el) => {
+                                    if el.as_str() is .Some(s) {
+                                        names.push(s)
+                                    }
+                                }
+                                .None => {
+                                    going = false
+                                }
+                            }
+                        }
+                        let now = match api_node_get(val.clone(), "now") {
+                            .Some(n) => n.as_str() ?? "",
+                            .None => "",
+                        }
+                        groups.push(ProxyGroupInfo { name: name, kind: kind.clone(), now: now, all: names })
+                    }
+                    .None => {
+                        items.push(ProxyStatusItem { name: name, protocol: kind.clone(), delay_ms: delay_ms, alive: alive_flag })
+                    }
+                }
+            }
+            .None => {
+                more = false
+            }
+        }
+    }
+    (items, groups)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TrafficTotals {
+    pub upload_total: u64
+    pub download_total: u64
+    pub connection_count: u64
+}
+
+@derive(Eq, Show)
+pub struct ConnectionRow {
+    pub id: str
+    pub host: str
+    pub network: str
+    pub rule: str
+    pub upload: u64
+    pub download: u64
+}
+
+// Decodes GET /connections into totals plus per-connection rows.
+pub fn parse_connections_payload(json: str) -> (TrafficTotals, Vec<ConnectionRow>) fails { ApiError } {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .BadResponse }
+    let root = doc.root()
+    let up: u64 = match api_node_get(root.clone(), "uploadTotal") {
+        .Some(n) => n.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let down: u64 = match api_node_get(root.clone(), "downloadTotal") {
+        .Some(n) => n.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let rows: Vec<ConnectionRow> = []
+    match api_node_get(root.clone(), "connections") {
+        .Some(conns) => {
+            let mut_elems = conns.elems()
+            let going = true
+            while going {
+                let next_el = mut_elems.next(conns.clone())
+                match next_el {
+                    .Some(c) => {
+                        let id = match api_node_get(c.clone(), "id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        let host = ""
+                        let network = ""
+                        if api_node_get(c.clone(), "metadata") is .Some(meta) {
+                            if api_node_get(meta.clone(), "host") is .Some(h) {
+                                host = h.as_str() ?? ""
+                            }
+                            if api_node_get(meta.clone(), "network") is .Some(nw) {
+                                network = nw.as_str() ?? ""
+                            }
+                        }
+                        let rule = match api_node_get(c.clone(), "rule") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        let cu = match api_node_get(c.clone(), "upload") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                        let cd = match api_node_get(c.clone(), "download") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                        rows.push(ConnectionRow { id: id, host: host, network: network, rule: rule, upload: cu, download: cd })
+                    }
+                    .None => {
+                        going = false
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    (TrafficTotals { upload_total: up, download_total: down, connection_count: rows.len() }, rows)
+}
+
+// ---------------------------------------------------------------------------
+// Traffic rate poller + log stream chunk decoder
+
+@derive(Copy, Eq, Show)
+pub struct RateSample {
+    pub upload_rate_bps: u64
+    pub download_rate_bps: u64
+}
+
+@derive(Eq, Show)
+pub struct TrafficPoller {
+    pub last_up: u64
+    pub last_down: u64
+    pub last_ns: u64
+    pub primed: bool
+}
+
+pub fn new_traffic_poller() -> TrafficPoller {
+    TrafficPoller { last_up: 0u64, last_down: 0u64, last_ns: 0u64, primed: false }
+}
+
+fn api_rate(delta: u64, dt_ns: u64) -> u64 {
+    if dt_ns == 0u64 {
+        return 0u64
+    }
+    let bps = (delta.to_f64() * 1_000_000_000.0) / dt_ns.to_f64()
+    if bps < 0.0 {
+        0u64
+    } else if bps > 18446744073709551615.0 {
+        18446744073709551615u64
+    } else {
+        bps.to_u64()
+    }
+}
+
+// Computes per-second rates from monotonic cumulative counters.
+pub fn poll_traffic_rate(p: TrafficPoller, up_total: u64, down_total: u64, now_ns: u64) -> (TrafficPoller, RateSample) {
+    let zero = RateSample { upload_rate_bps: 0u64, download_rate_bps: 0u64 }
+    if !p.primed || now_ns <= p.last_ns || up_total < p.last_up || down_total < p.last_down {
+        let next = TrafficPoller { last_up: up_total, last_down: down_total, last_ns: now_ns, primed: true }
+        return (next, zero)
+    }
+    let dt = now_ns - p.last_ns
+    let sample = RateSample {
+        upload_rate_bps: api_rate(up_total - p.last_up, dt),
+        download_rate_bps: api_rate(down_total - p.last_down, dt),
+    }
+    let next = TrafficPoller { last_up: up_total, last_down: down_total, last_ns: now_ns, primed: true }
+    (next, sample)
+}
+
+@derive(Eq, Show)
+pub struct LogLine {
+    pub level: str
+    pub payload: str
+}
+
+pub fn build_logs_path(level: str) -> str {
+    "/logs?level=${api_percent_encode(level)}"
+}
+
+// Decodes newline-delimited `/logs` JSON objects ({"type":"info","payload":"..."}).
+pub fn parse_log_stream_chunk(chunk: str) -> Vec<LogLine> {
+    let out: Vec<LogLine> = []
+    let lines = chunk.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(line.clone())?) } catch { std.json.Bad { .. } => .None }
+            match doc_opt {
+                .Some(doc) => {
+                    let root = doc.root()
+                    let lvl = match api_node_get(root.clone(), "type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    let payload = match api_node_get(root.clone(), "payload") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if !payload.is_empty() {
+                        out.push(LogLine { level: if lvl.is_empty() { "info".clone() } else { lvl }, payload: payload })
+                    }
+                }
+                .None => {
+                    out.push(LogLine { level: "info".clone(), payload: line.clone() })
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Xray adapter seam: stats query JSON + response decoding.
+
+@derive(Copy, Eq, Show)
+pub enum CoreKind {
+    Mihomo
+    Xray
+}
+
+pub fn core_kind_of(binary_name: str) -> CoreKind {
+    if binary_name.contains("xray") {
+        .Xray
+    } else {
+        .Mihomo
+    }
+}
+
+@derive(Eq, Show)
+pub struct XrayAdapter {
+    pub api_addr: str
+    pub timeout_ms: u64
+}
+
+pub fn xray_adapter(api_addr: str) -> XrayAdapter {
+    XrayAdapter { api_addr: api_addr.clone(), timeout_ms: 5000u64 }
+}
+
+pub fn xray_controller_endpoint(a: XrayAdapter) -> str {
+    "grpc://${a.api_addr}"
+}
+
+// xray.app.stats.command.StatsService/Query request payload.
+pub fn xray_stats_query_json(pattern: str, reset: bool) -> str {
+    let r = if reset { "true" } else { "false" }
+    "{\"pattern\":\"${pattern}\",\"reset\":${r}}"
+}
+
+pub fn parse_xray_stats_response(json: str) -> Vec<(str, u64)> fails { ApiError } {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .BadResponse }
+    let root = doc.root()
+    let out: Vec<(str, u64)> = []
+    let .Some(stat) = api_node_get(root.clone(), "stat") else {
+        fail .BadResponse
+    }
+    let mut_elems = stat.elems()
+    let going = true
+    while going {
+        let next_el = mut_elems.next(stat.clone())
+        match next_el {
+            .Some(el) => {
+                let name = match api_node_get(el.clone(), "name") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let val: u64 = 0u64
+                match api_node_get(el.clone(), "value") {
+                    .Some(v) => {
+                        if v.as_u64() is .Some(n) {
+                            val = n
+                        } else if v.as_str() is .Some(s) {
+                            val = api_parse_u64(s) ?? 0u64
+                        }
+                    }
+                    .None => {}
+                }
+                out.push((name, val))
+            }
+            .None => {
+                going = false
+            }
+        }
+    }
+    out
+}

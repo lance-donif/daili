@@ -17,8 +17,6 @@ Workspace {
         "core/i18n-v2",
         "core/logging",
         "core/draft",
-        "core/proxy-view-v2",
-        "core/profile-v2",
         "core/media-unlock",
         "core/config-render",
         "core/enhance-engine",

@@ -1,0 +1,130 @@
+namespace daili_types
+
+test "ipc error codes follow JSON-RPC numbers" {
+    assert ipc_error_number(.ParseError) == -32700
+    assert ipc_error_number(.InvalidRequest) == -32600
+    assert ipc_error_number(.MethodNotFound) == -32601
+    assert ipc_error_number(.InvalidParams) == -32602
+    assert ipc_error_number(.InternalError) == -32603
+    assert ipc_error_number(.NotImplemented) == -32001
+    assert ipc_error_number(.Timeout) == -32004
+    assert ipc_error_name(.NotAllowed) == "not_allowed"
+    let payload = ipc_error_payload(.NotImplemented, "route pending")
+    assert payload.code == -32001
+    assert payload.message == "route pending"
+}
+
+test "core status and log level helpers" {
+    let s = stopped_core_status()
+    assert core_state_name(s.state) == "stopped"
+    assert s.pid == 0
+    assert core_state_name(.Failed) == "failed"
+    assert log_level_name(log_level_from_name("WARN")) == "warn"
+    assert log_level_name(log_level_from_name("unknown")) == "info"
+    assert log_level_name(log_level_from_name("error")) == "error"
+}
+
+test "json roundtrip for shared contract models" {
+    let cfg = ClientConfig {
+        version: 2
+        mixed_port: 17890
+        mode: .Rule
+        dns_mode: .FakeIp
+        nodes: []
+        rules: []
+    }
+    let summary = summary_of_config(cfg, "default")
+    let encoded = std.json.encode(summary)
+    let decoded = std.json.decode<RuntimeConfigSummary>(encoded) catch {
+        _ => {
+            assert false
+            RuntimeConfigSummary {
+                config_version: 0
+                mixed_port: 0
+                mode: .Direct
+                dns_mode: .RealIp
+                node_count: 0
+                rule_count: 0
+                active_profile: ""
+            }
+        }
+    }
+    assert decoded.config_version == 2
+    assert decoded.active_profile == "default"
+
+    let delay = delay_ok("hk-1", 42)
+    let d2 = std.json.decode<ProxyDelayResult>(std.json.encode(delay)) catch {
+        _ => {
+            assert false
+            delay_failed("hk-1", false, "decode failed")
+        }
+    }
+    assert d2.alive
+    assert d2.delay_ms == 42
+
+    let sample = TrafficSample {
+        timestamp_ms: 1000
+        upload_total: 10
+        download_total: 20
+        upload_rate_bps: 5
+        download_rate_bps: 7
+        active_connections: 3
+    }
+    let s2 = std.json.decode<TrafficSample>(std.json.encode(sample)) catch {
+        _ => {
+            assert false
+            TrafficSample {
+                timestamp_ms: 0
+                upload_total: 0
+                download_total: 0
+                upload_rate_bps: 0
+                download_rate_bps: 0
+                active_connections: 0
+            }
+        }
+    }
+    assert s2.download_total == 20
+
+    let ev = LogEvent {
+        timestamp_ms: 5
+        level: .Warn
+        target: "core"
+        message: "slow start"
+    }
+    let e2 = std.json.decode<LogEvent>(std.json.encode(ev)) catch {
+        _ => {
+            assert false
+            LogEvent { timestamp_ms: 0, level: .Debug, target: "", message: "" }
+        }
+    }
+    assert e2.level == .Warn
+    assert e2.message == "slow start"
+
+    let meta = SubscriptionMeta {
+        id: "sub-1"
+        name: "demo"
+        url_redacted: "https://example.test/sub?token=***"
+        upload: 1
+        download: 2
+        total: 3
+        expire: 0
+        updated_at_ms: 4
+    }
+    let m2 = std.json.decode<SubscriptionMeta>(std.json.encode(meta)) catch {
+        _ => {
+            assert false
+            SubscriptionMeta {
+                id: ""
+                name: ""
+                url_redacted: ""
+                upload: 0
+                download: 0
+                total: 0
+                expire: 0
+                updated_at_ms: 0
+            }
+        }
+    }
+    assert m2.name == "demo"
+    assert m2.total == 3
+}

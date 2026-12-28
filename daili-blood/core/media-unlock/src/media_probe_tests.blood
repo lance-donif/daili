@@ -1,0 +1,81 @@
+namespace daili_media_unlock
+
+priv struct ScriptedTransport {
+    results: Vec<ProbeHttpResult>,
+}
+
+impl ProbeTransport for ScriptedTransport {
+    fn fetch(mut t: Self, spec: ProbeSpec, timeout_ms: u64) -> ProbeHttpResult {
+        let _ = timeout_ms
+        let idx = platform_ordinal(spec.platform)
+        if idx < t.results.len() {
+            t.results[idx].clone()
+        } else {
+            probe_http_err("unscripted")
+        }
+    }
+}
+
+test "13 probe specs are https and cover all platforms" {
+    let specs = all_probe_specs()
+    assert specs.len() == 13u64
+    let i: u64 = 0
+    let seen: Vec<str> = []
+    while i < specs.len() {
+        let s = specs[i].clone()
+        assert s.url.starts_with("https://")
+        assert !seen.contains(platform_name(s.platform))
+        seen.push(platform_name(s.platform))
+        i += 1
+    }
+    let cg = probe_spec(.ChatGpt)
+    assert cg.region_from_body
+    assert cg.url.contains("cdn-cgi/trace")
+    assert !probe_spec(.Netflix).region_from_body
+}
+
+test "probe_batch_with classifies scripted responses in order with bounded batches" {
+    let specs = all_probe_specs()
+    let results: Vec<ProbeHttpResult> = []
+    let i: u64 = 0
+    while i < 13u64 {
+        results.push(probe_http_ok(200u64, "".clone()))
+        i += 1
+    }
+    results[0] = probe_http_ok(200u64, "".clone())                          // Netflix -> Yes
+    results[1] = probe_http_ok(403u64, "".clone())                          // YouTube -> No
+    results[2] = probe_http_ok(500u64, "".clone())                          // Disney+ -> Failed
+    results[3] = probe_http_ok(200u64, "fl=1\nh=chat\nloc=jp\n".clone())    // ChatGPT -> Yes JP
+    results[4] = probe_http_ok(200u64, "fl=1\nh=claude\n".clone())          // Claude -> Failed (no region)
+    results[5] = probe_http_ok(451u64, "".clone())                          // Spotify -> No
+    results[6] = probe_http_err("timeout".clone())                          // Bilibili -> Failed
+    let transport = ScriptedTransport { results: results }
+    let opts = ProbeBatchOptions { timeout_ms: 500u64, max_concurrency: 3u64 }
+    let out = probe_batch_with(mut transport, specs, opts)
+    assert out.len() == 13u64
+    assert out[0].status == .Yes && out[0].platform == .Netflix
+    assert out[1].status == .No
+    assert out[2].status == .Failed && out[2].http_status == 500u64
+    assert out[3].status == .Yes && out[3].region_code == "JP"
+    assert out[4].status == .Failed
+    assert out[5].status == .No
+    assert out[6].status == .Failed && out[6].http_status == 0u64
+    assert out[7].status == .Yes
+    assert out[12].platform == .Steam && out[12].status == .Yes
+    assert count_unlocked(out) == 8u64
+}
+
+test "probe_url_precheck rejects https remote and unknown schemes purely" {
+    let a = probe_url_precheck("https://www.netflix.com/")
+    assert a is .Some(ProbeHttpResult { status: 0, body: "", error: "tls_unavailable" })
+    let b = probe_url_precheck("ftp://127.0.0.1/x")
+    assert b is .Some(ProbeHttpResult { status: 0, body: "", error: "unsupported_scheme" })
+    let c = probe_url_precheck("http://example.com/x")
+    assert c is .Some(ProbeHttpResult { status: 0, body: "", error: "unsupported_host" })
+    assert probe_url_precheck("http://127.0.0.1:8080/x") is .None
+    assert probe_url_precheck("http://localhost:8080/x") is .None
+    let failed = classify_probe_result(.Netflix, false, probe_http_err("tls_unavailable".clone()))
+    assert failed.status == .Failed && failed.http_status == 0u64
+    assert classify_status_only(302u64) == .Unknown
+    assert classify_status_only(204u64) == .Yes
+}

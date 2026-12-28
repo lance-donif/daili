@@ -1,0 +1,107 @@
+namespace daili_config_render
+
+priv fn yaml_opts() -> RenderOptions {
+    RenderOptions {
+        mixed_port: 7897
+        socks_port: 7891
+        http_port: 7892
+        allow_lan: false
+        ipv6: true
+        mode: "GLOBAL"
+        log_level: "WARNING"
+        controller_addr: "127.0.0.1:9090"
+        dns_enable: true
+        fake_ip_range: "198.18.0.1/16"
+    }
+}
+
+priv fn profile_yaml() -> str {
+    "mixed-port: 7890\nmode: rule\nproxies:\n  - name: hk-edge\n    type: ss\n    server: 10.0.0.1\n    port: 8388\n    cipher: aes-256-gcm\n    password: \"p#1\"\n    udp: true\n  - name: sg-edge\n    type: vmess\n    server: 10.0.0.2\n    port: 443\n    uuid: u-1\n    alterId: 0\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - hk-edge\n      - sg-edge\nproxy-providers:\n  sub1:\n    type: http\n    url: http://127.0.0.1:1/sub\n    interval: 3600\nrules:\n  - DOMAIN-SUFFIX,example.com,Proxy\n  - MATCH,Proxy\ndns:\n  enable: false\n"
+}
+
+test "parse_yaml_value builds typed tree for scalars maps and seqs" {
+    let v = parse_yaml_value(profile_yaml())?
+    assert config_map_get(v.clone(), "mixed-port") is .Some(ConfigValue.Int { value: 7890 })
+    assert config_map_get(v.clone(), "mode") is .Some(ConfigValue.Str { value: "rule" })
+    let names = profile_proxy_names(profile_yaml())?
+    assert names.len() == 2u64
+    assert names[0] == "hk-edge"
+    assert names[1] == "sg-edge"
+    let parsed = parse_yaml_value("a: true\nb: 1.5\nc: null\nd: \"123\"\ne:\n  - x\n  - 2\n")?
+    assert config_map_get(parsed.clone(), "a") is .Some(ConfigValue.Bool { value: true })
+    assert config_map_get(parsed.clone(), "b") is .Some(ConfigValue.Float { text: "1.5" })
+    assert config_map_get(parsed.clone(), "c") is .Some(ConfigValue.Null)
+    assert config_map_get(parsed.clone(), "d") is .Some(ConfigValue.Str { value: "123" })
+    let seqk = config_map_get(parsed.clone(), "e") ?? ConfigValue.Null
+    let seq = seqk
+    match seq {
+        .Seq { items } => {
+            assert items.len() == 2u64
+            assert items[0] is ConfigValue.Str { value: "x" }
+            assert items[1] is ConfigValue.Int { value: 2 }
+        }
+        _ => assert(false),
+    }
+}
+
+test "config_to_json and json_to_config_value round-trip profile tree" {
+    let v = parse_yaml_value(profile_yaml())?
+    let json = config_to_json(v.clone())
+    assert json.contains("\"mixed-port\":7890")
+    assert json.contains("\"hk-edge\"")
+    assert json.contains("\"password\":\"p#1\"")
+    let back = json_to_config_value(json)?
+    assert config_map_get(back.clone(), "mixed-port") is .Some(ConfigValue.Int { value: 7890 })
+    let back_json = config_to_json(back)
+    assert back_json == json
+    // JSON changes applied to the tree (as a profile script would) survive YAML emission.
+    let edited = json_to_config_value("{\"mode\":\"direct\",\"mixed-port\":9999,\"proxies\":[{\"name\":\"a\",\"type\":\"ss\",\"port\":8388}]}")?
+    let yml = emit_yaml_value(edited)?
+    assert yml.contains("mode: direct")
+    assert yml.contains("mixed-port: 9999")
+    let reparsed = parse_yaml_value(yml)?
+    assert config_map_get(reparsed.clone(), "mode") is .Some(ConfigValue.Str { value: "direct" })
+    assert profile_proxy_names(yml.clone())? == ["a"]
+}
+
+test "render_profile_config merges runtime overrides preserving proxies and providers" {
+    let out = render_profile_config(profile_yaml(), yaml_opts(), ["DOMAIN,vip.test,PROXY"], ["DOMAIN-SUFFIX,example.com,Proxy".clone(), "MATCH,DIRECT".clone()])?
+    assert out.contains("mixed-port: 7897")
+    assert out.contains("socks-port: 7891")
+    assert out.contains("port: 7892")
+    assert out.contains("mode: global")
+    assert out.contains("log-level: warning")
+    assert out.contains("external-controller: 127.0.0.1:9090")
+    assert out.contains("hk-edge")
+    assert out.contains("sg-edge")
+    assert out.contains("proxy-providers:")
+    assert out.contains("http://127.0.0.1:1/sub")
+    assert out.contains("enhanced-mode: fake-ip")
+    assert out.contains("DOMAIN,vip.test,PROXY")
+    let reparsed = parse_yaml_value(out)?
+    let mode = config_map_get(reparsed.clone(), "mode") ?? ConfigValue.Null
+    assert mode is ConfigValue.Str { value: "global" }
+    let rules = config_map_get(reparsed.clone(), "rules") ?? ConfigValue.Null
+    match rules {
+        .Seq { items } => {
+            assert items.len() == 4u64
+            assert items[0] is ConfigValue.Str { value: "DOMAIN,vip.test,PROXY" }
+            assert items[1] is ConfigValue.Str { value: "DOMAIN-SUFFIX,example.com,Proxy" }
+            assert items[2] is ConfigValue.Str { value: "MATCH,Proxy" }
+            assert items[3] is ConfigValue.Str { value: "MATCH,DIRECT" }
+        }
+        _ => assert(false),
+    }
+    assert profile_proxy_names(out)? == ["hk-edge", "sg-edge"]
+}
+
+test "render_profile_config rejects invalid yaml with structured errors" {
+    let e1 = try { let _ = parse_yaml_value("   ")?; "ok" } catch { RenderError.EmptyConfig => "empty", _ => "other" }
+    assert e1 == "empty"
+    let e2 = try { let _ = parse_yaml_value("a: [unclosed")?; "ok" } catch { RenderError.InvalidYaml => "invalid", _ => "other" }
+    assert e2 == "invalid"
+    let e3 = try { let _ = render_profile_config("- a\n- b\n", yaml_opts(), [], [])?; "ok" } catch { RenderError.NotAMapping => "map", _ => "other" }
+    assert e3 == "map"
+    let e4 = try { let _ = parse_yaml_value("[1, 2]: a\n")?; "ok" } catch { RenderError.UnsupportedKey => "key", _ => "other" }
+    assert e4 == "key"
+}

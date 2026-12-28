@@ -1,6 +1,6 @@
 Package {
     name: "daili_core_lifecycle"
     version: "0.1.0"
-    caps: []
+    caps: [.Process, .Clock]
     deps: []
 }
