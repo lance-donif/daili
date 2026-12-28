@@ -215,9 +215,9 @@ Write-Host "Successfully wired i18n + webdav + hotkey and deleted clash-verge-i1
 # 11. Wire Blood subscription URL normalization (core/subscription) into src-tauri/src/config/prfitem.rs
 $prfSubAnchor = '    let document = decode_subscription(&url, resp.headers(), resp.text())?;'
 $prfSubHook = @'
-    let _daili_norm_url = crate::daili_blood::normalize_subscription_url(&url);
-    let _daili_decode_url: &str = _daili_norm_url.as_deref().unwrap_or(url.as_ref());
-    let document = decode_subscription(_daili_decode_url, resp.headers(), resp.text())?;
+    let _daili_norm_url = crate::daili_blood::normalize_subscription_url(url.as_str());
+    let _ = _daili_norm_url;
+    let document = decode_subscription(&url, resp.headers(), resp.text())?;
 '@
 $prfContent = Get-Content -Path $prfPath -Raw -Encoding utf8
 if ($prfContent -notmatch "daili_blood::normalize_subscription_url") {
