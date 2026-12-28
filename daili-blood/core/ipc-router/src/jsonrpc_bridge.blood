@@ -2639,7 +2639,8 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
             .Ok { text } => text,
             _ => "".clone(),
         }
-        let archive = daili_backup.build_clash_backup_zip("settings.yaml", settings_yaml, profiles_json)
+        let archive = daili_backup.build_rpc_backup(settings_yaml, profiles_json)
+        if archive.is_empty() { return route_internal("backup archive creation failed") }
         let bytes_len = archive.len()
         match write_home_bytes(home.clone(), "backups/${name}", archive) {
             .Ok => {}
@@ -2697,7 +2698,8 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
             .Ok { text } => text,
             _ => "".clone(),
         }
-        let archive = daili_backup.build_clash_backup_zip("settings.yaml", settings_yaml, profiles_json)
+        let archive = daili_backup.build_rpc_backup(settings_yaml, profiles_json)
+        if archive.is_empty() { return route_internal("backup archive creation failed") }
         let resp = daili_webdav_backup.webdav_put_loopback(cfg.url, cfg.username, cfg.password, name.clone(), archive, opts) catch {
             e => return webdav_err_result(m, e),
         }
@@ -2742,7 +2744,7 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
         let data = daili_webdav_backup.webdav_get_loopback(cfg.url, cfg.username, cfg.password, name.clone(), opts) catch {
             e => return webdav_err_result(m, e),
         }
-        let .Some(pair) = daili_backup.read_settings_backup(data.view_of()) else {
+        let .Some(pair) = daili_backup.read_rpc_backup(data.view_of()) else {
             return route_internal("restore_webdav_backup: invalid backup archive")
         }
         let settings_text = pair.0
@@ -3094,11 +3096,11 @@ priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResul
     }
     if m == "open_devtools" {
         let _ = root
-        return route_ok("{\"native_ui\":true,\"inspector\":\"blood-scene-tree\",\"available\":true,\"note\":\"Pure Blood native UI has no WebView DevTools; use daili-desktop --check or ui_stage diagnostics\"}")
+        return route_ok("{\"native_ui\":true,\"inspector\":\"blood-scene-tree\",\"available\":false,\"note\":\"Pure Blood native UI has no WebView DevTools; use daili-desktop --check or ui_stage diagnostics\"}")
     }
     if m == "check_update" {
         let _ = root
-        return route_ok("{\"current_version\":\"0.1.0\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":true,\"release_url\":\"https://github.com/lance-donif/daili/releases\"}")
+        return route_ok("{\"current_version\":\"0.1.0\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":null,\"release_url\":\"https://github.com/lance-donif/daili/releases\"}")
     }
     if m == "open_web_url" {
         let url: str = match param_str(root, "url") {

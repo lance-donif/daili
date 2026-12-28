@@ -16,6 +16,7 @@ directory.  All HTTP calls use ProxyHandler({}) or an explicit proxy URL;
 child processes get proxy environment variables stripped (child copy only).
 No external network is used: every target is 127.0.0.1.
 """
+import http.client
 import http.server
 import json
 import os
@@ -28,6 +29,8 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+
+from xraymock import start_xray
 
 ROOT = Path(__file__).resolve().parents[2]
 PROXY_VARS = (
@@ -182,24 +185,7 @@ def kernel_checks(mihomo_bin, xray_bin, results):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         check("echo_server_ready", wait_port("127.0.0.1", echo_port), f"127.0.0.1:{echo_port}")
 
-        xray_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{
-                "tag": "socks-in", "listen": "127.0.0.1", "port": ports["xray_socks"],
-                "protocol": "socks", "settings": {"auth": "noauth", "udp": False},
-            }],
-            "outbounds": [{
-                "tag": "direct", "protocol": "freedom",
-                "settings": {"finalRules": [
-                    {"action": "allow", "ip": ["127.0.0.1/32"]}, {"action": "block"},
-                ]},
-            }],
-        }
-        xray_cfg_path = os.path.join(tmp, "xray.json")
-        with open(xray_cfg_path, "w") as f:
-            json.dump(xray_cfg, f)
-        xray_proc = subprocess.Popen([xray_bin, "run", "-c", xray_cfg_path],
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=kenv)
+        xray_proc = start_xray(xray_bin, ports["xray_socks"], kenv)
         procs.append(xray_proc)
         check("xray_server_ready", wait_port("127.0.0.1", ports["xray_socks"], proc=xray_proc),
               f"127.0.0.1:{ports['xray_socks']}")
@@ -262,13 +248,31 @@ rules:
             cur_mode = json.loads(r.read().decode()).get("mode")
         check("mihomo_mode_switch", cur_mode == "rule", f"mode={cur_mode}")
 
-        traffic = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{ports['mihomo_mixed']}"})
-        )
-        with traffic.open(f"http://127.0.0.1:{echo_port}/blood-mihomo-xray-check", timeout=5) as r:
-            data = json.loads(r.read().decode())
+        # Connect explicitly so the host's NO_PROXY cannot bypass either core.
+        def through_mihomo():
+            conn = http.client.HTTPConnection("127.0.0.1", ports["mihomo_mixed"], timeout=5)
+            try:
+                conn.request("GET", f"http://127.0.0.1:{echo_port}/blood-mihomo-xray-check",
+                             headers={"Connection": "close"})
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise OSError(f"Mihomo returned HTTP {response.status}")
+                return json.loads(response.read())
+            finally:
+                conn.close()
+
+        data = through_mihomo()
         check("traffic_mihomo_to_xray_to_echo",
               data.get("ok") is True and data.get("path") == "/blood-mihomo-xray-check", str(data))
+        # A successful echo with Xray stopped would be a direct-route false positive.
+        xray_proc.terminate()
+        xray_proc.wait(timeout=5)
+        try:
+            through_mihomo()
+        except (OSError, http.client.HTTPException):
+            check("xray_outage_blocks_echo", mihomo_proc.poll() is None, "Mihomo still running")
+        else:
+            check("xray_outage_blocks_echo", False, "echo bypassed Xray")
     except Exception as exc:
         record(results, "mihomo_xray_kernel_suite", "FAIL", f"{type(exc).__name__}: {exc}")
     finally:

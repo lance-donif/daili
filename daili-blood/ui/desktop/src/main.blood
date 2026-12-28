@@ -617,7 +617,7 @@ priv fn parse_u64_basic(raw: str) -> u64 {
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net } {
     let args = std.os.args()
     // Headless smoke check MUST run before any Win32 window/dialog invocation.
     if has_flag(args, "--check") {
@@ -628,10 +628,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
         return 0
     }
 
-    if args.len() >= 3 && args[0] == "--ipc-ping" {
+    if args.len() == 2 && args[0] == "--service" {
+        let code = host_service(args[1])
+        if code == 0 && args[1] != "status" { return host_service("status") }
+        return code
+    }
+    if args.len() == 3 && args[0] == "--window" {
+        let cfg = default_ipc_config(parse_u64_basic(args[1]), args[2])
+        return provide { ui.WindowHost } { run_live_panel(cfg) }
+    }
+    if args.len() == 2 && args[0] == "--open-web-url" {
+        return if open_web_url(args[1].clone()) { 0 } else { 1 }
+    }
+    if args.len() >= 3 && (args[0] == "--ipc-ping" || args[0] == "--action") {
         let port = parse_u64_basic(args[1])
         let token = args[2]
-        let outcome = call_daemon_rpc(port, token, "get_verge_config", "")
+        let outcome = if args[0] == "--action" {
+            if args.len() < 4 || args.len() > 5 { return 2 }
+            let value = if args.len() == 5 { args[4].clone() } else { "".clone() }
+            desktop_action(default_ipc_config(port, token), args[3].clone(), value)
+        } else {
+            call_daemon_rpc(port, token, "get_verge_config", "")
+        }
         match outcome {
             .Ok { id, result_json } => {
                 std.sys.Stdio.write_out("ok ipc id=$id result=$result_json\n") catch {

@@ -1,0 +1,283 @@
+namespace daili_desktop
+
+pub enum LiveMsg {
+    Select { method: str, value: str }
+    Search { change: ui.FieldChange }
+    Reply { body: str }
+    Refresh
+    Dismiss
+    Page { next: bool }
+    ConfirmClose
+}
+
+pub struct LivePanel {
+    page: str = "get_connections"
+    pending: str = ""
+    value: str = ""
+    query: ui.TextField = ui.TextField {}
+    body: str = ""
+    dialog: str = ""
+    offset: u64 = 0u64
+    confirming: bool = false
+    uploads: Vec<u64> = []
+    downloads: Vec<u64> = []
+}
+
+fn live_shell(_s: LivePanel, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) {
+    sh.window(ui.app.MAIN, "Daili", 1000.0, 720.0)
+}
+
+fn live_diagnostic(method: str, raw: str) -> str {
+    let doc = std.json.Doc.parse(raw.clone()) catch { _ => return raw.clone() }
+    let .Some(result) = doc.root().get("result") else { return raw.clone() }
+    if method == "check_update" {
+        let version = (result.get("current_version") ?? result).as_str() ?? "unknown"
+        if (result.get("remote_checked") ?? result).as_bool() is .Some(false) {
+            return "Installed version ${version}. Remote releases were not checked."
+        }
+    }
+    if method == "open_devtools" {
+        return (result.get("note") ?? result).as_str() ?? "Native inspector unavailable"
+    }
+    if method == "install_service" || method == "uninstall_service" {
+        let path = (result.get("unit_path") ?? result).as_str() ?? ""
+        return if method == "install_service" { "Wrote unit file: ${path}" } else { "Unit file absent: ${path}" }
+    }
+    result.encode()
+}
+
+fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
+    match move msg {
+        .Select { method, value } => {
+            if method == "close_all_connections" {
+                s.confirming = true
+                s.dialog = "Close all active connections?"
+                return
+            }
+            if method.starts_with("get_") {
+                s.page = method.clone()
+                s.offset = 0u64
+                s.body = ""
+            }
+            s.pending = method
+            s.value = value
+        }
+        .Search { change } => {
+            let _ = s.query.apply_change(change)
+            s.offset = 0u64
+        }
+        .Page { next } => {
+            if next { s.offset += 12u64 } else if s.offset >= 12u64 { s.offset -= 12u64 }
+        }
+        .ConfirmClose => {
+            if s.confirming {
+                s.confirming = false
+                s.dialog = ""
+                s.pending = "close_all_connections"
+            }
+        }
+        .Reply { body } => {
+            if s.pending == "get_traffic_sample" {
+                let parsed = std.json.Doc.parse(body.clone()) catch { _ => {
+                    s.body = body.clone()
+                    s.pending = ""
+                    return
+                } }
+                if parsed.root().get("result") is .Some(row) {
+                    if row.get("upload_total") is .Some(up) {
+                        s.uploads = traffic_series(s.uploads, up.as_u64() ?? 0u64)
+                    }
+                    if row.get("download_total") is .Some(down) {
+                        s.downloads = traffic_series(s.downloads, down.as_u64() ?? 0u64)
+                    }
+                }
+            }
+            if s.pending == s.page { s.body = body } else { s.dialog = live_diagnostic(s.pending.clone(), body) }
+            s.pending = ""
+        }
+        .Refresh => {
+            if s.pending == "" && s.dialog == "" { s.pending = s.page.clone() }
+            cmds.after(std.time.seconds(1), .Refresh)
+        }
+        .Dismiss => {
+            s.dialog = ""
+            s.confirming = false
+        }
+    }
+}
+
+fn live_button(mut v: ui.View<LiveMsg>, method: str, title: str, value: str) {
+    let key = if method == "change_clash_core" { value.clone() } else { method.clone() }
+    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .Select { method: method.clone(), value: value.clone() })
+}
+
+fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
+    let doc = std.json.Doc.parse(s.body.clone()) catch {
+        _ => {
+            v.text("error", s.body.clone(), ui.StyleId.none())
+            return
+        }
+    }
+    let .Some(result) = doc.root().get("result") else { return }
+    if result.get("providers") is .Some(providers) {
+        let iter = providers.fields()
+        let count = 0u64
+        while iter.next(providers.clone()) is .Some(entry) {
+            let name = entry.key_str()
+            if !name.lower().contains(s.query.value.lower()) { continue }
+            let row = entry.value
+            let behavior = (row.get("behavior") ?? row).as_str() ?? ""
+            let rules = (row.get("ruleCount") ?? row).as_u64() ?? 0u64
+            let updated = (row.get("updatedAt") ?? row).as_str() ?? ""
+            v.text("provider${count}", "${name}    ${behavior}    ${rules} rules    ${updated}", ui.StyleId.none())
+            count += 1u64
+        }
+        if count == 0u64 { v.text("none", "No matching rule providers", ui.StyleId.none()) }
+        return
+    }
+    let key = if s.page == "get_connections" { "connections" } else { "rules" }
+    let .Some(rows) = result.get(key) else {
+        v.text("detail", result.encode(), ui.StyleId.none())
+        return
+    }
+    let i = 0u64
+    let shown = 0u64
+    let matched = 0u64
+    let filter = s.query.value.lower()
+    while i < rows.len() {
+        let .Some(item) = rows.at(i) else { break }
+        i += 1u64
+        if filter != "" && !item.encode().lower().contains(filter.clone()) { continue }
+        matched += 1u64
+        if matched <= s.offset || shown >= 12u64 { continue }
+        shown += 1u64
+        v.row("record${i}", ui.Box { gap: 8.0 }) { mut v =>
+            if s.page == "get_connections" {
+                let .Some(node) = item.get("id") else { return }
+                let id = node.as_str() ?? ""
+                live_button(mut v, "close_connection", "Close", id.clone())
+                let meta = item.get("metadata") ?? item
+                let host = (meta.get("host") ?? meta).as_str() ?? ""
+                let ip = (meta.get("destinationIP") ?? meta).as_str() ?? ""
+                v.text("host", "${host}  ${ip}  ${id}", ui.StyleId.none())
+            } else {
+                let kind = (item.get("type") ?? item).as_str() ?? ""
+                let payload = (item.get("payload") ?? item).as_str() ?? ""
+                let proxy = (item.get("proxy") ?? item).as_str() ?? ""
+                v.text("rule", "${kind}   ${payload}   →   ${proxy}", ui.StyleId.none())
+            }
+        }
+    }
+    v.row("pages", ui.Box { gap: 8.0 }) { mut v =>
+        if s.offset > 0u64 {
+            ui.kit.button(mut v, "prev", "Previous", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Page { next: false })
+        }
+        v.text("count", "Showing ${shown} of ${matched}", ui.StyleId.none())
+        if matched > s.offset + shown {
+            ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Page { next: true })
+        }
+    }
+}
+
+fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
+    v.col("panel", ui.Box { gap: 12.0 }) { mut v =>
+        if s.dialog != "" {
+            v.text("message", s.dialog.clone(), ui.StyleId.none())
+            if s.confirming {
+                ui.kit.button(mut v, "confirm", "Close all", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ConfirmClose)
+            }
+            ui.kit.button(mut v, "dismiss", if s.confirming { "Cancel" } else { "OK" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Dismiss)
+        } else {
+            v.row("views", ui.Box { gap: 8.0 }) { mut v =>
+                live_button(mut v, "get_connections", "Connections", "")
+                live_button(mut v, "get_rules", "Rules", "")
+                live_button(mut v, "get_rule_providers", "Rule providers", "")
+                live_button(mut v, "get_traffic_sample", "Traffic", "")
+                live_button(mut v, "open_devtools", "Inspector", "")
+                live_button(mut v, "check_update", "Updates", "")
+            }
+            v.row("core", ui.Box { gap: 8.0 }) { mut v =>
+                live_button(mut v, "start_core", "Start", "")
+                live_button(mut v, "stop_core", "Stop", "")
+                live_button(mut v, "restart_core", "Restart", "")
+                live_button(mut v, "change_clash_core", "Mihomo", "mihomo")
+                live_button(mut v, "change_clash_core", "Verge", "verge-mihomo")
+                live_button(mut v, "change_clash_core", "Alpha", "verge-mihomo-alpha")
+                live_button(mut v, "install_service", "Write unit", "")
+                live_button(mut v, "uninstall_service", "Remove unit", "")
+            }
+            ui.kit.field(mut v, "query", "Search", s.query, .Dark, |move c| LiveMsg.Search { change: move c })
+            if s.page == "get_connections" { live_button(mut v, "close_all_connections", "Close all", "") }
+            if s.page == "get_traffic_sample" {
+                v.text("up", "Upload Δ bytes (log₈)  ${traffic_plot(s.uploads)}", ui.StyleId.none())
+                v.text("down", "Download Δ bytes (log₈)  ${traffic_plot(s.downloads)}", ui.StyleId.none())
+            }
+            live_rows(s, mut v)
+        }
+    }
+}
+
+fn run_live_panel(cfg: IpcClientConfig) -> u8 needs { std.sys.Net, ui.WindowHost } {
+    let runner = ui.app.Runner.open<ui.app.Main, LiveMsg>()
+    defer runner.close()
+    let state = LivePanel {}
+    let first = true
+    while runner.next(mut state, live_shell, live_draw, live_update) {
+        if runner.open_error_count() > 0u64 { return 2 }
+        if first {
+            first = false
+            let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Refresh, live_update)
+        }
+        if state.pending != "" {
+            let body = match desktop_action(cfg.clone(), state.pending.clone(), state.value.clone()) {
+                .Ok { result_json, .. } => result_json
+                .Err { err } => "RPC error: ${err}"
+            }
+            let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Reply { body: body }, live_update)
+        }
+    }
+    if runner.open_error_count() > 0u64 { 2 } else { 0 }
+}
+
+fn traffic_series(prev: Vec<u64>, total: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = if prev.len() > 30u64 { prev.len() - 30u64 } else { 0u64 }
+    if prev.len() > 0u64 && total < prev[prev.len() - 1u64] { i = prev.len() }
+    while i < prev.len() { out.push(prev[i])
+        i += 1u64 }
+    out.push(total)
+    out
+}
+
+fn traffic_plot(totals: Vec<u64>) -> str {
+    if totals.len() < 2u64 { return "Waiting for samples" }
+    let bars: Vec<str> = ["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let line = ""
+    let i = 1u64
+    while i < totals.len() {
+        let delta = totals[i] - totals[i - 1u64]
+        let level = 0u64
+        while delta > 0u64 && level < 8u64 { level += 1u64
+        delta /= 8u64 }
+        line = "${line}${bars[level]}"
+        i += 1u64
+    }
+    line
+}
+
+test "live traffic limits history and resets after core counters drop" {
+    let samples: Vec<u64> = []
+    let n = 0u64
+    while n < 40u64 { samples = traffic_series(samples, n)
+        n += 1u64 }
+    assert samples.len() == 31u64
+    assert traffic_plot([10u64, 10u64, 11u64, 19u64]) == "·▁▂"
+    assert traffic_series(samples, 1u64).len() == 1u64
+}
+
+
+test "desktop diagnostics preserve errors and report offline update status" {
+    assert live_diagnostic("check_update", "RPC error") == "RPC error"
+    let text = live_diagnostic("check_update", "{\"result\":{\"current_version\":\"0.1.0\",\"remote_checked\":false}}")
+    assert text.contains("0.1.0") && text.contains("not checked")
+}

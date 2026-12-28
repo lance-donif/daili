@@ -42,3 +42,43 @@ python3 tests/e2e-xray/run_e2e.py
 ```
 
 Covers 19/19 checks against `Xray-core v26.12.22`: server/client config validation, `allowInsecure: true` rejection, `DIRECT`/`PROXY`/`REJECT` routing, `HTTP`/`SOCKS5`/`VLESS TCP`/`VLESS TLS`/`Trojan TLS`/`VMess`/`Shadowsocks`, TLS `pinnedPeerCertSha256` pass/fail, invalid config rollback, timeout abort, DNS leak guard, UDP Echo, 24 concurrent VLESS TLS requests, and Xray kill/restart recovery.
+
+### Linux 托管模式实测
+
+使用 Blood 0.0.25 和支持 C23 的 Clang 19。官方 ui、ui.app 和 ui.desktop 仍处于 pre-alpha。Linux 窗口需要在编译时提供 Wayland、XCB、xkbcommon、字体开发头文件和 wgpu-native v29，并在运行时提供图形会话与 Vulkan 驱动。无显示环境可使用 --check。
+
+下面的测试会关闭连接、修改内核运行状态并操作应用数据目录，只应对隔离的 Mihomo 实例执行。在仓库根目录运行，确保测试端口空闲，先退出其他使用同一配置的内核。
+
+```sh
+export HOME="$(mktemp -d)" DAILI_HOME="$(mktemp -d)"
+export DAILI_CONTROLLER_PORT=19091 DAILI_E2E_MIXED_PORT=17890
+mkdir -p "$HOME/core"
+printf '%s\n' 'external-controller: 127.0.0.1:19091' 'mixed-port: 17890' 'rules:' '  - MATCH,DIRECT' >"$HOME/core/config.yaml"
+/tmp/daili-cli-linux ipc-serve --port 19198 --token e2e-write-tok \
+  --mihomo /tmp/mihomo-bin/mihomo --config "$HOME/core/config.yaml" &
+server=$!
+curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:19091/version
+python3 scripts/ui_e2e_harness.py --target blood --rpc-endpoint tcp://127.0.0.1:19198 \
+  --rpc-token e2e-write-tok --allow-write --report-json "$HOME/report.json"
+wait "$server"
+```
+
+DAILI_CONTROLLER_PORT 优先。未设置时读取 --config 顶层 external-controller，仅接受 127.0.0.1 和有效端口。DAILI_E2E_MIXED_PORT 只供单连接关闭测试建立本地 CONNECT 隧道使用。未指定时该用例跳过。生命周期测试停止后恢复内核，轮询 get_connections 直至可用。
+
+桌面交互需要给 ipc-serve 额外传入 --clients N 允许 N 次顺序连接，默认 1。每次刷新或按钮操作占用一次连接。另一个终端执行 daili-desktop --window PORT TOKEN 打开实验窗口，或执行 daili-desktop --action PORT TOKEN get_rules 查询一次。流量图以相邻样本的累计字节差绘制，使用八进对数刻度。浏览器入口为 daili-desktop --open-web-url URL。
+
+服务按钮在应用数据目录生成或移除 systemd 单元、launchd plist 或 Windows SCM 配置文件。installed 为 null 表示没有验证操作系统注册状态。Windows 仍需要服务宿主。开发工具和更新仅显示本地信息。Windows 的 invoke_uwp_tool 只查询豁免列表。独立桥接不具备这些宿主权限。
+
+桌面 --service status、--service start、--service stop 面向已注册的 daili-core 服务。Linux 使用 systemctl --user，macOS 使用 launchctl 和 io.daili.core，Windows 使用 sc.exe。启动或停止命令成功后会重新查询，实际状态以管理器输出为准。
+
+### 切换托管内核
+
+启动 ipc-serve 时通过 --mihomo 指定首选二进制，另可设置 DAILI_MIHOMO_BIN、DAILI_VERGE_MIHOMO_BIN、DAILI_VERGE_MIHOMO_ALPHA_BIN。使用可信绝对路径，文件名分别为 mihomo、verge-mihomo、verge-mihomo-alpha，Windows 可带 .exe。RPC 仅接受名称。切换沿用当前配置，检查控制器就绪。候选启动失败时尝试恢复原进程并返回错误。Xray 使用不同配置格式，不接受此切换操作。
+
+Linux 运行 tests/test_managed_switch.py 时，DAILI_CLI_BIN 指向编译后的 CLI，DAILI_TEST_MIHOMO 和 DAILI_TEST_MIHOMO_ALT 分别指向两个不同版本的 Mihomo。测试隔离主目录和控制端口，核对版本往返、路径拒绝及启动失败恢复。
+
+### 真实 Xray 回环测试
+
+在仓库根目录设置 DAILI_E2E_XRAY_BIN、DAILI_E2E_MIHOMO_BIN、DAILI_CLI_BIN 指向 Xray-core、Mihomo 和编译的 Blood CLI。运行 python3 tests/e2e-xray/run_e2e.py 和 python3 tests/e2e-mihomo-xray/run_test.py。后者会启动真实 Xray SOCKS 进程，在 Mihomo 仍运行时停止 Xray 并验证请求失败，防止 NO_PROXY 绕过代理产生假绿。
+
+也可以运行 python3 tests/e2e-mihomo-xray/xraymock.py --xray /tmp/xray/xray。此测试启动器把配置经标准输入交给 Xray，仅允许回环目标。标准输出提供通过 SOCKS5 握手后的临时端口和进程号，Ctrl+C 关闭。脚本不包含内核二进制。

@@ -12,7 +12,7 @@ Covered contracts (all loopback / local only, no external network):
       - newline-delimited JSON-RPC 2.0 over 127.0.0.1:<port> (token attached
         as a top-level "token" field on every request)
       - daili.ping -> "pong"
-      - daili.routes.count -> integer 54
+      - daili.routes.count -> current inventory count
       - get_verge_config -> structured object (not a bare `true` stub)
       - unknown method -> error.code == -32601
       - known-but-unimplemented route -> error or structured data, never bare `true`
@@ -517,12 +517,14 @@ class IpcServeTests(unittest.TestCase):
         self.assertNotIn("error", resp, f"daili.ping returned error: {resp!r}")
         self.assertEqual(resp.get("result"), "pong", f"unexpected daili.ping result: {resp!r}")
 
-    def test_routes_count_is_54(self):
+    def test_routes_count_matches_inventory(self):
         resp = self._rpc("daili.routes.count")
         self.assertNotIn("error", resp, f"daili.routes.count returned error: {resp!r}")
         result = resp.get("result")
         self.assertIs(type(result), int, f"daili.routes.count must be an integer, got {result!r}")
-        self.assertEqual(result, 54, f"daili.routes.count expected 54, got {result!r}")
+        inventory = Path(__file__).resolve().parents[1] / "scripts" / "ui_feature_inventory.json"
+        expected = len(json.loads(inventory.read_text(encoding="utf-8"))["ipc_routes"])
+        self.assertEqual(result, expected)
 
     def test_unknown_method_returns_32601(self):
         resp = self._rpc("daili.definitely.unknown.method")

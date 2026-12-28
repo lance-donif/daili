@@ -21,6 +21,7 @@ is used: all targets are 127.0.0.1.
 """
 import concurrent.futures
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -317,11 +318,16 @@ def http_get_direct(url, timeout=3.0):
 
 
 def http_get_via_proxy(proxy_port, target_url, timeout=4.0):
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{proxy_port}"})
-    )
-    with opener.open(target_url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    # Explicit absolute-form HTTP requests cannot be rerouted by NO_PROXY.
+    conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=timeout)
+    try:
+        conn.request("GET", target_url, headers={"Connection": "close"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise OSError(f"Xray returned HTTP {resp.status}")
+        return json.loads(resp.read())
+    finally:
+        conn.close()
 
 
 def socks5_http_get(socks_port, target_host, target_port, path, timeout=4.0):

@@ -1,0 +1,109 @@
+namespace daili_desktop
+
+pub fn browser_url_allowed(url: str, windows: bool) -> bool {
+    let start: u64 = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7u64 } else { return false }
+    if url.len() <= start || url.len() > 4096u64 { return false }
+    let i = start
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 92u8 { return false }
+        if i == start && !(b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 91u8) { return false }
+        if windows && (b == 37u8 || b == 33u8 || b == 38u8 || b == 124u8 || b == 60u8 || b == 62u8 || b == 94u8 || b == 40u8 || b == 41u8) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn open_web_url(url: str) -> bool needs { std.sys.Process } {
+    let win = std.os.target() is .Windows
+    if !browser_url_allowed(url.clone(), win) { return false }
+    let cmd = std.sys.command(if win { "cmd.exe" } else if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" })
+    if win {
+        std.sys.arg(mut cmd, "/d")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+    }
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    out.status is .Code { code: 0 }
+}
+
+test "host browser rejects missing hosts and command expansion" {
+    assert browser_url_allowed("https://example.org/docs", true)
+    assert browser_url_allowed("http://127.0.0.1/?x=1&y=2", false)
+    assert !browser_url_allowed("file:///tmp/a", false)
+    assert !browser_url_allowed("https:///tmp/a", false)
+    assert !browser_url_allowed("https://a/%PATH%", true)
+    assert !browser_url_allowed("https://a/\n", false)
+}
+
+// Single-shot actions use the same RPC helpers as the desktop shell.
+pub fn desktop_action(cfg: IpcClientConfig, action: str, value: str) -> IpcCallOutcome needs { std.sys.Net } {
+    let ids = new_rpc_id_counter(1u64)
+    if action == "get_connections" { return rpc_get_connections(cfg, mut ids) }
+    if action == "close_connection" { return rpc_close_connection(cfg, mut ids, value) }
+    if action == "close_all_connections" { return rpc_close_all_connections(cfg, mut ids) }
+    if action == "get_rules" { return rpc_get_rules(cfg, mut ids) }
+    if action == "get_rule_providers" { return rpc_get_rule_providers(cfg, mut ids) }
+    if action == "get_traffic_sample" { return rpc_get_traffic_sample(cfg, mut ids) }
+    if action == "start_core" { return rpc_start_core(cfg, mut ids) }
+    if action == "stop_core" { return rpc_stop_core(cfg, mut ids) }
+    if action == "restart_core" { return rpc_restart_core(cfg, mut ids) }
+    if action == "change_clash_core" { return rpc_change_clash_core(cfg, mut ids, value) }
+    if action == "install_service" || action == "uninstall_service" || action == "open_devtools" || action == "check_update" {
+        return ipc_call(cfg, next_rpc_id(mut ids), action, "{}")
+    }
+    .Err { err: .RpcFailed { code: -32601i64, message: "unknown desktop action" } }
+}
+
+// Only target the application's own service. Installation and authorization
+// remain separate from a user's explicit request to change the running state.
+pub fn service_action_allowed(action: str) -> bool {
+    action == "status" || action == "start" || action == "stop"
+}
+
+pub fn host_service(action: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if !service_action_allowed(action.clone()) { return 2 }
+    let win = std.os.target() is .Windows
+    let mac = std.os.target() is .MacOs
+    let program = if win { "sc.exe" } else if mac { "/bin/launchctl" } else { "/usr/bin/systemctl" }
+    let cmd = std.sys.command(program)
+    if win {
+        std.sys.arg(mut cmd, if action == "status" { "query" } else { action.clone() })
+        std.sys.arg(mut cmd, "daili-core")
+    } else if mac {
+        std.sys.arg(mut cmd, if action == "status" { "list" } else { action.clone() })
+        std.sys.arg(mut cmd, "io.daili.core")
+    } else {
+        std.sys.arg(mut cmd, "--user")
+        std.sys.arg(mut cmd, "--no-pager")
+        if action == "status" {
+            std.sys.arg(mut cmd, "show")
+            std.sys.arg(mut cmd, "--property=LoadState,ActiveState,SubState,UnitFileState")
+        } else {
+            std.sys.arg(mut cmd, action.clone())
+        }
+        std.sys.arg(mut cmd, "daili-core.service")
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let output = std.sys.Process.run_status(cmd) catch {
+        _ => {
+            std.sys.Stdio.eprintln("service manager unavailable")
+            return 1
+        }
+    }
+    if output.stdout != "" { std.sys.Stdio.write_out(output.stdout) catch { _ => return 1 } }
+    if output.stderr != "" { std.sys.Stdio.eprintln(output.stderr) }
+    if !(output.status is .Code { code: 0 }) { return 1 }
+    0
+}
+
+test "host service actions exclude manager options and other units" {
+    assert service_action_allowed("status")
+    assert service_action_allowed("start")
+    assert service_action_allowed("stop")
+    assert !service_action_allowed("--system")
+    assert !service_action_allowed("stop ssh")
+}

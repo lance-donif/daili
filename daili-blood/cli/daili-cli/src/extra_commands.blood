@@ -1,7 +1,7 @@
 namespace daili_cli_extra
 
 // Networked / scripted CLI commands layered on the pure core packages:
-//   ipc-serve [--port N] [--token T]      loopback JSON-RPC server (127.0.0.1, ephemeral port)
+//   ipc-serve [--clients N] [--port N] [--token T]      loopback JSON-RPC server (127.0.0.1, ephemeral port)
 //   ipc-call <port> <token> <method> [params_json]
 //   sub-fetch <url> <out.yaml>            real loopback HTTP subscription fetch + parse
 //   profile-build <profile.yaml> <script.js|-> <out.yaml>
@@ -161,9 +161,76 @@ fn send_frame_checked(conn: std.os.Fd, payload: str, label: str) -> bool needs {
     true
 }
 
-fn load_ipc_controller_port() -> u16 needs { std.sys.Env } {
+fn yaml_controller_port(text: str) -> u16 {
+    let cfg = daili_config_render.parse_yaml_value(text) catch { _ => return 0u16 }
+    let .Some(.Str { value }) = daili_config_render.config_map_get(cfg, "external-controller") else { return 0u16 }
+    if !value.starts_with("127.0.0.1:") { return 0u16 }
+    let .Some(port) = parse_u64_arg(value[10..value.len()].clone()) else { return 0u16 }
+    daili_proxy_ipc.validate_port(port, false) catch { _ => 0u16 }
+}
+
+test "managed controller fallback reads only loopback YAML at top level" {
+    assert yaml_controller_port("external-controller: '127.0.0.1:19091'\n") == 19091u16
+    assert yaml_controller_port("external-controller: 127.0.0.1:65536\n") == 0u16
+    assert yaml_controller_port("external-controller: 0.0.0.0:8080\n") == 0u16
+    assert yaml_controller_port("other:\n  external-controller: 127.0.0.1:8080\n") == 0u16
+}
+
+fn service_path_safe(path: str, manager: str) -> bool {
+    if path.is_empty() || path.contains("\"") { return false }
+    if manager != "windows-scm" && !path.starts_with("/") { return false }
+    if manager == "systemd-user" && (path.contains("%") || path.contains("$") || path.contains("\\")) { return false }
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) < 32u8 || path.byte(i) == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn plist_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn service_manifest(manager: str, binary: str, config: str) -> Option<str> {
+    if !service_path_safe(binary.clone(), manager.clone()) || !service_path_safe(config.clone(), manager.clone()) { return .None }
+    if manager == "launchd" {
+        return .Some("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>io.daili.core</string><key>ProgramArguments</key><array><string>${plist_text(binary)}</string><string>-f</string><string>${plist_text(config)}</string></array><key>KeepAlive</key><false/></dict></plist>\n")
+    }
+    if manager == "windows-scm" {
+        return .Some("{\"service_name\":\"daili-core\",\"start_type\":\"demand\",\"executable\":${json_escape(binary)},\"arguments\":[\"-f\",${json_escape(config)}],\"requires_service_host\":true}")
+    }
+    if manager != "systemd-user" { return .None }
+    let executable = if binary.contains(" ") { "\"${binary}\"" } else { binary.clone() }
+    .Some("[Unit]\nDescription=Daili Pure-Blood Proxy Core\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=${executable} -f \"${config}\"\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n")
+}
+
+test "host service manifests quote paths and reject injected unit directives" {
+    let systemd = service_manifest("systemd-user", "/opt/my dir/mihomo", "/tmp/a b.yaml") ?? ""
+    assert systemd.contains("ExecStart=\"/opt/my dir/mihomo\" -f \"/tmp/a b.yaml\"")
+    assert service_manifest("systemd-user", "/bin/mihomo", "/tmp/a\nExecStart=x") is .None
+    assert service_manifest("systemd-user", "/bin/mihomo", "/tmp/%i") is .None
+    let plist = service_manifest("launchd", "/bin/mihomo", "/a&b/<x>") ?? ""
+    assert plist.contains("/a&amp;b/&lt;x&gt;")
+    let win = service_manifest("windows-scm", "C:\\app\\mihomo.exe", "C:\\a b.yaml") ?? ""
+    assert win.contains("C:\\\\a b.yaml")
+}
+
+fn load_ipc_controller_port(config_path: str) -> u16 needs { std.sys.Env, std.sys.Fs } {
     let .Some(raw) = std.sys.Env.var("DAILI_CONTROLLER_PORT") else {
-        return 0u16
+        if config_path.is_empty() { return 0u16 }
+        let .Some(text) = daili_runtime.read_text(config_path, 16777216u64) else { return 0u16 }
+        return yaml_controller_port(text)
     }
     let .Some(port_u) = parse_u64_arg(raw) else {
         return 0u16
@@ -176,12 +243,19 @@ fn load_ipc_controller_port() -> u16 needs { std.sys.Env } {
 pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let port_req: u64 = 0u64
     let token = ""
+    let clients = 1u64
     let mihomo_flag = ""
     let config_flag = ""
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--port" && i + 1 < args.len() {
+        if a == "--clients" && i + 1 < args.len() {
+            clients = parse_u64_arg(args[i + 1].clone()) ?? 0u64
+            if clients == 0u64 || clients > 1000000u64 {
+                return cli_err("ipc-serve: invalid --clients count", 2)
+            }
+            i += 2
+        } else if a == "--port" && i + 1 < args.len() {
             let .Some(p) = parse_u64_arg(args[i + 1].clone()) else {
                 return cli_err("ipc-serve: invalid --port value", 2)
             }
@@ -212,7 +286,7 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
             config_flag = a[9..a.len()].clone()
             i += 1
         } else {
-            return cli_err("usage: daili-cli ipc-serve [--port N] [--token T] [--mihomo BIN] [--config YAML]", 2)
+            return cli_err("usage: daili-cli ipc-serve [--clients N] [--port N] [--token T] [--mihomo BIN] [--config YAML]", 2)
         }
     }
     let port_u16 = daili_proxy_ipc.validate_port(port_req, true) catch {
@@ -233,11 +307,11 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
         daili_proxy_ipc.LoopbackIpcError.EmptyResponse => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.EmptyResponse)}", 2),
         daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 2),
     }
-    let ctrl_port = load_ipc_controller_port()
     let ctrl_secret = std.sys.Env.var("DAILI_CONTROLLER_SECRET") ?? ""
     let mihomo_bin = if !mihomo_flag.is_empty() { mihomo_flag } else { std.sys.Env.var("DAILI_MIHOMO_BIN") ?? "" }
     let config_path = if !config_flag.is_empty() { config_flag } else { std.sys.Env.var("DAILI_CONFIG_PATH") ?? "" }
     let home = daili_runtime.home()
+    let ctrl_port = load_ipc_controller_port(config_path.clone())
     let svc_port: u16 = if ctrl_port > 0u16 { ctrl_port } else { 9090u16 }
     let svc = daili_runtime.default_runtime_services(home.clone(), mihomo_bin.clone(), svc_port, ctrl_secret.clone())
     let init_reply = daili_runtime.init_runtime_services(mut svc)
@@ -298,94 +372,34 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
             return cli_err("ipc-serve: stdout closed", 1)
         },
     }
-    // Serve exactly one client connection; exits when the client closes its side.
-    let conn = daili_proxy_ipc.accept_once(listener) catch {
-        daili_proxy_ipc.LoopbackIpcError.AcceptFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: accept failed", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.ParseError => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ParseError)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.InvalidRequest => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidRequest)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.Unauthorized => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Unauthorized)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.NonLoopbackHost => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.NonLoopbackHost)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.InvalidPort => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidPort)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.FrameTooLarge => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.FrameTooLarge)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.InvalidUtf8 => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.InvalidUtf8)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.Timeout => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.Timeout)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.BindFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.BindFailed)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.LocalPortFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.LocalPortFailed)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.ConnectFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.ConnectFailed)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.SendFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.SendFailed)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.RecvFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.RecvFailed)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.EmptyResponse => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.EmptyResponse)}", 1)
-        },
-        daili_proxy_ipc.LoopbackIpcError.TokenGenerationFailed => {
-            daili_proxy_ipc.close_listener(move listener)
-            return cli_err("ipc-serve: ${daili_proxy_ipc.error_message(.TokenGenerationFailed)}", 1)
-        },
-    }
-    daili_proxy_ipc.close_listener(move listener)
-    defer { std.sys.Net.close_quiet(conn) }
-    let frame_state = daili_proxy_ipc.new_frame_state(cfg.max_line_bytes)
-    let open = true
-    while open {
-        match daili_proxy_ipc.recv_next_frame(conn, mut frame_state, cfg.clone()) {
-            daili_proxy_ipc.FrameOutcome.Line { text } => {
-                if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone(), mut svc, mut spawned_core, config_path.clone()) {
-                    return cli_err("ipc-serve: write failed", 1)
+    // Desktop actions reconnect between calls. Preserve one client by default.
+    defer { daili_proxy_ipc.close_listener(move listener) }
+    while clients > 0u64 {
+        clients -= 1u64
+        let conn = daili_proxy_ipc.accept_once(listener) catch {
+            _ => return cli_err("ipc-serve: accept failed", 1)
+        }
+        defer { std.sys.Net.close_quiet(conn) }
+        let frame_state = daili_proxy_ipc.new_frame_state(cfg.max_line_bytes)
+        let open = true
+        while open {
+            match daili_proxy_ipc.recv_next_frame(conn, mut frame_state, cfg.clone()) {
+                daili_proxy_ipc.FrameOutcome.Line { text } => {
+                    if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone(), mut svc, mut spawned_core, config_path.clone(), mihomo_bin.clone()) {
+                        return cli_err("ipc-serve: write failed", 1)
+                    }
                 }
-            }
-            daili_proxy_ipc.FrameOutcome.NeedMore => {
-                open = false
-            }
-            daili_proxy_ipc.FrameOutcome.Error { info } => {
-                let err_wire = daili_proxy_ipc.format_error_jsonrpc("null", info.clone())
-                let sent = send_frame_checked(conn, err_wire, "ipc-serve")
-                if !sent {
-                    return cli_err("ipc-serve: ${info.message} (write failed)", 1)
+                daili_proxy_ipc.FrameOutcome.NeedMore => {
+                    open = false
                 }
-                return cli_err("ipc-serve: ${info.message}", 1)
+                daili_proxy_ipc.FrameOutcome.Error { info } => {
+                    let err_wire = daili_proxy_ipc.format_error_jsonrpc("null", info.clone())
+                    let sent = send_frame_checked(conn, err_wire, "ipc-serve")
+                    if !sent {
+                        return cli_err("ipc-serve: ${info.message} (write failed)", 1)
+                    }
+                    return cli_err("ipc-serve: ${info.message}", 1)
+                }
             }
         }
     }
@@ -400,13 +414,73 @@ fn core_jsonrpc_err(id_json: str, code: i64, msg: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${json_escape(msg)}}}"
 }
 
+fn matches_mihomo(path: str, name: str) -> bool {
+    if name != "mihomo" && name != "verge-mihomo" && name != "verge-mihomo-alpha" { return false }
+    if !daili_core_lifecycle.is_allowed_binary_path(path.clone()) { return false }
+    let base = daili_core_lifecycle.basename_of(path.clone())
+    base == name || base == "${name}.exe"
+}
+
+test "managed switch rejects caller paths and incompatible core formats" {
+    assert matches_mihomo("/opt/verge-mihomo", "verge-mihomo")
+    assert matches_mihomo("mihomo.exe", "mihomo")
+    assert !matches_mihomo("/opt/../mihomo", "mihomo")
+    assert !matches_mihomo("xray", "xray")
+    assert !matches_mihomo("/opt/mihomo", "/opt/mihomo")
+}
+
+fn start_checked_core(mut svc: daili_runtime.RuntimeServices, config: str) -> Option<std.sys.IoChild> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let child = daili_runtime.start_core_sidecar(mut svc, config) catch { _ => return .None }
+    let attempts = 0u64
+    while attempts < 30u64 {
+        std.sys.Clock.sleep(std.time.millis(50))
+        if daili_runtime.probe_core_health(mut svc, 3u64).ok { return .Some(child) }
+        attempts += 1u64
+    }
+    let _ = daili_runtime.stop_core_sidecar(mut svc, move child)
+    .None
+}
+
 fn handle_managed_core_rpc(
     meta: RequestMeta,
     mut svc: daili_runtime.RuntimeServices,
     mut spawned_core: Option<std.sys.IoChild>,
     config_path: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    primary: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let m = meta.method.clone()
+    // Authenticated transport diagnostics, separate from the UI route list.
+    if m == "daili.ping" {
+        return .Some(core_jsonrpc_ok(meta.id_json, "\"pong\""))
+    }
+    if m == "daili.routes.count" {
+        return .Some(core_jsonrpc_ok(meta.id_json, "${daili_ipc_router.all_core_routes().len()}"))
+    }
+    if m == "invoke_uwp_tool" {
+        if !(std.os.target() is .Windows) {
+            return .Some(core_jsonrpc_err(meta.id_json, -32003i64, "unsupported_os: CheckNetIsolation requires Windows"))
+        }
+        let .Some(root_dir) = std.sys.Env.var("SystemRoot") else {
+            return .Some(core_jsonrpc_err(meta.id_json, -32003i64, "SystemRoot unavailable"))
+        }
+        // Read-only enumeration. No caller-supplied command or exemption changes.
+        let cmd = std.sys.command("${root_dir}\\System32\\CheckNetIsolation.exe")
+        std.sys.arg(mut cmd, "LoopbackExempt")
+        std.sys.arg(mut cmd, "-s")
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let result = std.sys.Process.run_status(cmd) catch {
+            _ => return .Some(core_jsonrpc_err(meta.id_json, -32003i64, "CheckNetIsolation launch failed")),
+        }
+        if !(result.status is .Code { code: 0 }) {
+            return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "CheckNetIsolation query failed"))
+        }
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"read_only\":true,\"output\":${json_escape(result.stdout)}}"))
+    }
+    let manager = if std.os.target() is .MacOs { "launchd" } else if std.os.target() is .Windows { "windows-scm" } else { "systemd-user" }
+    let dir = if manager == "systemd-user" { "systemd" } else { manager.clone() }
+    let artifact = if manager == "launchd" { "io.daili.core.plist" } else if manager == "windows-scm" { "daili-core.json" } else { "daili-core.service" }
+    let unit_dir = "${svc.data_dir}/${dir}"
+    let unit_path = "${unit_dir}/${artifact}"
     if m == "install_service" {
         if svc.core_binary_path.trim().is_empty() || config_path.trim().is_empty() {
             return .None
@@ -414,24 +488,25 @@ fn handle_managed_core_rpc(
         if !daili_core_lifecycle.is_allowed_binary_path(svc.core_binary_path.clone()) {
             return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "install_service: disallowed core binary"))
         }
-        let systemd_dir = "${svc.data_dir}/systemd"
-        let _ = std.sys.Fs.make_dir_all(systemd_dir.clone()) catch { _ => {} }
-        let unit_path = "${systemd_dir}/daili-core.service"
-        let unit_body = "[Unit]\nDescription=Daili Pure-Blood Proxy Core\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=${svc.core_binary_path} -f ${config_path}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
-        std.sys.Fs.write(unit_path.clone(), std.bytes.of_str(unit_body)) catch {
-            _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "install_service: failed to write systemd unit")),
+        let .Some(unit_body) = service_manifest(manager.clone(), svc.core_binary_path.clone(), config_path.clone()) else {
+            return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "invalid service paths"))
         }
-        return .Some(core_jsonrpc_ok(meta.id_json, "{\"installed\":true,\"service_name\":\"daili-core.service\",\"manager\":\"systemd-user\",\"unit_path\":${json_escape(unit_path)}}"))
+        std.sys.Fs.make_dir_all(unit_dir) catch {
+            _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "cannot create manifest directory")),
+        }
+        std.sys.Fs.write(unit_path.clone(), std.bytes.of_str(unit_body)) catch {
+            _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "install_service: failed to write service manifest")),
+        }
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"manifest_written\":true,\"installed\":null,\"service_name\":${json_escape(artifact)},\"manager\":${json_escape(manager)},\"unit_path\":${json_escape(unit_path)}}"))
     }
     if m == "uninstall_service" {
-        let unit_path = "${svc.data_dir}/systemd/daili-core.service"
         let existed = std.sys.Fs.exists(unit_path.clone()) catch { _ => false }
         if existed {
             std.sys.Fs.remove_tree(unit_path.clone()) catch {
-                _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "uninstall_service: failed to remove systemd unit")),
+                _ => return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "uninstall_service: failed to remove service manifest")),
             }
         }
-        return .Some(core_jsonrpc_ok(meta.id_json, "{\"installed\":false,\"removed\":${if existed { "true" } else { "false" }},\"service_name\":\"daili-core.service\",\"unit_path\":${json_escape(unit_path)}}"))
+        return .Some(core_jsonrpc_ok(meta.id_json, "{\"installed\":null,\"removed\":${if existed { "true" } else { "false" }},\"service_name\":${json_escape(artifact)},\"unit_path\":${json_escape(unit_path)}}"))
     }
     if m != "start_core" && m != "stop_core" && m != "restart_core" && m != "change_clash_core" {
         return .None
@@ -528,7 +603,56 @@ fn handle_managed_core_rpc(
         if !daili_core_lifecycle.is_allowed_binary(target.clone()) {
             return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "disallowed core binary: ${target}"))
         }
-        return .Some(core_jsonrpc_ok(meta.id_json, "{\"core\":${json_escape(target)},\"active_binary\":${json_escape(svc.core_binary_path.clone())},\"allowed\":true}"))
+        // Only the operator can specify executable paths. Never use RPC input as a path.
+        let path = if matches_mihomo(primary.clone(), target.clone()) {
+            primary.clone()
+        } else if target == "verge-mihomo" {
+            std.sys.Env.var("DAILI_VERGE_MIHOMO_BIN") ?? ""
+        } else if target == "verge-mihomo-alpha" {
+            std.sys.Env.var("DAILI_VERGE_MIHOMO_ALPHA_BIN") ?? ""
+        } else if target == "mihomo" {
+            std.sys.Env.var("DAILI_MIHOMO_BIN") ?? ""
+        } else { "".clone() }
+        if !matches_mihomo(path.clone(), target.clone()) || !(std.sys.Fs.exists(path.clone()) catch { _ => false }) {
+            return .Some(core_jsonrpc_err(meta.id_json, -32003i64, "requested Mihomo variant not configured"))
+        }
+        let previous = svc.core_binary_path.clone()
+        let prev = move spawned_core
+        let running = false
+        match prev {
+            .Some(ch) => {
+                if path == previous {
+                    let ready = daili_runtime.probe_core_health(mut svc, 3u64).ok
+                    // Reuse a healthy process when reselecting the current variant.
+                    if ready {
+                        spawned_core = .Some(ch)
+                        return .Some(core_jsonrpc_ok(meta.id_json, "{\"core\":${json_escape(target)},\"active_binary\":${json_escape(path)},\"changed\":false,\"running\":true}"))
+                    }
+                }
+                running = true
+                let _ = daili_runtime.stop_core_sidecar(mut svc, move ch)
+            }
+            .None => {}
+        }
+        svc.core_binary_path = path.clone()
+        svc.core_state = daili_core_lifecycle.initial_state(target.clone())
+        let next = start_checked_core(mut svc, config_path.clone())
+        match next {
+            .Some(child) => {
+                spawned_core = .Some(child)
+                return .Some(core_jsonrpc_ok(meta.id_json, "{\"core\":${json_escape(target)},\"active_binary\":${json_escape(path)},\"changed\":true,\"running\":true}"))
+            }
+            .None => {
+                svc.core_binary_path = previous.clone()
+                svc.core_state = daili_core_lifecycle.initial_state(daili_core_lifecycle.basename_of(previous))
+                if running {
+                    spawned_core = start_checked_core(mut svc, config_path)
+                } else {
+                    spawned_core = .None
+                }
+                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "core switch failed; previous selection restored"))
+            }
+        }
     }
     .None
 }
@@ -543,7 +667,8 @@ fn send_response(
     mut svc: daili_runtime.RuntimeServices,
     mut spawned_core: Option<std.sys.IoChild>,
     config_path: str,
-) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    primary: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return true
@@ -568,7 +693,7 @@ fn send_response(
         }
         .None => {},
     }
-    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path) {
+    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path, primary) {
         .Some(resp) => return send_frame_checked(conn, resp, "ipc-serve"),
         .None => {},
     }

@@ -143,3 +143,46 @@ pub fn read_settings_backup(bytes: [u8]) -> Option<(str, str)> {
     let config = std.text.from_utf8(profile) catch { _ => return .None }
     .Some((text, config))
 }
+
+// The RPC store contains profiles.json. The CLI store's profile.yaml has a
+// different schema, so never restore a CLI profile over the JSON index.
+pub fn build_rpc_backup(settings: str, profiles: str) -> Vec<u8> {
+    pack_zip_deflated([
+        ZipFileEntry { path: "settings.yaml", content: settings.clone() },
+        ZipFileEntry { path: "profiles.json", content: profiles.clone() },
+    ]) catch { _ => [] }
+}
+
+pub fn read_rpc_backup(bytes: [u8]) -> Option<(str, str)> {
+    let opts = zip.Options { max_entries: 3, max_archive_bytes: 17825792,
+        max_entry_bytes: 16777216, max_inflated_bytes: 17825792, max_inflate_bytes: 17825792 }
+    let z = zip.Archive.from_bytes_with(bytes, opts) catch { _ => return .None }
+    let count = z.entries().len()
+    if count != 2 && count != 3 { return .None }
+    let settings = z.bytes("settings.yaml", opts) catch { _ => return .None }
+    if settings.len() > 65536u64 { return .None }
+    // Older RPC writers stored JSON under profiles.yaml plus a verge.yaml stub.
+    if count == 3 {
+        let _ = z.bytes("verge.yaml", opts) catch { _ => return .None }
+    }
+    let name = if count == 3 { "profiles.yaml" } else { "profiles.json" }
+    let data = z.bytes(name, opts) catch { _ => return .None }
+    let text = std.text.from_utf8(settings) catch { _ => return .None }
+    let profiles = std.text.from_utf8(data) catch { _ => return .None }
+    if profiles != "" {
+        let doc = std.json.Doc.parse(profiles.clone()) catch { _ => return .None }
+        if !doc.root().is_array() && !doc.root().is_object() { return .None }
+    }
+    .Some((text, profiles))
+}
+
+test "RPC archive reader accepts current and legacy JSON stores only" {
+    let archive = build_rpc_backup("mode: rule", "[]")
+    let .Some(pair) = read_rpc_backup(archive.view_of()) else { assert false
+        return }
+    assert pair.0 == "mode: rule" && pair.1 == "[]"
+    let legacy = build_clash_backup_zip("settings.yaml", "mode: rule", "{}")
+    assert read_rpc_backup(legacy.view_of()) is .Some(_)
+    let invalid = build_clash_backup_zip("settings.yaml", "mode: rule", "items: []")
+    assert read_rpc_backup(invalid.view_of()) is .None
+}

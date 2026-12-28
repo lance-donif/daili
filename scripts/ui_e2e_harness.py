@@ -1405,7 +1405,76 @@ class BloodDriver(UiDriver):
                 raise OSError("TCP RPC server closed connection")
             self._tcp_buf += chunk
         raw_line, self._tcp_buf = self._tcp_buf.split(b"\n", 1)
-        return json.loads(raw_line.decode("utf-8"))
+        response = json.loads(raw_line.decode("utf-8"))
+        if not isinstance(response, dict) or response.get("id") != req_id or response.get("jsonrpc") != "2.0":
+            raise OSError("invalid or mismatched JSON-RPC response")
+        return response
+
+    def _wait_for_controller(self) -> None:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            probe = self._tcp_call("get_connections")
+            if isinstance(probe.get("result"), dict) and "error" not in probe:
+                return
+            if time.monotonic() >= deadline or "unreachable" not in str(probe.get("error")):
+                raise OSError(f"controller readiness failed: {probe.get('error')}")
+            time.sleep(0.05)
+
+    def _close_fixture(self) -> Dict[str, Any]:
+        # Only delete a connection created by this test, never a user's first row.
+        with socket.socket() as target:
+            target.bind(("127.0.0.1", 0))
+            target.listen(1)
+            target.settimeout(self.timeout)
+            port = target.getsockname()[1]
+            proxy = ("127.0.0.1", int(os.environ["DAILI_E2E_MIXED_PORT"]))
+            # Mihomo publishes /version before its mixed listener is bound.
+            # Retry only the connect, never a destructive RPC.
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    tunnel = socket.create_connection(proxy, timeout=self.timeout)
+                    break
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            with tunnel:
+                addr = f"127.0.0.1:{port}"
+                tunnel.sendall(f"CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode())
+                header = bytearray()
+                while b"\r\n\r\n" not in header:
+                    part = tunnel.recv(4096)
+                    if not part or len(header) + len(part) > 16384:
+                        raise OSError("invalid CONNECT response")
+                    header.extend(part)
+                if header.split(b"\r\n", 1)[0].split()[1:2] != [b"200"]:
+                    raise OSError("CONNECT fixture failed")
+                payload = f"GET /fixture HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode()
+                tunnel.sendall(payload)
+                with target.accept()[0] as peer:
+                    peer.settimeout(self.timeout)
+                    with peer.makefile("rb") as stream:
+                        if stream.read(len(payload)) != payload:
+                            raise OSError("fixture data did not reach target")
+                    peer.sendall(b"y")
+                    if tunnel.recv(1) != b"y":
+                        raise OSError("fixture return path failed")
+                    rows = self._tcp_call("get_connections").get("result", {}).get("connections") or []
+                    ids = [r["id"] for r in rows
+                           if str(r["metadata"]["sourcePort"]) == str(tunnel.getsockname()[1])
+                           and str(r["metadata"]["destinationPort"]) == str(port)]
+                    if len(ids) != 1:
+                        raise OSError("could not uniquely identify fixture")
+                    reply = self._tcp_call("close_connection", {"id": ids[0]})
+                    if reply.get("result") != {"closed": True, "id": ids[0]}:
+                        raise OSError(f"fixture close failed: {reply.get('error')}")
+                    try:
+                        if peer.recv(1):
+                            raise OSError("unexpected payload after close")
+                    except TimeoutError as exc:
+                        raise OSError("target did not receive EOF after close") from exc
+                    return reply
 
     def teardown(self) -> None:
         if self._tcp_sock is not None:
@@ -1528,7 +1597,7 @@ class BloodDriver(UiDriver):
                 checked_ipc=[],
                 assertions_passed=[],
                 assertions_failed=[],
-                negative_assertions_passed=list(case.negative_assertions[:1]),
+                negative_assertions_passed=[],
                 negative_assertions_failed=[],
                 execution_mode=self.execution_mode,
             )
@@ -1540,18 +1609,34 @@ class BloodDriver(UiDriver):
             else []
         )
         run_methods = ro_methods + [m for m in write_methods if m not in ro_methods]
+        if self.allow_write and "close_connection" in case.required_ipc and os.getenv("DAILI_E2E_MIXED_PORT"):
+            run_methods.append("close_connection")
         if self._is_tcp and run_methods:
             passed_asserts: List[str] = []
             failed_asserts: List[str] = []
             for method in run_methods:
                 try:
                     params = self.SAFE_WRITE_RPC_PARAMS.get(method, {})
-                    resp = self._tcp_call(method, params)
+                    resp = self._close_fixture() if method == "close_connection" else self._tcp_call(method, params)
                     if "result" in resp and "error" not in resp:
+                        if method == "change_clash_core" and resp["result"].get("core") != params["core"]:
+                            raise OSError("wrong selected core")
+                        if method == "install_service" and resp["result"].get("manifest_written") is not True:
+                            raise OSError("service manifest not written")
+                        if method in ("start_core", "restart_core", "change_clash_core") and resp["result"].get("running") is not True:
+                            raise OSError("core did not report running")
+                        if method == "stop_core":
+                            if resp["result"].get("running") is not False:
+                                raise OSError("stop did not report stopped")
+                            restored = self._tcp_call("start_core")
+                            if restored.get("result", {}).get("running") is not True:
+                                raise OSError("failed to restore managed core")
+                        if method in ("stop_core", "start_core", "restart_core", "change_clash_core"):
+                            self._wait_for_controller()
                         passed_asserts.append(f"rpc:{method}:ok")
                     else:
                         failed_asserts.append(f"rpc:{method}:error={resp.get('error')}")
-                except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+                except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as exc:
                     failed_asserts.append(f"rpc:{method}:exc={exc}")
             status = STATUS_PASS if not failed_asserts else STATUS_FAIL
             return CaseExecutionResult(
@@ -1562,7 +1647,7 @@ class BloodDriver(UiDriver):
                 title=case.title,
                 status=status,
                 reason=(
-                    f"Live TCP JSON-RPC probe verified {len(passed_asserts)} read-only method(s)"
+                    f"Live TCP JSON-RPC probe verified {len(passed_asserts)} method(s)"
                     if status == STATUS_PASS
                     else f"Live TCP JSON-RPC probe failed: {failed_asserts}"
                 ),
@@ -1570,7 +1655,7 @@ class BloodDriver(UiDriver):
                 checked_ipc=run_methods,
                 assertions_passed=passed_asserts,
                 assertions_failed=failed_asserts,
-                negative_assertions_passed=list(case.negative_assertions[:1]),
+                negative_assertions_passed=[],
                 negative_assertions_failed=[],
                 execution_mode=self.execution_mode,
             )
@@ -1591,7 +1676,7 @@ class BloodDriver(UiDriver):
             checked_ipc=list(case.required_ipc),
             assertions_passed=[],
             assertions_failed=[],
-            negative_assertions_passed=list(case.negative_assertions[:1]),
+            negative_assertions_passed=[],
             negative_assertions_failed=[],
             execution_mode=self.execution_mode,
         )

@@ -1,0 +1,38 @@
+namespace daili_desktop
+
+// Exhaust all 128 single ASCII suffixes in both launcher modes.
+pub struct BrowserModel {}
+
+impl verify.Model<u64, u64> for BrowserModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<u64>) {
+        if s < 255u64 { out.push(1u64) }
+    }
+
+    fn step(_m: Self, s: u64, a: u64) -> Option<u64> {
+        .Some(s + a)
+    }
+
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        let win = s >= 128u64
+        let b = (s % 128u64).to_u8()
+        let data = std.bytes.Bytes.new()
+        data.push_byte(b)
+        let suffix = data.to_str() catch { std.Malformed { .. } => "".clone() }
+        let forbidden = b <= 32u8 || b == 127u8 || "\"\\".contains(suffix.clone()) || (win && "%!&|<>^()".contains(suffix.clone()))
+        if browser_url_allowed("https://example.org/${suffix}", win) == forbidden {
+            broken.push(verify.FailureId.invariant("browser", verify.FailureKind.Custom("ascii_suffix")))
+        }
+    }
+}
+
+impl verify.Named<u64> for BrowserModel {
+    fn action_name(_m: Self, _a: u64) -> str { "next" }
+}
+
+test "verify: browser ASCII suffix policy in both launcher modes" {
+    let sp = verify.spec<BrowserModel, u64, u64>(BrowserModel {})
+    let explored = sp.explore(.{ name: "browser_ascii" })
+    assert explored.is_exhausted() && explored.states_len() == 256u64
+}

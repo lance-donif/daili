@@ -8,9 +8,8 @@
     "total_modal_states": 144,
     "total_states": 417,
     "option_status_breakdown": {
-      "implemented": 64,
-      "partial": 32,
-      "planned": 1
+      "implemented": 65,
+      "partial": 32
     },
     "per_page_summary": [
       {
@@ -379,7 +378,7 @@
           ],
           "blood_module": "daili_ipc_router / daili_desktop",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 get_traffic_sample（对接 Mihomo /connections 聚合），ui_page_home 已渲染流量卡片。"
+          "notes": "实验窗口每秒调用 get_traffic_sample，按相邻样本字节差绘制最近 30 个区间。"
         },
         {
           "id": "home.active_profile_card",
@@ -419,7 +418,7 @@
           ],
           "blood_module": "daili_core_lifecycle",
           "status": "partial",
-          "notes": "get_clash_info 可用；start_core/stop_core/restart_core 在桥接层返回 -32003 Unavailable。"
+          "notes": "托管 ipc-serve 支持启停与重启，独立桥接无受管进程。"
         },
         {
           "id": "home.notices_banner",
@@ -788,7 +787,7 @@
           ],
           "blood_module": "daili_desktop (ui_page_conn_rules) + daili_ipc_router",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 get_connections，ui_page_conn_rules 已实现连接表格视图。"
+          "notes": "实验窗口每秒通过 get_connections 刷新，支持搜索和每页 12 行翻页。"
         },
         {
           "id": "connections.filter_search",
@@ -855,7 +854,7 @@
           ],
           "blood_module": "daili_ipc_router + daili_desktop",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 close_all_connections（DELETE /connections）。"
+          "notes": "实验窗口二次确认后执行 close_all_connections（DELETE /connections）。"
         },
         {
           "id": "connections.open_detail",
@@ -896,7 +895,7 @@
           ],
           "blood_module": "daili_desktop (ui_page_conn_rules) + daili_ipc_router",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 get_rules，ui_page_conn_rules 已实现规则列表视图。"
+          "notes": "实验窗口通过 get_rules 展示类型、载荷与目标，支持搜索翻页。"
         },
         {
           "id": "rules.providers_view",
@@ -913,7 +912,7 @@
           ],
           "blood_module": "daili_ipc_router + daili_desktop",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 get_rule_providers（GET /providers/rules）。"
+          "notes": "实验窗口通过 get_rule_providers 展示名称、行为、条目数和更新时间。"
         },
         {
           "id": "rules.search_filter",
@@ -1233,7 +1232,7 @@
           ],
           "blood_module": "daili_cli (ipc-serve) / daili_core_lifecycle",
           "status": "partial",
-          "notes": "daili-cli ipc-serve 托管模式下已实测支持启停/重启/切核及 systemd-user 单元安装卸载；独立桥接仍返回 -32003。"
+          "notes": "托管进程可启停、重启和切换预配置的 Mihomo 版本。系统服务仍需宿主注册。"
         },
         {
           "id": "settings.appearance_lang",
@@ -1329,7 +1328,7 @@
           ],
           "blood_module": "daili_ipc_router",
           "status": "partial",
-          "notes": "export_diagnostic_info/get_app_dir 可用；check_update/open_web_url/open_devtools/invoke_uwp_tool 返回 -32003。"
+          "notes": "诊断信息与目录可查询。更新和开发工具仅返回元数据，浏览器和 UWP 仍需宿主支持。"
         },
         {
           "id": "settings.ipc_connection",
@@ -1680,7 +1679,7 @@
         {
           "id": "modal_core_selector.core_choice",
           "name": "选择内核二进制（Mihomo / Clash Meta）",
-          "description": "校验允许的内核二进制名称（is_allowed_binary）。",
+          "description": "选择宿主预先配置的 Mihomo 版本，启动后检查控制器并在失败时尝试回退。",
           "states": [
             "selected",
             "disallowed",
@@ -1691,8 +1690,8 @@
             "change_clash_core"
           ],
           "blood_module": "daili_cli (ipc-serve) / daili_core_lifecycle",
-          "status": "partial",
-          "notes": "ipc-serve 托管模式下已实测通过；独立桥接无宿主进程时返回 -32003。"
+          "status": "implemented",
+          "notes": "实验窗口与 ipc-serve 支持已配置的 Mihomo、Verge 和 Alpha。Linux 实测两个版本双向切换及失败恢复。"
         },
         {
           "id": "modal_core_selector.service_install",
@@ -1711,7 +1710,7 @@
           ],
           "blood_module": "daili_cli (ipc-serve) / daili_platform_win32",
           "status": "partial",
-          "notes": "ipc-serve 已实现 Linux systemd-user 单元安装/卸载；Windows SCM 服务需提权宿主执行。"
+          "notes": "生成 systemd 单元、launchd plist 或 Windows SCM 配置。桌面 --service 面向已注册的服务，尚未自动注册。"
         },
         {
           "id": "modal_core_selector.lifecycle_btns",
@@ -1789,8 +1788,8 @@
             "invoke_uwp_tool"
           ],
           "blood_module": "daili_ipc_router",
-          "status": "planned",
-          "notes": "桥接层返回 -32003 Unavailable。"
+          "status": "partial",
+          "notes": "ipc-serve 在 Windows 上调用 CheckNetIsolation LoopbackExempt -s 查询。尚未实现修改豁免，其他平台返回 unsupported_os。"
         }
       ]
     },
@@ -1922,7 +1921,7 @@
           ],
           "blood_module": "daili_webdav_backup",
           "status": "implemented",
-          "notes": "依赖已配置 WebDAV 服务端。"
+          "notes": "已实测回环 HTTP WebDAV 上传、列举、覆盖恢复与删除。外部 HTTPS 服务尚未验证。"
         }
       ]
     },
@@ -2167,7 +2166,7 @@
           ],
           "blood_module": "daili_ipc_router",
           "status": "partial",
-          "notes": "check_update 与 open_devtools 已实现；open_web_url 参数校验已实现，浏览器拉起依赖桌面宿主。"
+          "notes": "更新未联网，开发工具仅返回说明。桌面 --open-web-url 与独立 RPC 桥接分离。"
         }
       ]
     },
@@ -2394,28 +2393,28 @@
       "name": "create_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2683,
+      "line": 2684,
       "bridge_status": "implemented"
     },
     {
       "name": "list_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2706,
+      "line": 2708,
       "bridge_status": "implemented"
     },
     {
       "name": "delete_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2722,
+      "line": 2724,
       "bridge_status": "implemented"
     },
     {
       "name": "restore_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2735,
+      "line": 2737,
       "bridge_status": "implemented"
     },
     {
@@ -2429,112 +2428,112 @@
       "name": "list_local_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2665,
+      "line": 2666,
       "bridge_status": "implemented"
     },
     {
       "name": "get_clash_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2794,
+      "line": 2796,
       "bridge_status": "implemented"
     },
     {
       "name": "clear_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2807,
+      "line": 2809,
       "bridge_status": "implemented"
     },
     {
       "name": "get_app_dir",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2788,
+      "line": 2790,
       "bridge_status": "implemented"
     },
     {
       "name": "export_diagnostic_info",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2823,
+      "line": 2825,
       "bridge_status": "implemented"
     },
     {
       "name": "get_runtime_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2794,
+      "line": 2796,
       "bridge_status": "implemented"
     },
     {
       "name": "get_unlock_items",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2841,
+      "line": 2843,
       "bridge_status": "implemented"
     },
     {
       "name": "check_media_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2845,
+      "line": 2847,
       "bridge_status": "implemented"
     },
     {
       "name": "check_youtube_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2849,
+      "line": 2851,
       "bridge_status": "implemented"
     },
     {
       "name": "check_netflix_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2853,
+      "line": 2855,
       "bridge_status": "implemented"
     },
     {
       "name": "check_disney_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2857,
+      "line": 2859,
       "bridge_status": "implemented"
     },
     {
       "name": "get_system_info",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2959,
+      "line": 2961,
       "bridge_status": "implemented"
     },
     {
       "name": "get_pending_notices",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2966,
+      "line": 2968,
       "bridge_status": "implemented"
     },
     {
       "name": "dismiss_notice",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2976,
+      "line": 2978,
       "bridge_status": "implemented"
     },
     {
       "name": "copy_clash_env",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 3001,
+      "line": 3003,
       "bridge_status": "implemented"
     },
     {
       "name": "update_ui_stage",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 3009,
+      "line": 3011,
       "bridge_status": "implemented"
     },
     {
@@ -2548,21 +2547,21 @@
       "name": "stop_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3048,
+      "line": 3050,
       "bridge_status": "unavailable"
     },
     {
       "name": "restart_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3048,
+      "line": 3050,
       "bridge_status": "unavailable"
     },
     {
       "name": "change_clash_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3039,
+      "line": 3041,
       "bridge_status": "unavailable"
     },
     {
@@ -2583,42 +2582,42 @@
       "name": "get_sys_proxy",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3056,
+      "line": 3058,
       "bridge_status": "implemented"
     },
     {
       "name": "get_auto_proxy",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3075,
+      "line": 3077,
       "bridge_status": "implemented"
     },
     {
       "name": "open_web_url",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3103,
+      "line": 3105,
       "bridge_status": "unavailable"
     },
     {
       "name": "open_devtools",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3095,
+      "line": 3097,
       "bridge_status": "implemented"
     },
     {
       "name": "check_update",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3099,
+      "line": 3101,
       "bridge_status": "implemented"
     },
     {
       "name": "invoke_uwp_tool",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3114,
+      "line": 3116,
       "bridge_status": "unavailable"
     }
   ]
