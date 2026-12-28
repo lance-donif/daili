@@ -1,0 +1,118 @@
+namespace daili_profile
+
+priv fn empty_entry() -> ProfileEntry {
+    ProfileEntry {
+        id: 0,
+        name: "",
+        kind: .Local,
+        url: "",
+        file_path: "",
+        updated_unix: 0,
+        active: false,
+    }
+}
+
+priv fn sample_profile() -> str {
+    "mode: rule\nmixed-port: 7890\nproxies:\n  - name: hk-edge\n    type: ss\n    server: 127.0.0.1\n    port: 18388\n    cipher: aes-256-gcm\nrules:\n  - MATCH,DIRECT\n"
+}
+
+priv fn expect_build_error(profile_yaml: str, script_src: str) -> str {
+    try {
+        let _ = build_profile_yaml_default(profile_yaml, script_src)?
+        "ok"
+    } catch {
+        ProfileBuildError.EmptyProfile => "empty_profile",
+        ProfileBuildError.InvalidYaml => "invalid_yaml",
+        ProfileBuildError.UnsupportedYamlKey => "unsupported_yaml_key",
+        ProfileBuildError.YamlAliasDepth => "yaml_alias_depth",
+        ProfileBuildError.ProfileNotObject => "profile_not_object",
+        ProfileBuildError.ForbiddenField => "forbidden_field",
+        ProfileBuildError.MissingScript => "missing_script",
+        ProfileBuildError.MissingMain => "missing_main",
+        ProfileBuildError.UnsafeScript => "unsafe_script",
+        ProfileBuildError.ScriptFailed { .. } => "script_failed",
+        ProfileBuildError.InvalidScriptOutput => "invalid_script_output",
+        ProfileBuildError.NonObjectOutput => "non_object_output",
+        ProfileBuildError.YamlEmitFailed => "yaml_emit_failed",
+        _ => "other",
+    }
+}
+
+test "profile build applies BloodJS mutation and preserves existing sections" {
+    let script = "function main(config) { config.mode = 'direct'; config['mixed-port'] = 17891; config.rules.push('DOMAIN,example.test,DIRECT'); return config; }"
+    let built = build_profile_yaml_default(sample_profile().clone(), script) catch {
+        _ => { assert false; "".clone() }
+    }
+    assert(built.contains("mode: direct"))
+    assert(built.contains("mixed-port: 17891"))
+    assert(built.contains("hk-edge"))
+    assert(built.contains("DOMAIN,example.test,DIRECT"))
+    let parsed = daili_config_render.parse_yaml_value(built) catch {
+        _ => { assert false; daili_config_render.ConfigValue.Null }
+    }
+    assert(daili_config_render.config_map_get(parsed.clone(), "mixed-port") is .Some(daili_config_render.ConfigValue.Int { value: 17891 }))
+    assert(daili_config_render.config_map_get(parsed, "mode") is .Some(daili_config_render.ConfigValue.Str { value: "direct" }))
+}
+
+test "profile build file path keeps inputs immutable and writes output" {
+    provide { std.sys.MemFs } {
+        let input_path = "/input/profile.yaml"
+        let script_path = "/input/script.js"
+        let out_path = "/output/built.yaml"
+        let before = sample_profile().clone()
+        let script = "function main(config) { config.mode = 'global'; return config; }"
+        std.sys.write_text(input_path.clone(), before.clone()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(script_path.clone(), script.clone()) catch { std.sys.IoError { .. } => assert false }
+        let built = build_profile_file(input_path.clone(), script_path.clone(), out_path.clone()) catch {
+            _ => { assert false; "".clone() }
+        }
+        assert(built.contains("mode: global"))
+        let input_after = std.sys.Fs.read_text(input_path.clone()) catch { _ => "".clone() }
+        let script_after = std.sys.Fs.read_text(script_path.clone()) catch { _ => "".clone() }
+        assert(input_after == before)
+        assert(script_after == script)
+        let out_after = std.sys.Fs.read_text(out_path.clone()) catch { _ => "".clone() }
+        assert(out_after == built)
+        let overwrite = try { let _ = build_profile_file(input_path.clone(), script_path, input_path.clone())?; "ok" } catch {
+            ProfileBuildError.InputOverwriteDenied => "denied",
+            _ => "other",
+        }
+        assert(overwrite == "denied")
+        assert((std.sys.Fs.read_text(input_path) catch { _ => "".clone() }) == before)
+    }
+}
+
+test "profile build rejects empty invalid unsafe and missing scripts" {
+    assert(expect_build_error("   \n", "function main(c) { return c; }") == "empty_profile")
+    assert(expect_build_error("- a\n- b\n", "function main(c) { return c; }") == "profile_not_object")
+    assert(expect_build_error(sample_profile(), "") == "missing_script")
+    assert(expect_build_error(sample_profile(), "const helper = 1;") == "missing_main")
+    assert(expect_build_error(sample_profile(), "function main(c) { this (( is not valid javascript") == "script_failed")
+    assert(expect_build_error(sample_profile(), "function main(c) { eval('1+1'); return c; }") == "unsafe_script")
+    assert(expect_build_error(sample_profile(), "function main(c) { return 42; }") == "non_object_output")
+    assert(expect_build_error(sample_profile(), "function main(c) { return null; }") == "non_object_output")
+    assert(expect_build_error(sample_profile(), "function main(c) { return [c]; }") == "non_object_output")
+    assert(expect_build_error(sample_profile(), "function main(c) { }") == "non_object_output")
+    assert(expect_build_error(sample_profile(), "function main(c) { c.allowInsecure = true; return c; }") == "forbidden_field")
+    assert(expect_build_error("allowInsecure: true\nproxies: []\n", "function main(c) { return c; }") == "forbidden_field")
+}
+
+test "profile build file rejects missing script without touching input or output" {
+    provide { std.sys.MemFs } {
+        let input_path = "/input/profile.yaml"
+        let out_path = "/output/built.yaml"
+        let before = sample_profile().clone()
+        std.sys.write_text(input_path.clone(), before.clone()) catch { std.sys.IoError { .. } => assert false }
+        let code = try {
+            let _ = build_profile_file(input_path.clone(), "/missing.js".clone(), out_path.clone())?
+            "ok"
+        } catch {
+            ProfileBuildError.MissingScript => "missing",
+            _ => "other",
+        }
+        assert(code == "missing")
+        assert((std.sys.Fs.read_text(input_path.clone()) catch { _ => "".clone() }) == before)
+        let out_exists = std.sys.Fs.exists(out_path.clone()) catch { _ => true }
+        assert(!out_exists)
+    }
+}

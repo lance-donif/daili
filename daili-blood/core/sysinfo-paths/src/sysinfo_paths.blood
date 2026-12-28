@@ -46,21 +46,10 @@ pub fn normalize_slashes(path: str, os: OsKind) -> str {
 }
 
 pub fn is_safe_relative_name(name: str) -> bool {
-    if name.len() == 0 {
-        return false
+    let clean = validate_relative_path(name) catch {
+        PathError.Empty | PathError.Absolute | PathError.EmptySegment | PathError.Traversal | PathError.InvalidCharacter | PathError.ReservedName | PathError.TooLong => return false
     }
-    if name == "." || name == ".." {
-        return false
-    }
-    let i: u64 = 0
-    while i < name.len() {
-        let b: u8 = name.byte(i)
-        if b == 47 || b == 92 || b == 58 || b == 0 {
-            return false
-        }
-        i += 1
-    }
-    true
+    !clean.contains("/")
 }
 
 priv fn trim_trailing_sep(path: str, sep: u8) -> str {
@@ -112,3 +101,190 @@ pub fn format_uptime_hms(total_sec: u64) -> str {
     let secs: u64 = rem % 60
     "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}"
 }
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    Empty
+    Absolute
+    EmptySegment
+    Traversal
+    InvalidCharacter
+    ReservedName
+    TooLong
+}
+
+@derive(Copy, Eq, Show)
+pub enum KnownDirKind {
+    Home
+    AppData
+    Profiles
+    Logs
+    Core
+}
+
+@derive(Eq, Show)
+pub struct KnownDirPlan {
+    pub kind: KnownDirKind
+    pub path: str
+}
+
+priv fn is_sep_byte(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn is_reserved_device_segment(raw: str, start: u64, end: u64) -> bool {
+    let base_end: u64 = end
+    let dot_scan: u64 = start
+    while dot_scan < end {
+        if raw.byte(dot_scan) == 46u8 {
+            base_end = dot_scan
+            break
+        }
+        dot_scan += 1
+    }
+    let len: u64 = base_end - start
+    if (len == 3u64) {
+        let a = ascii_upper_byte(raw.byte(start))
+        let b = ascii_upper_byte(raw.byte(start + 1u64))
+        let c = ascii_upper_byte(raw.byte(start + 2u64))
+        if ((a == 67u8 && b == 79u8 && c == 78u8) ||      // CON
+            (a == 80u8 && b == 82u8 && c == 78u8) ||      // PRN
+            (a == 65u8 && b == 85u8 && c == 88u8) ||      // AUX
+            (a == 78u8 && b == 85u8 && c == 76u8)) {      // NUL
+            return true
+        }
+    }
+    if (len == 4u64) {
+        let a = ascii_upper_byte(raw.byte(start))
+        let b = ascii_upper_byte(raw.byte(start + 1u64))
+        let c = ascii_upper_byte(raw.byte(start + 2u64))
+        let d = raw.byte(start + 3u64)
+        let prefix_ok = (a == 67u8 && b == 79u8 && c == 77u8) || (a == 76u8 && b == 80u8 && c == 84u8)
+        if (prefix_ok && d >= 49u8 && d <= 57u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_relative_segment(raw: str, start: u64, end: u64) -> () fails { PathError } {
+    let len: u64 = end - start
+    if (len == 0u64) {
+        fail PathError.EmptySegment
+    }
+    if (len == 1u64 && raw.byte(start) == 46u8) {
+        fail PathError.Traversal
+    }
+    if (len == 2u64 && raw.byte(start) == 46u8 && raw.byte(start + 1u64) == 46u8) {
+        fail PathError.Traversal
+    }
+    let all_spaces: bool = true
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw.byte(i)
+        if (b < 32u8 || b == 127u8 || b == 0u8 || b == 34u8 || b == 42u8 || b == 58u8 || b == 60u8 || b == 62u8 || b == 63u8 || b == 124u8) {
+            fail PathError.InvalidCharacter
+        }
+        if (b != 32u8) {
+            all_spaces = false
+        }
+        i += 1
+    }
+    if (all_spaces) {
+        fail PathError.InvalidCharacter
+    }
+    let last: u8 = raw.byte(end - 1u64)
+    if (last == 32u8 || last == 46u8) {
+        fail PathError.InvalidCharacter
+    }
+    if (is_reserved_device_segment(raw, start, end)) {
+        fail PathError.ReservedName
+    }
+}
+
+// Validate untrusted user paths and normalize separators to portable '/'.
+pub fn validate_relative_path(raw: str) -> str fails { PathError } {
+    let n: u64 = raw.len()
+    if (n == 0u64) {
+        fail PathError.Empty
+    }
+    if (n > 4096u64) {
+        fail PathError.TooLong
+    }
+    if (is_sep_byte(raw.byte(0u64))) {
+        fail PathError.Absolute
+    }
+    let out = std.bytes.Bytes.new()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while (i <= n) {
+        let at_end: bool = i == n
+        let is_sep: bool = if at_end { true } else { is_sep_byte(raw.byte(i)) }
+        if (is_sep) {
+            if (i == seg_start) {
+                fail PathError.EmptySegment
+            }
+            validate_relative_segment(raw, seg_start, i)?
+            if (out.len() > 0u64) {
+                out.push_byte(47u8)
+            }
+            let j: u64 = seg_start
+            while (j < i) {
+                out.push_byte(raw.byte(j))
+                j += 1
+            }
+            seg_start = i + 1u64
+        }
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail PathError.InvalidCharacter
+    }
+}
+
+priv fn validate_home_root(home: str) -> () fails { PathError } {
+    let n: u64 = home.len()
+    if (n == 0u64) {
+        fail PathError.Empty
+    }
+    if (n > 4096u64) {
+        fail PathError.TooLong
+    }
+    let has_non_space: bool = false
+    let i: u64 = 0u64
+    while (i < n) {
+        let b: u8 = home.byte(i)
+        if (b == 0u8 || b < 32u8 || b == 127u8) {
+            fail PathError.InvalidCharacter
+        }
+        if (b != 32u8) {
+            has_non_space = true
+        }
+        i += 1
+    }
+    if (!has_non_space) {
+        fail PathError.InvalidCharacter
+    }
+}
+
+// Pure known-directory plan; it never creates or touches the user's filesystem.
+pub fn plan_known_directories(os: OsKind, home: str, app_id: str) -> Vec<KnownDirPlan> fails { PathError } {
+    validate_home_root(home)?
+    let clean_id = validate_relative_path(app_id)?
+    if (clean_id.contains("/")) {
+        fail PathError.InvalidCharacter
+    }
+    let paths = build_app_paths(os, home, clean_id)
+    let out: Vec<KnownDirPlan> = []
+    out.push(KnownDirPlan { kind: .Home, path: paths.home_dir })
+    out.push(KnownDirPlan { kind: .AppData, path: paths.app_dir })
+    out.push(KnownDirPlan { kind: .Profiles, path: paths.profiles_dir })
+    out.push(KnownDirPlan { kind: .Logs, path: paths.logs_dir })
+    out.push(KnownDirPlan { kind: .Core, path: paths.core_dir })
+    out
+}
+

@@ -33,6 +33,7 @@ pub enum Win32Error {
     HotKeyFailed
     ServiceFailed { code: i32 }
     ElevationFailed { code: u64 }
+    TokenFailed { code: u32 }
     AlreadyRunning
     MutexFailed { code: u32 }
 }

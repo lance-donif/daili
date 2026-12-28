@@ -13,10 +13,89 @@ test "sysproxy_tun unit tests" {
     assert m.len() == 3 && m[0] == "localhost" && m[2] == "corp.local"
 }
 
+test "tun injection plan renders stable YAML in fixed order" {
+    let cfg = TunConfig {
+        enable: true,
+        stack: .Mixed,
+        auto_route: true,
+        auto_detect_interface: true,
+        strict_route: false,
+        mtu: 1500,
+    }
+    let plan = plan_tun_injection(cfg)?
+    let yaml = render_tun_injection_yaml(plan)
+    assert yaml == "tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: false\n  mtu: 1500\n"
+    assert tun_injection_config(plan) == cfg
+    assert tun_stack_name(.System) == "system"
+    assert tun_stack_name(.GVisor) == "gvisor"
+    assert tun_stack_name(.Mixed) == "mixed"
+}
+
+test "tun injection plan rejects invalid MTU explicitly" {
+    let bad = TunConfig {
+        enable: true,
+        stack: .System,
+        auto_route: false,
+        auto_detect_interface: false,
+        strict_route: false,
+        mtu: 1279,
+    }
+    let kind = try {
+        let _ = plan_tun_injection(bad)?
+        "ok"
+    } catch {
+        TunInjectionError.InvalidMtu { mtu } => "invalid-mtu:${mtu}"
+    }
+    assert kind == "invalid-mtu:1279"
+}
+
+test "admin detection plan encodes built-in administrators SID" {
+    let p = admin_detection_plan()
+    assert p.strategy == .CheckTokenMembershipBuiltinAdministrators
+    assert p.nt_authority_id == 5u8
+    assert p.sub_authority_count == 2u8
+    assert p.builtin_domain_rid == 0x20u32
+    assert p.admins_rid == 0x220u32
+    assert p.use_effective_token
+    assert classify_admin_membership(true) == .Administrator
+    assert classify_admin_membership(false) == .StandardUser
+}
+
 test "pbt validate_tun_mtu exact interval" (seed: u64, mut random: std.Tape) {
     let _ = seed
     let mtu: u64 = random.pick(12000)
     assert validate_tun_mtu(mtu) == (mtu >= 1280 && mtu <= 9000)
+}
+
+test "pbt tun injection render is deterministic and preserves config" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let stack: TunStack = match random.pick(3) {
+        0 => .System
+        1 => .GVisor
+        _ => .Mixed
+    }
+    let cfg = TunConfig {
+        enable: random.pick(2) == 1,
+        stack: stack,
+        auto_route: random.pick(2) == 1,
+        auto_detect_interface: random.pick(2) == 1,
+        strict_route: random.pick(2) == 1,
+        mtu: 1280u64 + random.pick(7721),
+    }
+    let plan = plan_tun_injection(cfg)?
+    let first = render_tun_injection_yaml(plan)
+    let second = render_tun_injection_yaml(plan)
+    assert first == second
+    assert first.starts_with("tun:\n  enable: ")
+    assert first.ends_with("\n  mtu: ${cfg.mtu}\n")
+    assert tun_injection_config(plan) == cfg
+}
+
+test "pbt admin classification mirrors membership result" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let member = random.pick(2) == 1
+    let status = classify_admin_membership(member)
+    assert (status == AdminStatus.Administrator) == member
 }
 
 test "pbt guard trips at max_failures" (seed: u64, mut random: std.Tape) {

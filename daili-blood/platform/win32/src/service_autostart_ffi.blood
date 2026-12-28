@@ -13,8 +13,36 @@ pub const SERVICE_QUERY_STATUS: u32 = 0x0004u32
 pub const ERROR_ALREADY_EXISTS: u32 = 183u32
 pub const SW_SHOWNORMAL: i32 = 1i32
 
+// Built-in Administrators SID: S-1-5-32-544.
+pub const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x00000020u32
+pub const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x00000220u32
+pub const MAX_AUTOSTART_PATH_BYTES: u64 = 32767u64
+
 pub fn autostart_registry_value(exe_path: str) -> str {
     "\"${exe_path}\" --silent"
+}
+
+// Command-line executable paths (Run value / elevated launch) reject quotes,
+// newlines, NUL, and leading/trailing command whitespace.
+pub fn is_valid_autostart_exe_path(exe_path: str) -> bool {
+    let n: u64 = exe_path.len()
+    if (n == 0 || n > MAX_AUTOSTART_PATH_BYTES) {
+        return false
+    }
+    let first: u8 = exe_path.byte(0)
+    let last: u8 = exe_path.byte(n - 1)
+    if (first == 32u8 || first == 9u8 || last == 32u8 || last == 9u8) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < n) {
+        let b: u8 = exe_path.byte(i)
+        if (b == 0u8 || b == 34u8 || b == 10u8 || b == 13u8) {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 pub fn is_valid_service_name(name: str) -> bool {
@@ -31,6 +59,15 @@ pub fn is_valid_service_name(name: str) -> bool {
         i += 1
     }
     true
+}
+
+@repr(C) @derive(Copy)
+pub struct SidIdentifierAuthority {
+    pub value: [u8; 6]
+}
+
+pub fn security_nt_authority() -> SidIdentifierAuthority {
+    SidIdentifierAuthority { value: [0u8, 0u8, 0u8, 0u8, 0u8, 5u8] }
 }
 
 extern service Win32ScmSys {
@@ -77,24 +114,107 @@ extern service Win32MutexSys {
     fn close_handle(h_object: u64) -> i32 = "CloseHandle"
 }
 
+// UAC-aware effective-token check: a NULL token handle makes
+// CheckTokenMembership evaluate the calling thread's effective token.
+extern service Win32TokenSys {
+    fn allocate_and_initialize_sid(
+        authority: SidIdentifierAuthority,
+        sub_authority_count: u8,
+        sub_authority_0: u32,
+        sub_authority_1: u32,
+        sub_authority_2: u32,
+        sub_authority_3: u32,
+        sub_authority_4: u32,
+        sub_authority_5: u32,
+        sub_authority_6: u32,
+        sub_authority_7: u32,
+        mut sid: u64,
+    ) -> i32 = "AllocateAndInitializeSid"
+
+    fn check_token_membership(
+        token_handle: u64,
+        sid: u64,
+        mut is_member: i32,
+    ) -> i32 = "CheckTokenMembership"
+
+    fn free_sid(sid: u64) -> u64 = "FreeSid"
+    fn get_last_error() -> u32 = "GetLastError"
+}
+
+pub fn is_current_process_administrator() -> bool needs { Win32TokenSys } fails { Win32Error } {
+    if (std.os.target() is .Windows) {
+        let authority = security_nt_authority()
+        let sid: u64 = 0u64
+        let allocated = Win32TokenSys.allocate_and_initialize_sid(
+            authority,
+            2u8,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            mut sid,
+        )
+        if (allocated == 0i32) {
+            fail Win32Error.TokenFailed { code: Win32TokenSys.get_last_error() }
+        }
+        if (sid == 0u64) {
+            fail Win32Error.TokenFailed { code: Win32TokenSys.get_last_error() }
+        }
+        defer { let _ = Win32TokenSys.free_sid(sid) }
+
+        let is_member: i32 = 0i32
+        let checked = Win32TokenSys.check_token_membership(0u64, sid, mut is_member)
+        if (checked == 0i32) {
+            fail Win32Error.TokenFailed { code: Win32TokenSys.get_last_error() }
+        }
+        is_member != 0i32
+    } else {
+        fail Win32Error.UnsupportedOs
+    }
+}
+
 pub fn set_autostart_enabled(enabled: bool, exe_path: str) needs { Win32RegSys } fails { Win32Error } {
     if (std.os.target() is .Windows) {
+        if (enabled && !is_valid_autostart_exe_path(exe_path)) {
+            fail Win32Error.InvalidName
+        }
         let sub_key = encode_utf16_z(RUN_REGISTRY_KEY)?
         let hkey: u64 = 0u64
-        let disp: u32 = 0u32
-        let rc_open = Win32RegSys.reg_create_key_ex_w(
-            HKEY_CURRENT_USER,
-            sub_key,
-            0u32,
-            .None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            0u64,
-            mut hkey,
-            mut disp,
-        )
-        if (rc_open != ERROR_SUCCESS) {
-            fail Win32Error.RegistryFailed { code: rc_open }
+        if (enabled) {
+            let disp: u32 = 0u32
+            let rc_create = Win32RegSys.reg_create_key_ex_w(
+                HKEY_CURRENT_USER,
+                sub_key,
+                0u32,
+                .None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                0u64,
+                mut hkey,
+                mut disp,
+            )
+            if (rc_create != ERROR_SUCCESS) {
+                fail Win32Error.RegistryFailed { code: rc_create }
+            }
+        } else {
+            // Disabling must not create an empty Run key when none exists.
+            let rc_open = Win32RegSys.reg_open_key_ex_w(
+                HKEY_CURRENT_USER,
+                sub_key,
+                0u32,
+                KEY_SET_VALUE,
+                mut hkey,
+            )
+            if (rc_open == ERROR_FILE_NOT_FOUND) {
+                return
+            }
+            if (rc_open != ERROR_SUCCESS) {
+                fail Win32Error.RegistryFailed { code: rc_open }
+            }
         }
         defer { let _ = Win32RegSys.reg_close_key(hkey) }
 
@@ -157,6 +277,9 @@ pub fn start_windows_service(service_name: str) needs { Win32ScmSys, Win32MutexS
 // Per Microsoft Learn, ShellExecuteW returns > 32 on success.
 pub fn elevate_launch(exe_path: str, args: str) needs { Win32ShellExecSys } fails { Win32Error } {
     if (std.os.target() is .Windows) {
+        if (!is_valid_autostart_exe_path(exe_path)) {
+            fail Win32Error.InvalidName
+        }
         let verb = encode_utf16_z("runas")?
         let file_w = encode_utf16_z(exe_path)?
         let args_w = encode_utf16_z(args)?

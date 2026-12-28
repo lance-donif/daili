@@ -62,7 +62,11 @@ fn wd_parse_u64(raw: str) -> Option<u64> {
         if b < 48 || b > 57 {
             return .None
         }
-        acc = acc * 10 + (b - 48).to_u64()
+        let digit = (b - 48).to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
         i += 1
     }
     .Some(acc)
@@ -146,6 +150,126 @@ fn wd_header_value(headers: Vec<WebDavHeader>, name: str) -> Option<str> {
         i += 1
     }
     .None
+}
+
+priv fn wd_header_has_token(headers: Vec<WebDavHeader>, name: str, token: str) -> bool {
+    let hi: u64 = 0
+    while hi < headers.len() {
+        if wd_eq_ci(headers[hi].name.clone(), name.clone()) {
+            let value = headers[hi].value.clone()
+            let start: u64 = 0
+            let i: u64 = 0
+            while i <= value.len() {
+                let at_end = i == value.len()
+                let is_delim = if at_end { false } else { value.byte(i) == 44u8 }
+                if at_end || is_delim {
+                    let part = trim_ascii(value[start..i].clone())
+                    if wd_eq_ci(part.clone(), token.clone()) {
+                        return true
+                    }
+                    start = i + 1u64
+                }
+                i += 1u64
+            }
+        }
+        hi += 1u64
+    }
+    false
+}
+
+priv fn wd_parse_hex_u64(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = start
+    while i < end {
+        let b = raw[i]
+        if b == 59u8 {
+            break
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
+        acc = acc * 16u64 + d
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+priv fn wd_decode_chunked_body(raw: [u8], bstart: u64, max_bytes: u64) -> Vec<u8> fails { WebDavError } {
+    let out: Vec<u8> = []
+    let pos: u64 = bstart
+    let done = false
+    while !done {
+        if pos >= raw.len() {
+            fail .Truncated
+        }
+        let line_end_raw = wd_find_seq(raw, [13u8, 10u8], pos)
+        if line_end_raw < 0 {
+            fail .Truncated
+        }
+        let line_end = line_end_raw.to_u64()
+        let .Some(size) = wd_parse_hex_u64(raw, pos, line_end) else {
+            fail .BadResponse
+        }
+        pos = line_end + 2u64
+        if size > max_bytes {
+            fail .TooLarge
+        }
+        if out.len() > max_bytes - size {
+            fail .TooLarge
+        }
+        if size == 0u64 {
+            let trailers_done = false
+            while !trailers_done {
+                if pos >= raw.len() {
+                    fail .Truncated
+                }
+                let trailer_start = pos
+                let trailer_end_raw = wd_find_seq(raw, [13u8, 10u8], trailer_start)
+                if trailer_end_raw < 0 {
+                    fail .Truncated
+                }
+                let trailer_end = trailer_end_raw.to_u64()
+                if trailer_end == trailer_start {
+                    trailers_done = true
+                }
+                pos = trailer_end + 2u64
+            }
+            done = true
+        } else {
+            let available = raw.len() - pos
+            if size > available {
+                fail .Truncated
+            }
+            let j: u64 = 0
+            while j < size {
+                out.push(raw[pos + j])
+                j += 1u64
+            }
+            pos += size
+            if raw.len() - pos < 2u64 {
+                fail .Truncated
+            }
+            if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+                fail .BadResponse
+            }
+            pos += 2u64
+        }
+    }
+    out
 }
 
 pub fn webdav_join_url(base_url: str, filename: str) -> str fails { WebDavError } {
@@ -273,31 +397,37 @@ pub fn parse_webdav_response(raw: [u8], max_bytes: u64) -> WebDavResponse fails 
         li += 1
     }
     let bstart = he + sl
-    let bend: u64 = raw.len()
-    let cl_opt = wd_header_value(headers.clone(), "content-length".clone())
-    let expected_len: u64 = 0
-    let has_cl = false
-    if cl_opt is .Some(cl_txt) {
-        let .Some(cl) = wd_parse_u64(cl_txt.clone()) else { fail .BadResponse }
-        expected_len = cl
-        has_cl = true
-        if raw.len() < bstart + cl {
-            fail .Truncated
-        }
-        bend = bstart + cl
-    }
-    if has_cl && expected_len > max_bytes {
-        fail .TooLarge
-    }
-    let body_len = bend - bstart
-    if body_len > max_bytes {
-        fail .TooLarge
-    }
+    let chunked = wd_header_has_token(headers.clone(), "transfer-encoding".clone(), "chunked".clone())
     let body: Vec<u8> = []
-    let i: u64 = 0
-    while i < body_len {
-        body.push(raw[bstart + i])
-        i += 1
+    if chunked {
+        body = wd_decode_chunked_body(raw, bstart, max_bytes)?
+    } else {
+        let body_len: u64 = 0
+        let has_cl = false
+        let cl_opt = wd_header_value(headers.clone(), "content-length".clone())
+        if cl_opt is .Some(cl_txt) {
+            let .Some(cl) = wd_parse_u64(cl_txt.clone()) else { fail .BadResponse }
+            body_len = cl
+            has_cl = true
+        }
+        if has_cl {
+            if body_len > max_bytes {
+                fail .TooLarge
+            }
+            if body_len > raw.len() - bstart {
+                fail .Truncated
+            }
+        } else {
+            body_len = raw.len() - bstart
+            if body_len > max_bytes {
+                fail .TooLarge
+            }
+        }
+        let i: u64 = 0
+        while i < body_len {
+            body.push(raw[bstart + i])
+            i += 1u64
+        }
     }
     WebDavResponse { status: code, headers: headers, body: body }
 }
@@ -369,6 +499,9 @@ pub fn parse_propfind_backups(xml: str) -> Vec<RemoteBackup> {
         let tag_name = wd_xml_local_name(tag_raw[0..name_end].clone())
         let self_closing = tag_raw.len() > 0 && tag_raw.byte(tag_raw.len() - 1) == 47
         if self_closing {
+            if tag_name == "response" || tag_name == "href" {
+                last_idx = -1i64
+            }
             continue
         }
         // Read element text up to the next '<'.
@@ -377,7 +510,10 @@ pub fn parse_propfind_backups(xml: str) -> Vec<RemoteBackup> {
         let text_end: u64 = if next_lt < 0 { n } else { next_lt.to_u64() }
         let text = trim_ascii(xml[text_start..text_end].clone())
         i = text_end
-        if tag_name == "href" {
+        if tag_name == "response" {
+            last_idx = -1i64
+        } else if tag_name == "href" {
+            last_idx = -1i64
             let name = wd_last_path_segment(text.clone())
             if is_valid_backup_filename(name.clone()) {
                 out.push(RemoteBackup { name: name, size: 0u64 })

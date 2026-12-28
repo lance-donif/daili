@@ -2,5 +2,8 @@ Package {
     name: "daili_feat_actions"
     version: "0.1.0"
     caps: []
-    deps: []
+    deps: [
+        Dep { name: "daili_platform_win32", source: .Path { path: "../../platform/win32" }, caps: [], allow_ffi: true },
+        Dep { name: "daili_sysproxy_tun", source: .Path { path: "../sysproxy-tun" }, caps: [] },
+    ]
 }

@@ -7,10 +7,13 @@ test "api request builders include auth content type and encoded paths" {
     assert req.contains("Host: 127.0.0.1:9090\r\n")
     assert req.contains("Authorization: Bearer s3cret\r\n")
     assert req.contains("Content-Length: 0\r\n")
-    let put = build_api_request(c.clone(), "PUT", api_proxy_path("HK 01"), "{\"name\":\"SG 02\"}")
+    let put_body = "{\"name\":\"SG 02\"}"
+    assert put_body.len() == 16u64
+    let put = build_api_request(c.clone(), "PUT", api_proxy_path("HK 01"), put_body.clone())
     assert put.contains("PUT /proxies/HK%2001 HTTP/1.1\r\n")
     assert put.contains("Content-Type: application/json\r\n")
-    assert put.contains("Content-Length: 17\r\n")
+    assert put.contains("Content-Length: 16\r\n")
+    assert put.ends_with("\r\n\r\n${put_body}")
     let open = build_api_request(mihomo_client(9090u16, "".clone()), "GET", "/configs", "")
     assert !open.contains("Authorization:")
     assert api_percent_encode("香港/01") == "%E9%A6%99%E6%B8%AF%2F01"

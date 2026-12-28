@@ -82,3 +82,53 @@ test "pbt tip truncation never exceeds 127 units and always NUL-terminates" (see
     assert buf[written] == 0u16
     assert buf[127] == 0u16
 }
+
+test "win32 token SID ABI and autostart path validation" {
+    assert std.mem.size_of<SidIdentifierAuthority>() == 6u64
+    assert std.mem.align_of<SidIdentifierAuthority>() == 1u64
+    let authority = security_nt_authority()
+    assert authority.value[0] == 0u8
+    assert authority.value[1] == 0u8
+    assert authority.value[2] == 0u8
+    assert authority.value[3] == 0u8
+    assert authority.value[4] == 0u8
+    assert authority.value[5] == 5u8
+    assert is_valid_autostart_exe_path("C:\\Program Files\\Daili\\daili-desktop.exe")
+    assert !is_valid_autostart_exe_path("")
+    assert !is_valid_autostart_exe_path("   ")
+    assert !is_valid_autostart_exe_path(" C:\\Daili\\daili.exe")
+    assert !is_valid_autostart_exe_path("C:\\Daili\\daili.exe ")
+    assert !is_valid_autostart_exe_path("C:\\bad\"path.exe")
+    assert !is_valid_autostart_exe_path("C:\\bad\npath.exe")
+    let nul_path = std.bytes.of_str("C:\\daili")
+    nul_path.push_byte(0u8)
+    nul_path.push_byte(46u8)
+    nul_path.push_byte(101u8)
+    nul_path.push_byte(120u8)
+    nul_path.push_byte(101u8)
+    assert !is_valid_autostart_exe_path(nul_path.to_str()?)
+}
+
+test "win32 hotkey ABI validation rejects reserved ids, keys, and unknown bits" {
+    assert is_valid_virtual_key(1u32)
+    assert is_valid_virtual_key(0xFEu32)
+    assert !is_valid_virtual_key(0u32)
+    assert !is_valid_virtual_key(0xFFu32)
+    assert is_valid_hotkey_modifiers(0u32)
+    assert is_valid_hotkey_modifiers(MOD_CONTROL | MOD_ALT | MOD_NOREPEAT)
+    assert !is_valid_hotkey_modifiers(0x0080u32)
+    assert !is_valid_hotkey_modifiers(0x8000u32)
+}
+
+test "pbt autostart executable path rejects command injection shapes" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bad = match random.pick(5) {
+        0 => "C:\\bad\"exe"
+        1 => " C:\\daili.exe"
+        2 => "C:\\daili.exe "
+        3 => "C:\\bad\npath.exe"
+        _ => ""
+    }
+    assert !is_valid_autostart_exe_path(bad)
+}
+

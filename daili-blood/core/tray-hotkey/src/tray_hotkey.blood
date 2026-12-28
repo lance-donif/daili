@@ -104,3 +104,153 @@ pub fn find_duplicate_hotkeys(keys: Vec<str>) -> Vec<str> {
     }
     dups
 }
+
+// Win32 message / ABI constants (winuser.h). Kept pure so message planning is
+// testable without creating a window or calling user32.
+pub const WM_APP: u32 = 0x8000u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_HOTKEY: u32 = 0x0312u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_RBUTTONUP: u32 = 0x0205u32
+
+pub const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1u32
+pub const CMD_SHOW_MAIN: u32 = 0x1001u32
+pub const CMD_TOGGLE_SYSPROXY: u32 = 0x1002u32
+pub const CMD_TOGGLE_TUN: u32 = 0x1003u32
+pub const CMD_TOGGLE_LIGHTWEIGHT: u32 = 0x1004u32
+pub const CMD_QUIT: u32 = 0x1005u32
+
+pub const MOD_ALT: u32 = 0x0001u32
+pub const MOD_CONTROL: u32 = 0x0002u32
+pub const MOD_SHIFT: u32 = 0x0004u32
+pub const MOD_WIN: u32 = 0x0008u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+pub const HOTKEY_MODIFIER_MASK: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
+pub const MAX_APP_HOTKEY_ID: i32 = 0xBFFFi32
+
+@derive(Copy, Eq, Show)
+pub enum TrayMenuCommand {
+    ShowMain
+    ToggleSysProxy
+    ToggleTun
+    ToggleLightweight
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub struct TrayMenuEntry {
+    pub command_id: u32
+    pub command: TrayMenuCommand
+    pub enabled: bool
+    pub checked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct HotkeyBinding {
+    pub modifiers: u32
+    pub vk: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrayMessagePlan {
+    None
+    ShowMainWindow
+    ShowContextMenu
+    DispatchMenu { command: TrayMenuCommand }
+    DispatchHotkey { id: i32, binding: HotkeyBinding }
+}
+
+pub fn tray_menu_command_id(command: TrayMenuCommand) -> u32 {
+    match command {
+        .ShowMain => CMD_SHOW_MAIN
+        .ToggleSysProxy => CMD_TOGGLE_SYSPROXY
+        .ToggleTun => CMD_TOGGLE_TUN
+        .ToggleLightweight => CMD_TOGGLE_LIGHTWEIGHT
+        .Quit => CMD_QUIT
+    }
+}
+
+pub fn tray_menu_command_from_id(id: u32) -> Option<TrayMenuCommand> {
+    match id {
+        CMD_SHOW_MAIN => .Some(.ShowMain)
+        CMD_TOGGLE_SYSPROXY => .Some(.ToggleSysProxy)
+        CMD_TOGGLE_TUN => .Some(.ToggleTun)
+        CMD_TOGGLE_LIGHTWEIGHT => .Some(.ToggleLightweight)
+        CMD_QUIT => .Some(.Quit)
+        _ => .None
+    }
+}
+
+// Stable menu order for native AppendMenuW/TrackPopupMenu wiring.
+pub fn plan_tray_menu(st: TrayState) -> Vec<TrayMenuEntry> {
+    let items: Vec<TrayMenuEntry> = []
+    items.push(TrayMenuEntry { command_id: CMD_SHOW_MAIN, command: .ShowMain, enabled: true, checked: false })
+    items.push(TrayMenuEntry { command_id: CMD_TOGGLE_SYSPROXY, command: .ToggleSysProxy, enabled: true, checked: st.sys_proxy })
+    items.push(TrayMenuEntry { command_id: CMD_TOGGLE_TUN, command: .ToggleTun, enabled: true, checked: st.tun_mode })
+    items.push(TrayMenuEntry { command_id: CMD_TOGGLE_LIGHTWEIGHT, command: .ToggleLightweight, enabled: true, checked: st.lightweight })
+    items.push(TrayMenuEntry { command_id: CMD_QUIT, command: .Quit, enabled: true, checked: false })
+    items
+}
+
+pub fn is_valid_app_hotkey_id(id: i32) -> bool {
+    id >= 0i32 && id <= MAX_APP_HOTKEY_ID
+}
+
+pub fn is_valid_virtual_key(vk: u32) -> bool {
+    vk >= 1u32 && vk <= 0xFEu32
+}
+
+pub fn is_valid_hotkey_modifiers(modifiers: u32) -> bool {
+    (modifiers | HOTKEY_MODIFIER_MASK) == HOTKEY_MODIFIER_MASK
+}
+
+pub fn is_valid_hotkey_binding(binding: HotkeyBinding) -> bool {
+    is_valid_virtual_key(binding.vk) && is_valid_hotkey_modifiers(binding.modifiers)
+}
+
+// WM_HOTKEY packs LOWORD(fsModifiers) and HIWORD(vk) into lParam.
+pub fn encode_hotkey_lparam(binding: HotkeyBinding) -> u64 {
+    let modifiers: u64 = (binding.modifiers & 0xFFFFu32).to_u64()
+    let vk: u64 = (binding.vk & 0xFFFFu32).to_u64()
+    modifiers | (vk << 16)
+}
+
+pub fn decode_hotkey_lparam(l_param: u64) -> HotkeyBinding {
+    HotkeyBinding {
+        modifiers: (l_param & 0xFFFFu64).to_u32()
+        vk: ((l_param >> 16) & 0xFFFFu64).to_u32()
+    }
+}
+
+pub fn plan_tray_message(message: u32, w_param: u64, l_param: u64) -> TrayMessagePlan {
+    if (message == TRAY_CALLBACK_MESSAGE) {
+        let mouse_message: u32 = (l_param & 0xFFFFu64).to_u32()
+        if (mouse_message == WM_RBUTTONUP) {
+            return .ShowContextMenu
+        }
+        if (mouse_message == WM_LBUTTONUP) {
+            return .ShowMainWindow
+        }
+        return .None
+    }
+    if (message == WM_COMMAND) {
+        let command_id: u32 = (w_param & 0xFFFFu64).to_u32()
+        match tray_menu_command_from_id(command_id) {
+            .Some(command) => return .DispatchMenu { command: command }
+            .None => return .None
+        }
+    }
+    if (message == WM_HOTKEY) {
+        let raw_id: u32 = (w_param & 0xFFFFFFFFu64).to_u32()
+        if (raw_id > 0xBFFFu32) {
+            return .None
+        }
+        let binding = decode_hotkey_lparam(l_param)
+        if (!is_valid_hotkey_binding(binding)) {
+            return .None
+        }
+        return .DispatchHotkey { id: raw_id.to_i32(), binding: binding }
+    }
+    .None
+}
+

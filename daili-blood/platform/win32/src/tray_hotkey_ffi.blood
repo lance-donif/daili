@@ -21,6 +21,7 @@ pub const MOD_CONTROL: u32 = 0x0002u32
 pub const MOD_SHIFT: u32 = 0x0004u32
 pub const MOD_WIN: u32 = 0x0008u32
 pub const MOD_NOREPEAT: u32 = 0x4000u32
+pub const HOTKEY_MODIFIER_MASK: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
 
 // Windows GUID (16 bytes, align 4)
 @repr(C) @derive(Copy)
@@ -113,6 +114,14 @@ pub fn is_valid_app_hotkey_id(id: i32) -> bool {
     id >= 0i32 && id <= 0xBFFFi32
 }
 
+pub fn is_valid_virtual_key(vk: u32) -> bool {
+    vk >= 1u32 && vk <= 0xFEu32
+}
+
+pub fn is_valid_hotkey_modifiers(modifiers: u32) -> bool {
+    (modifiers | HOTKEY_MODIFIER_MASK) == HOTKEY_MODIFIER_MASK
+}
+
 extern service Win32ShellTraySys {
     fn shell_notify_icon_w(
         dw_message: u32,
@@ -180,7 +189,7 @@ pub fn tray_delete(hwnd: u64, icon_id: u32) needs { Win32ShellTraySys } fails { 
 
 pub fn register_global_hotkey(hwnd: u64, id: i32, modifiers: u32, vk: u32) needs { Win32HotKeySys } fails { Win32Error } {
     if (std.os.target() is .Windows) {
-        if (!is_valid_app_hotkey_id(id)) {
+        if (!is_valid_app_hotkey_id(id) || !is_valid_hotkey_modifiers(modifiers) || !is_valid_virtual_key(vk)) {
             fail Win32Error.HotKeyFailed
         }
         let ok = Win32HotKeySys.register_hot_key(hwnd, id, modifiers, vk)
@@ -194,6 +203,9 @@ pub fn register_global_hotkey(hwnd: u64, id: i32, modifiers: u32, vk: u32) needs
 
 pub fn unregister_global_hotkey(hwnd: u64, id: i32) needs { Win32HotKeySys } fails { Win32Error } {
     if (std.os.target() is .Windows) {
+        if (!is_valid_app_hotkey_id(id)) {
+            fail Win32Error.HotKeyFailed
+        }
         let ok = Win32HotKeySys.unregister_hot_key(hwnd, id)
         if (ok == 0i32) {
             fail Win32Error.HotKeyFailed

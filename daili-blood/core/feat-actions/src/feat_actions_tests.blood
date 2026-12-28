@@ -37,3 +37,151 @@ test "pbt switch_clash_mode always valid" (seed: u64, mut random: std.Tape) {
     let next = switch_clash_mode(default_state("p"), raw)
     assert is_valid_clash_mode(next.clash_mode)
 }
+
+test "feat action planners produce typed pure plans" {
+    let sys = plan_sysproxy_action(true, 7897)?
+    match sys {
+        ActionPlan.SystemProxy { plan: proxy } => {
+            assert proxy.enabled
+            assert proxy.port == 7897u64
+            assert proxy.bypass == daili_platform_win32.default_bypass_list()
+        }
+        _ => assert false
+    }
+
+    let tun_cfg = daili_sysproxy_tun.TunConfig {
+        enable: true,
+        stack: .Mixed,
+        auto_route: true,
+        auto_detect_interface: true,
+        strict_route: false,
+        mtu: 1500,
+    }
+    let tun = plan_tun_action(tun_cfg)?
+    match tun {
+        ActionPlan.Tun { plan: tun_plan } => {
+            assert daili_sysproxy_tun.render_tun_injection_yaml(tun_plan).contains("stack: mixed")
+        }
+        _ => assert false
+    }
+
+    let auto = plan_autostart_action(true, "C:\\Daili\\daili-desktop.exe")?
+    match auto {
+        ActionPlan.Autostart { enabled: on, exe_path: path } => {
+            assert on
+            assert path == "C:\\Daili\\daili-desktop.exe"
+        }
+        _ => assert false
+    }
+
+    let modifiers = HotkeyModifierFlags { ctrl: true, alt: false, shift: true, win: false, norepeat: true }
+    let hotkey = plan_hotkey_register_action(0x1234u64, 7i32, modifiers, 0x41u32)?
+    match hotkey {
+        ActionPlan.HotkeyRegister { hwnd: hwnd, id: id, modifiers: modifiers, vk: vk } => {
+            assert hwnd == 0x1234u64
+            assert id == 7i32
+            assert modifiers == (daili_platform_win32.MOD_CONTROL | daili_platform_win32.MOD_SHIFT | daili_platform_win32.MOD_NOREPEAT)
+            assert vk == 0x41u32
+        }
+        _ => assert false
+    }
+
+    let unreg = plan_hotkey_unregister_action(0x1234u64, 7i32)?
+    match unreg {
+        ActionPlan.HotkeyUnregister { hwnd: hwnd, id: id } => {
+            assert hwnd == 0x1234u64
+            assert id == 7i32
+        }
+        _ => assert false
+    }
+}
+
+test "feat action planners reject invalid boundary inputs" {
+    let bad_proxy = try {
+        let _ = plan_sysproxy_action(true, 0u64)?
+        "ok"
+    } catch {
+        ActionPlanError.InvalidProxyPort { port } => "port:${port}"
+        e => fail e
+    }
+    assert bad_proxy == "port:0"
+
+    let bad_tun = try {
+        let _ = plan_tun_action(daili_sysproxy_tun.TunConfig {
+            enable: true,
+            stack: .System,
+            auto_route: false,
+            auto_detect_interface: false,
+            strict_route: false,
+            mtu: 9001,
+        })?
+        "ok"
+    } catch {
+        ActionPlanError.InvalidTunMtu { mtu } => "mtu:${mtu}"
+        e => fail e
+    }
+    assert bad_tun == "mtu:9001"
+
+    let bad_auto = try {
+        let _ = plan_autostart_action(true, "C:\\bad\"exe")?
+        "ok"
+    } catch {
+        ActionPlanError.InvalidAutostartPath => "path"
+        e => fail e
+    }
+    assert bad_auto == "path"
+
+    let bad_hk_id = try {
+        let no_mods = HotkeyModifierFlags { ctrl: false, alt: false, shift: false, win: false, norepeat: false }
+        let _ = plan_hotkey_register_action(0u64, 0xC000i32, no_mods, 0x41u32)?
+        "ok"
+    } catch {
+        ActionPlanError.InvalidHotkeyId { id } => "id:${id}"
+        e => fail e
+    }
+    assert bad_hk_id == "id:49152"
+
+    let bad_hk_vk = try {
+        let no_mods = HotkeyModifierFlags { ctrl: false, alt: false, shift: false, win: false, norepeat: false }
+        let _ = plan_hotkey_register_action(0u64, 1i32, no_mods, 0xFFu32)?
+        "ok"
+    } catch {
+        ActionPlanError.InvalidHotkeyVk { vk } => "vk:${vk}"
+        e => fail e
+    }
+    assert bad_hk_vk == "vk:255"
+}
+
+test "pbt proxy and hotkey action plans preserve validated fields" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let enabled = random.pick(2) == 1
+    let port: u64 = random.pick(65535u64) + 1u64
+    let proxy_plan = plan_sysproxy_action(enabled, port)?
+    match proxy_plan {
+        ActionPlan.SystemProxy { plan: proxy } => {
+            assert proxy.enabled == enabled
+            assert proxy.port == port
+        }
+        _ => assert false
+    }
+
+    let ctrl = random.pick(2) == 1
+    let alt = random.pick(2) == 1
+    let shift = random.pick(2) == 1
+    let win = random.pick(2) == 1
+    let norepeat = random.pick(2) == 1
+    let expected: u32 = daili_platform_win32.build_hotkey_modifiers(ctrl, alt, shift, win, norepeat)
+    let id_raw: u64 = random.pick(49152u64)
+    let vk: u32 = 1u32 + random.pick(254u64).to_u32()
+    let flags = HotkeyModifierFlags { ctrl: ctrl, alt: alt, shift: shift, win: win, norepeat: norepeat }
+    let hotkey_plan = plan_hotkey_register_action(0x55u64, id_raw.to_i32(), flags, vk)?
+    match hotkey_plan {
+        ActionPlan.HotkeyRegister { modifiers: modifiers, vk: got_vk, .. } => {
+            assert modifiers == expected
+            assert got_vk == vk
+            assert daili_platform_win32.is_valid_hotkey_modifiers(modifiers)
+        }
+        _ => assert false
+    }
+}
+

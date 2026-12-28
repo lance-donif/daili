@@ -1,5 +1,18 @@
 namespace daili_webdav_backup
 
+priv fn webdav_pbt_hex_digit(n: u64) -> str {
+    let digits: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    digits[n % 16u64].clone()
+}
+
+priv fn webdav_pbt_xml_entry(prefix: str, href: str, size_text: str) -> str {
+    "<${prefix}:response><${prefix}:href>${href}</${prefix}:href><${prefix}:propstat><${prefix}:prop><${prefix}:getcontentlength>${size_text}</${prefix}:getcontentlength></${prefix}:prop></${prefix}:propstat></${prefix}:response>"
+}
+
+priv fn webdav_pbt_xml_collection(prefix: str, href: str) -> str {
+    "<${prefix}:response><${prefix}:href>${href}</${prefix}:href><${prefix}:propstat><${prefix}:prop><${prefix}:resourcetype><${prefix}:collection/></${prefix}:resourcetype></${prefix}:prop></${prefix}:propstat></${prefix}:response>"
+}
+
 test "webdav url resolution and header builder" {
     let (host, port, path) = webdav_resolve_loopback("http://127.0.0.1:8080/dav/")?
     assert host == "127.0.0.1" && port == 8080u16 && path == "/dav/"
@@ -39,6 +52,24 @@ test "parse_webdav_response handles binary bodies chunked and content length" {
     let big = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
     let e2 = try { let _ = parse_webdav_response(big, 5u64)?; "ok" } catch { WebDavError.TooLarge => "large", _ => "other" }
     assert e2 == "large"
+    let both = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+    let r3 = parse_webdav_response(both, 1024u64)?
+    assert r3.body.len() == 2u64 && r3.body[0] == 111u8 && r3.body[1] == 107u8
+    let bad_chunk = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n")
+    let e3 = try { let _ = parse_webdav_response(bad_chunk, 1024u64)?; "ok" } catch { WebDavError.BadResponse => "bad", _ => "other" }
+    assert e3 == "bad"
+    let missing_zero = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n")
+    let e4 = try { let _ = parse_webdav_response(missing_zero, 1024u64)?; "ok" } catch { WebDavError.Truncated => "trunc", _ => "other" }
+    assert e4 == "trunc"
+    let big_chunk = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n")
+    let e5 = try { let _ = parse_webdav_response(big_chunk, 5u64)?; "ok" } catch { WebDavError.TooLarge => "large", _ => "other" }
+    assert e5 == "large"
+    let no_trailer_end = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+    let e6 = try { let _ = parse_webdav_response(no_trailer_end, 1024u64)?; "ok" } catch { WebDavError.Truncated => "trunc", _ => "other" }
+    assert e6 == "trunc"
+    let overflow_cl = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n")
+    let e7 = try { let _ = parse_webdav_response(overflow_cl, 1024u64)?; "ok" } catch { WebDavError.BadResponse => "bad", _ => "other" }
+    assert e7 == "bad"
 }
 
 test "parse_propfind_backups extracts zip hrefs and sizes" {
@@ -49,4 +80,119 @@ test "parse_propfind_backups extracts zip hrefs and sizes" {
     assert list[1].name == "snap-1700000100.zip" && list[1].size == 4096u64
     let none = parse_propfind_backups("<multistatus></multistatus>")
     assert none.len() == 0u64
+    let isolated_xml = "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/a.zip</d:href><d:propstat><d:prop><d:getcontentlength>2048</d:getcontentlength></d:prop></d:propstat></d:response><d:response><d:propstat><d:prop><d:getcontentlength>99</d:getcontentlength></d:prop></d:propstat></d:response><d:response><d:href>/dav/b.zip</d:href><d:propstat><d:prop><d:getcontentlength>1024</d:getcontentlength></d:prop></d:propstat><d:href/><d:getcontentlength>7</d:getcontentlength></d:response></d:multistatus>"
+    let isolated = parse_propfind_backups(isolated_xml)
+    assert isolated.len() == 2u64
+    assert isolated[0].name == "a.zip" && isolated[0].size == 2048u64
+    assert isolated[1].name == "b.zip" && isolated[1].size == 1024u64
+}
+
+test "pbt webdav chunked response preserves arbitrary binary body and boundaries" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n: u64 = 1u64 + random.pick(16)
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        payload.push(random.pick(256).to_u8())
+        i += 1u64
+    }
+    let wire = std.bytes.Bytes.new()
+    let te_header = match random.pick(3) {
+        0 => "Transfer-Encoding: chunked\r\n"
+        1 => "transfer-encoding: gzip, Chunked\r\n"
+        _ => "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"
+    }
+    wire.push_str("HTTP/1.1 207 Multi-Status\r\n${te_header}\r\n")
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let remaining = payload.len() - pos
+        let wanted = 1u64 + random.pick(15)
+        let size = if wanted < remaining { wanted } else { remaining }
+        wire.push_str(webdav_pbt_hex_digit(size))
+        wire.push_str("\r\n")
+        let j: u64 = 0
+        while j < size {
+            wire.push_byte(payload[pos + j])
+            j += 1u64
+        }
+        wire.push_str("\r\n")
+        pos += size
+    }
+    wire.push_str("0\r\n\r\n")
+    let all = wire.view_of()
+    let r = parse_webdav_response(all, n)?
+    assert r.status == 207u64 && r.body.len() == n
+    let bi: u64 = 0
+    while bi < n {
+        assert r.body[bi] == payload[bi]
+        bi += 1u64
+    }
+    let over = try { let _ = parse_webdav_response(all, n - 1u64)?; "ok" } catch { WebDavError.TooLarge => "large", _ => "other" }
+    assert over == "large"
+    let short: [u8] = all[0..(all.len() - 1u64)]
+    let trunc = try { let _ = parse_webdav_response(short, n)?; "ok" } catch { WebDavError.Truncated => "trunc", _ => "other" }
+    assert trunc == "trunc"
+    let bad_size = match random.pick(3) {
+        0 => "Z"
+        1 => "0x5"
+        _ => "-1"
+    }
+    let malformed = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${bad_size}\r\n")
+    let bad = try { let _ = parse_webdav_response(malformed, n)?; "ok" } catch { WebDavError.BadResponse => "bad", _ => "other" }
+    assert bad == "bad"
+}
+
+test "pbt webdav propfind parser isolates zip sizes from non-zip hrefs" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let prefix = if random.pick(2) == 0 { "d" } else { "D" }
+    let salt: u64 = random.pick(10000)
+    let first_name = "backup-${salt}-first.zip"
+    let first_size: u64 = 1u64 + random.pick(100000)
+    let nonzip_size: u64 = first_size + 1u64 + random.pick(100000)
+    let parts: Vec<str> = []
+    parts.push("<?xml version=\"1.0\"?><${prefix}:multistatus xmlns:${prefix}=\"DAV:\">")
+    parts.push(webdav_pbt_xml_collection(prefix.clone(), "/dav/"))
+    parts.push(webdav_pbt_xml_entry(prefix.clone(), "/dav/${first_name}", "${first_size}"))
+    parts.push(webdav_pbt_xml_entry(prefix.clone(), "/dav/notes-${salt}.txt", "${nonzip_size}"))
+    let expected_names: Vec<str> = [first_name.clone()]
+    let expected_sizes: Vec<u64> = [first_size]
+    let extra: u64 = random.pick(5)
+    let k: u64 = 0
+    while k < extra {
+        let name = "backup-${salt}-${k}.zip"
+        let mode: u64 = random.pick(4)
+        if mode == 0u64 {
+            let sz: u64 = random.pick(50000)
+            parts.push(webdav_pbt_xml_entry(prefix.clone(), "/dav/${name}", "${sz}"))
+            expected_names.push(name.clone())
+            expected_sizes.push(sz)
+        } else if mode == 1u64 {
+            let bad_size = match random.pick(3) {
+                0 => ""
+                1 => "NaN"
+                _ => "-1"
+            }
+            parts.push(webdav_pbt_xml_entry(prefix.clone(), "/dav/${name}", bad_size))
+            expected_names.push(name.clone())
+            expected_sizes.push(0u64)
+        } else if mode == 2u64 {
+            let nonzip_name = "notes-${salt}-${k}.txt"
+            let sz: u64 = 200000u64 + random.pick(10000)
+            parts.push(webdav_pbt_xml_entry(prefix.clone(), "/dav/${nonzip_name}", "${sz}"))
+        } else {
+            let folder_name = "folder-${salt}-${k}"
+            parts.push(webdav_pbt_xml_collection(prefix.clone(), "/dav/${folder_name}/"))
+        }
+        k += 1u64
+    }
+    parts.push("</${prefix}:multistatus>")
+    let xml = std.text.join(parts, "")
+    let got = parse_propfind_backups(xml)
+    assert got.len() == expected_names.len()
+    let j: u64 = 0
+    while j < got.len() {
+        assert got[j].name == expected_names[j]
+        assert got[j].size == expected_sizes[j]
+        j += 1u64
+    }
 }

@@ -42,3 +42,84 @@ test "pbt duplicate detection catches injected dup" (seed: u64, mut random: std.
     let dups = find_duplicate_hotkeys(keys)
     assert dups.len() == 1 && dups[0] == "ctrl+a"
 }
+
+test "tray menu plan keeps stable order, ids, and checked state" {
+    let st = TrayState { sys_proxy: true, tun_mode: false, mode: "rule", profile_name: "work", lightweight: true }
+    let items = plan_tray_menu(st)
+    assert items.len() == 5u64
+    assert items[0].command == TrayMenuCommand.ShowMain
+    assert items[0].command_id == 0x1001u32 && !items[0].checked
+    assert items[1].command == TrayMenuCommand.ToggleSysProxy
+    assert items[1].command_id == 0x1002u32 && items[1].checked
+    assert items[2].command == TrayMenuCommand.ToggleTun
+    assert items[2].command_id == 0x1003u32 && !items[2].checked
+    assert items[3].command == TrayMenuCommand.ToggleLightweight
+    assert items[3].command_id == 0x1004u32 && items[3].checked
+    assert items[4].command == TrayMenuCommand.Quit
+    assert items[4].command_id == 0x1005u32
+    assert tray_menu_command_id(.Quit) == 0x1005u32
+    assert tray_menu_command_from_id(0x1004u32) == .Some(.ToggleLightweight)
+    assert tray_menu_command_from_id(0x9999u32) == .None
+}
+
+test "tray message planner decodes callbacks, menu commands, and WM_HOTKEY" {
+    assert HOTKEY_MODIFIER_MASK == 0x400Fu32
+    assert TRAY_CALLBACK_MESSAGE == 0x8001u32
+    assert plan_tray_message(TRAY_CALLBACK_MESSAGE, 0u64, WM_RBUTTONUP.to_u64()) == TrayMessagePlan.ShowContextMenu
+    assert plan_tray_message(TRAY_CALLBACK_MESSAGE, 0u64, WM_LBUTTONUP.to_u64()) == TrayMessagePlan.ShowMainWindow
+    assert plan_tray_message(TRAY_CALLBACK_MESSAGE, 0u64, 0x0200u64) == TrayMessagePlan.None
+    assert plan_tray_message(WM_COMMAND, 0x00011003u64, 0u64) == TrayMessagePlan.DispatchMenu { command: .ToggleTun }
+    assert plan_tray_message(WM_COMMAND, 0x9999u64, 0u64) == TrayMessagePlan.None
+
+    let binding = HotkeyBinding { modifiers: MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, vk: 0x41u32 }
+    let packed = encode_hotkey_lparam(binding)
+    assert decode_hotkey_lparam(packed) == binding
+    assert plan_tray_message(WM_HOTKEY, 17u64, packed) == TrayMessagePlan.DispatchHotkey { id: 17i32, binding: binding }
+    assert plan_tray_message(WM_HOTKEY, 0xC000u64, packed) == TrayMessagePlan.None
+    assert plan_tray_message(WM_HOTKEY, 1u64, encode_hotkey_lparam(HotkeyBinding { modifiers: 0x0080u32, vk: 0x41u32 })) == TrayMessagePlan.None
+    assert plan_tray_message(WM_HOTKEY, 1u64, encode_hotkey_lparam(HotkeyBinding { modifiers: 0u32, vk: 0u32 })) == TrayMessagePlan.None
+    assert plan_tray_message(WM_HOTKEY, 1u64, encode_hotkey_lparam(HotkeyBinding { modifiers: 0u32, vk: 0xFFu32 })) == TrayMessagePlan.None
+}
+
+test "pbt hotkey lparam roundtrip preserves ids, modifiers, and virtual key" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let mods: u32 = 0u32
+    if random.pick(2) == 1 { mods = mods | MOD_ALT }
+    if random.pick(2) == 1 { mods = mods | MOD_CONTROL }
+    if random.pick(2) == 1 { mods = mods | MOD_SHIFT }
+    if random.pick(2) == 1 { mods = mods | MOD_WIN }
+    if random.pick(2) == 1 { mods = mods | MOD_NOREPEAT }
+    let vk: u32 = 1u32 + random.pick(254u64).to_u32()
+    let id_raw: u64 = random.pick(49152u64)
+    let binding = HotkeyBinding { modifiers: mods, vk: vk }
+    assert is_valid_hotkey_binding(binding)
+    let packed = encode_hotkey_lparam(binding)
+    assert (packed & 0xFFFFu64).to_u32() == mods
+    assert ((packed >> 16) & 0xFFFFu64).to_u32() == vk
+    assert decode_hotkey_lparam(packed) == binding
+    let plan = plan_tray_message(WM_HOTKEY, id_raw, packed)
+    match plan {
+        TrayMessagePlan.DispatchHotkey { id: id, binding: got } => {
+            assert id == id_raw.to_i32()
+            assert got == binding
+        }
+        _ => assert false
+    }
+}
+
+test "pbt tray menu checked bits mirror state" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let st = TrayState {
+        sys_proxy: random.pick(2) == 1,
+        tun_mode: random.pick(2) == 1,
+        mode: "rule",
+        profile_name: "p",
+        lightweight: random.pick(2) == 1,
+    }
+    let items = plan_tray_menu(st)
+    assert items[1].checked == st.sys_proxy
+    assert items[2].checked == st.tun_mode
+    assert items[3].checked == st.lightweight
+    assert items.len() == 5u64
+}
+

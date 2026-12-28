@@ -1,0 +1,194 @@
+namespace daili_profile
+
+// Strict BloodJS profile build pipeline:
+// YAML -> ConfigValue -> JSON -> sandboxed BloodJS main(config) -> ConfigValue -> YAML.
+// Missing scripts, unsafe scripts, JS failures and non-object returns are explicit errors.
+// File helpers never modify the input profile or script.
+
+@derive(Eq, Show)
+pub enum ProfileBuildError {
+    EmptyProfile,
+    InvalidYaml,
+    UnsupportedYamlKey,
+    YamlAliasDepth,
+    ProfileNotObject,
+    ForbiddenField,
+    MissingScript,
+    MissingMain,
+    UnsafeScript,
+    ScriptFailed { kind: str, message: str },
+    InvalidScriptOutput,
+    NonObjectOutput,
+    YamlEmitFailed,
+    InputReadFailed,
+    ScriptReadFailed,
+    InvalidPath,
+    InputOverwriteDenied,
+    OutputWriteFailed,
+}
+
+pub fn profile_error_code(err: ProfileBuildError) -> str {
+    match err {
+        .EmptyProfile => "empty_profile",
+        .InvalidYaml => "invalid_yaml",
+        .UnsupportedYamlKey => "unsupported_yaml_key",
+        .YamlAliasDepth => "yaml_alias_depth",
+        .ProfileNotObject => "profile_not_object",
+        .ForbiddenField => "forbidden_field",
+        .MissingScript => "missing_script",
+        .MissingMain => "missing_main",
+        .UnsafeScript => "unsafe_script",
+        .ScriptFailed { .. } => "script_failed",
+        .InvalidScriptOutput => "invalid_script_output",
+        .NonObjectOutput => "non_object_output",
+        .YamlEmitFailed => "yaml_emit_failed",
+        .InputReadFailed => "input_read_failed",
+        .ScriptReadFailed => "script_read_failed",
+        .InvalidPath => "invalid_path",
+        .InputOverwriteDenied => "input_overwrite_denied",
+        .OutputWriteFailed => "output_write_failed",
+    }
+}
+
+fn config_value_is_map(v: daili_config_render.ConfigValue) -> bool {
+    match v {
+        .Map { .. } => true,
+        _ => false,
+    }
+}
+
+fn guarded_profile_script(script_src: str) -> str {
+    // Keep the user script in its own function scope so declarations cannot collide with the
+    // outer runner entry point. The global `main` below wraps it and enforces a non-null,
+    // non-array object result. `run_bloodjs_profile_script` then calls that global `main`.
+    "let __daili_profile_user_main = (() => {\n${script_src}\nreturn typeof main === \"function\" ? main : undefined;\n})();\nfunction main(__daili_profile_config__) {\n  if (typeof __daili_profile_user_main !== \"function\") { throw new Error(\"profile script missing main\"); }\n  const __daili_profile_output = __daili_profile_user_main(__daili_profile_config__);\n  if (__daili_profile_output === null || typeof __daili_profile_output !== \"object\" || Array.isArray(__daili_profile_output)) { throw new Error(\"profile script returned non-object\"); }\n  return __daili_profile_output;\n}\n"
+}
+
+pub fn build_profile_yaml(
+    profile_yaml: str,
+    script_src: str,
+    policy: daili_enhance_engine.BloodJsPolicy,
+) -> str fails { ProfileBuildError } {
+    if profile_yaml.trim().is_empty() {
+        fail .EmptyProfile
+    }
+    if script_src.trim().is_empty() {
+        fail .MissingScript
+    }
+    if daili_config.has_forbidden_legacy_field(profile_yaml.clone()) {
+        fail .ForbiddenField
+    }
+    if !daili_enhance_engine.is_safe_script_source(script_src.clone()) {
+        fail .UnsafeScript
+    }
+    let parsed = daili_config_render.parse_yaml_value(profile_yaml) catch {
+        daili_config_render.RenderError.EmptyConfig => fail .EmptyProfile,
+        daili_config_render.RenderError.InvalidYaml => fail .InvalidYaml,
+        daili_config_render.RenderError.NotAMapping => fail .ProfileNotObject,
+        daili_config_render.RenderError.UnsupportedKey => fail .UnsupportedYamlKey,
+        daili_config_render.RenderError.AliasDepth => fail .YamlAliasDepth,
+    }
+    if !config_value_is_map(parsed.clone()) {
+        fail .ProfileNotObject
+    }
+    let json_in = daili_config_render.config_to_json(parsed)
+    if daili_config.has_forbidden_legacy_field(json_in.clone()) {
+        fail .ForbiddenField
+    }
+    let wrapped = guarded_profile_script(script_src)
+    let outcome = daili_enhance_engine.run_bloodjs_profile_script(wrapped, json_in, policy)
+    if !outcome.ok {
+        if outcome.error_message.contains("profile script missing main") {
+            fail .MissingMain
+        }
+        if outcome.error_message.contains("profile script returned non-object") {
+            fail .NonObjectOutput
+        }
+        fail ProfileBuildError.ScriptFailed {
+            kind: outcome.error_kind,
+            message: outcome.error_message,
+        }
+    }
+    let parsed_out = daili_config_render.json_to_config_value(outcome.config_json.clone()) catch {
+        _ => fail .InvalidScriptOutput,
+    }
+    if !config_value_is_map(parsed_out.clone()) {
+        fail .NonObjectOutput
+    }
+    let canonical_json = daili_config_render.config_to_json(parsed_out.clone())
+    if daili_config.has_forbidden_legacy_field(outcome.config_json.clone())
+        || daili_config.has_forbidden_legacy_field(canonical_json) {
+        fail .ForbiddenField
+    }
+    let emitted = daili_config_render.emit_yaml_value(parsed_out) catch {
+        _ => fail .YamlEmitFailed,
+    }
+    if daili_config.has_forbidden_legacy_field(emitted.clone()) {
+        fail .ForbiddenField
+    }
+    if emitted.ends_with("\n") {
+        emitted
+    } else {
+        "${emitted}\n"
+    }
+}
+
+pub fn build_profile_yaml_default(profile_yaml: str, script_src: str) -> str fails { ProfileBuildError } {
+    build_profile_yaml(profile_yaml, script_src, daili_enhance_engine.default_bloodjs_policy())?
+}
+
+pub fn build_profile_from_files(
+    profile_path: str,
+    script_path: str,
+    policy: daili_enhance_engine.BloodJsPolicy,
+) -> str needs { std.sys.Fs } fails { ProfileBuildError } {
+    if profile_path.trim().is_empty() || script_path.trim().is_empty() {
+        fail .InvalidPath
+    }
+    let profile_exists = std.sys.Fs.exists(profile_path.clone()) catch {
+        std.sys.IoError { .. } => fail .InputReadFailed,
+    }
+    if !profile_exists {
+        fail .InputReadFailed
+    }
+    let profile_bytes = std.sys.Fs.read_regular_bounded_nofollow(profile_path.clone(), 16_777_216) catch {
+        std.sys.IoError { .. } => fail .InputReadFailed,
+    }
+    let profile_yaml = profile_bytes.to_str() catch {
+        std.Malformed { .. } => fail .InputReadFailed,
+    }
+    let script_exists = std.sys.Fs.exists(script_path.clone()) catch {
+        std.sys.IoError { .. } => fail .ScriptReadFailed,
+    }
+    if !script_exists {
+        fail .MissingScript
+    }
+    let script_bytes = std.sys.Fs.read_regular_bounded_nofollow(script_path.clone(), 1_048_576) catch {
+        std.sys.IoError { .. } => fail .ScriptReadFailed,
+    }
+    let script_src = script_bytes.to_str() catch {
+        std.Malformed { .. } => fail .ScriptReadFailed,
+    }
+    build_profile_yaml(profile_yaml, script_src, policy)?
+}
+
+pub fn build_profile_file(
+    profile_path: str,
+    script_path: str,
+    output_path: str,
+) -> str needs { std.sys.Fs } fails { ProfileBuildError } {
+    if output_path.trim().is_empty() {
+        fail .InvalidPath
+    }
+    if output_path.trim() == profile_path.trim() || output_path.trim() == script_path.trim() {
+        fail .InputOverwriteDenied
+    }
+    let built = build_profile_from_files(profile_path, script_path, daili_enhance_engine.default_bloodjs_policy())?
+    ensure_parent_dir(output_path.clone()) catch {
+        std.sys.IoError { .. } => fail .OutputWriteFailed,
+    }
+    std.sys.write_text(output_path, built.clone()) catch {
+        std.sys.IoError { .. } => fail .OutputWriteFailed,
+    }
+    built
+}

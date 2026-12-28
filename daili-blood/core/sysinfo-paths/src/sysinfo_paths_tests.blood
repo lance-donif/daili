@@ -13,6 +13,9 @@ test "sysinfo_paths unit tests" {
     assert normalize_slashes("C://Users\\\\Alice///AppData", .Windows) == "C:\\Users\\Alice\\AppData"
     assert normalize_slashes("\\\\home//alice///share", .Linux) == "/home/alice/share"
     assert is_safe_relative_name("clash-verge")
+    assert is_safe_relative_name("配置")
+    assert !is_safe_relative_name("CON")
+    assert !is_safe_relative_name("bad ")
     assert !is_safe_relative_name("")
     assert !is_safe_relative_name("..")
     assert !is_safe_relative_name("a/b")
@@ -55,3 +58,120 @@ test "pbt format_uptime_hms min length" (seed: u64, mut random: std.Tape) {
     let s = format_uptime_hms(sec)
     assert s.len() >= 8
 }
+
+priv fn relative_path_rejected(raw: str) -> bool {
+    try {
+        let _ = validate_relative_path(raw)?
+        false
+    } catch {
+        PathError.Empty => true
+        PathError.Absolute => true
+        PathError.EmptySegment => true
+        PathError.Traversal => true
+        PathError.InvalidCharacter => true
+        PathError.ReservedName => true
+        PathError.TooLong => true
+    }
+}
+
+test "relative path validation normalizes safe paths and rejects traversal" {
+    assert validate_relative_path("Profiles\\Work/a.yaml")? == "Profiles/Work/a.yaml"
+    assert validate_relative_path("配置/节点.yaml")? == "配置/节点.yaml"
+    let bad: Vec<str> = ["", "/abs", "\\abs", "a//b", "Profiles//Work", "a/", "../x", "a/../b", "C:\\x", "a:b", "CON", "nul.txt", "COM1", "bad ", "bad."]
+    for raw in bad {
+        assert relative_path_rejected(raw)
+    }
+    let nul_bytes = std.bytes.of_str("a")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_byte(98u8)
+    let nul_path = nul_bytes.to_str()?
+    assert relative_path_rejected(nul_path)
+}
+
+test "known directory plan derives deterministic paths without filesystem I/O" {
+    let p = plan_known_directories(.Windows, "C:\\Users\\Alice", "daili")?
+    assert p.len() == 5u64
+    assert p[0].kind == .Home && p[0].path == "C:\\Users\\Alice"
+    assert p[1].kind == .AppData && p[1].path == "C:\\Users\\Alice\\AppData\\Roaming\\daili"
+    assert p[2].kind == .Profiles && p[2].path == "C:\\Users\\Alice\\AppData\\Roaming\\daili\\profiles"
+    assert p[3].kind == .Logs && p[3].path == "C:\\Users\\Alice\\AppData\\Roaming\\daili\\logs"
+    assert p[4].kind == .Core && p[4].path == "C:\\Users\\Alice\\AppData\\Roaming\\daili\\core"
+
+    let lp = plan_known_directories(.Linux, "/home/alice///", "daili")?
+    assert lp[0].path == "/home/alice"
+    assert lp[1].path == "/home/alice/.local/share/daili"
+    assert lp[2].path == "/home/alice/.local/share/daili/profiles"
+
+    let bad_id = try {
+        let _ = plan_known_directories(.Linux, "/home/a", "../etc")?
+        "ok"
+    } catch {
+        PathError.Traversal => "traversal"
+        e => fail e
+    }
+    assert bad_id == "traversal"
+
+    let bad_home = try {
+        let _ = plan_known_directories(.Windows, "   ", "daili")?
+        "ok"
+    } catch {
+        PathError.InvalidCharacter => "home"
+        e => fail e
+    }
+    assert bad_home == "home"
+}
+
+test "pbt relative path normalization is idempotent" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let parts: Vec<str> = ["Alpha", "Beta-1", "x_y", "配置"]
+    let a = parts[random.pick(4)].clone()
+    let b = parts[random.pick(4)].clone()
+    let raw = "${a}\\${b}"
+    let once = validate_relative_path(raw)?
+    assert once == "${a}/${b}"
+    let twice = validate_relative_path(once)?
+    assert once == twice
+    assert !once.contains("\\")
+    assert !once.contains("..")
+}
+
+test "pbt invalid relative path shapes are always rejected" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = match random.pick(12) {
+        0 => ""
+        1 => "."
+        2 => ".."
+        3 => "a/../b"
+        4 => "/root"
+        5 => "\\root"
+        6 => "a//b"
+        7 => "a/"
+        8 => "C:\\x"
+        9 => "CON"
+        10 => "lpt9.log"
+        _ => "bad*name"
+    }
+    assert relative_path_rejected(raw)
+}
+
+test "pbt known directory plans are stable across OS variants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let os = pick_os(random.pick(4))
+    let home = match os {
+        .Windows => "C:\\Users\\Alice"
+        .MacOS => "/Users/alice"
+        .Linux => "/home/alice"
+        _ => "/home/alice"
+    }
+    let p1 = plan_known_directories(os, home, "daili")?
+    let p2 = plan_known_directories(os, home, "daili")?
+    assert p1.len() == 5u64
+    assert p2.len() == 5u64
+    let i: u64 = 0
+    while i < p1.len() {
+        assert p1[i].kind == p2[i].kind
+        assert p1[i].path == p2[i].path
+        i += 1
+    }
+}
+

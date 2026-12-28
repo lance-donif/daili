@@ -1,0 +1,69 @@
+namespace daili_profile
+
+priv fn empty_state_entry() -> ProfileEntry {
+    ProfileEntry {
+        id: 0,
+        name: "",
+        kind: .Local,
+        url: "",
+        file_path: "",
+        updated_unix: 0,
+        active: false,
+    }
+}
+
+test "pbt profile store transitions preserve same-day and cross-day timestamps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let day_base: u64 = 1700000000 + t.pick(7) * 86400
+    let second_ts: u64 = if t.pick(2) == 0 {
+        day_base + t.pick(86399)
+    } else {
+        day_base + 86400 + t.pick(172800)
+    }
+    let store = new_store()
+    let first: u64 = add_profile(mut store, "first", .Local, "", "profiles/1.yaml", day_base) catch { _ => { assert false; 0 } }
+    let second: u64 = add_profile(mut store, "second", .Local, "", "profiles/2.yaml", second_ts) catch { _ => { assert false; 0 } }
+    assert(first == 1 && second == 2)
+    assert(store.active_id == .Some(1))
+    match find_profile(store.clone(), 1) {
+        .Some(e) => assert(e.updated_unix == day_base),
+        .None => assert false,
+    }
+    match find_profile(store.clone(), 2) {
+        .Some(e) => assert(e.updated_unix == second_ts),
+        .None => assert false,
+    }
+    validate_profile_store(store.clone()) catch { _ => assert false }
+    set_active_profile(mut store, second) catch { _ => assert false }
+    assert(store.active_id == .Some(2))
+    validate_profile_store(store.clone()) catch { _ => assert false }
+    let removed = remove_profile(mut store, second) catch { _ => { assert false; empty_state_entry() } }
+    assert(removed.id == 2)
+    assert(store.active_id == .Some(1))
+    validate_profile_store(store) catch { _ => assert false }
+}
+
+test "pbt profile validation rejects empty and forbidden definitions" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bad_name = match t.pick(4) {
+        0 => ""
+        1 => "   "
+        2 => "ok\nallowInsecure: true"
+        _ => "allowInsecure: true",
+    }
+    let rejected = try {
+        let store = new_store()
+        let _ = add_profile(mut store, bad_name.clone(), .Local, "", "profiles/1.yaml", t.pick(200000))?
+        false
+    } catch {
+        _ => true,
+    }
+    assert(rejected)
+    let valid_name = "profile-${t.pick(10000)}"
+    let store = new_store()
+    let id: u64 = add_profile(mut store, valid_name.clone(), .Local, "", "profiles/1.yaml", t.pick(200000)) catch {
+        _ => { assert false; 0u64 }
+    }
+    assert(id == 1)
+    validate_profile_store(store) catch { _ => assert false }
+}

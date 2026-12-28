@@ -79,9 +79,30 @@ fn strip_exe_suffix(name: str) -> str {
     }
 }
 
+priv fn has_parent_path_segment(path: str) -> bool {
+    let trimmed = path.trim()
+    let seg_start: u64 = if trimmed.len() >= 2u64 && trimmed.byte(1u64) == 58u8 { 2u64 } else { 0u64 }
+    let i: u64 = seg_start
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i == seg_start + 2u64 && trimmed.byte(seg_start) == 46u8 && trimmed.byte(seg_start + 1u64) == 46u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    trimmed.len() == seg_start + 2u64 && trimmed.byte(seg_start) == 46u8 && trimmed.byte(seg_start + 1u64) == 46u8
+}
+
 // Whitelist check on a full path (basename without an optional `.exe` must be whitelisted).
 pub fn is_allowed_binary_path(path: str) -> bool {
-    let base = basename_of(path.clone())
+    let trimmed = path.trim()
+    if trimmed.is_empty() || has_parent_path_segment(trimmed.clone()) {
+        return false
+    }
+    let base = basename_of(trimmed.clone())
     if base.is_empty() {
         return false
     }

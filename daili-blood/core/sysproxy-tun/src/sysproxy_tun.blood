@@ -18,6 +18,18 @@ pub struct TunConfig {
 }
 
 @derive(Copy, Eq, Show)
+pub enum TunInjectionError {
+    InvalidMtu { mtu: u64 }
+}
+
+// A validated injection plan. The private field prevents constructing an
+// invalid MTU state outside this package.
+@derive(Copy, Eq, Show)
+pub struct TunInjectionPlan {
+    priv config: TunConfig
+}
+
+@derive(Copy, Eq, Show)
 pub struct GuardState {
     pub enabled: bool
     pub consecutive_failures: u64
@@ -27,6 +39,82 @@ pub struct GuardState {
 
 pub fn validate_tun_mtu(mtu: u64) -> bool {
     mtu >= 1280 && mtu <= 9000
+}
+
+pub fn tun_stack_name(stack: TunStack) -> str {
+    match stack {
+        .System => "system"
+        .GVisor => "gvisor"
+        .Mixed => "mixed"
+    }
+}
+
+pub fn plan_tun_injection(config: TunConfig) -> TunInjectionPlan fails { TunInjectionError } {
+    if !validate_tun_mtu(config.mtu) {
+        fail TunInjectionError.InvalidMtu { mtu: config.mtu }
+    }
+    TunInjectionPlan { config: config }
+}
+
+pub fn tun_injection_config(plan: TunInjectionPlan) -> TunConfig {
+    plan.config
+}
+
+// Stable YAML fragment for the managed core's top-level `tun:` mapping.
+pub fn render_tun_injection_yaml(plan: TunInjectionPlan) -> str {
+    let c = plan.config
+    let en = if c.enable { "true" } else { "false" }
+    let ar = if c.auto_route { "true" } else { "false" }
+    let adi = if c.auto_detect_interface { "true" } else { "false" }
+    let sr = if c.strict_route { "true" } else { "false" }
+    let st = tun_stack_name(c.stack)
+    "tun:\n  enable: ${en}\n  stack: ${st}\n  auto-route: ${ar}\n  auto-detect-interface: ${adi}\n  strict-route: ${sr}\n  mtu: ${c.mtu}\n"
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdminCheckStrategy {
+    CheckTokenMembershipBuiltinAdministrators
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdminDetectionPlan {
+    pub strategy: AdminCheckStrategy
+    pub nt_authority_id: u8
+    pub sub_authority_count: u8
+    pub builtin_domain_rid: u32
+    pub admins_rid: u32
+    pub use_effective_token: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdminStatus {
+    Administrator
+    StandardUser
+}
+
+pub fn admin_detection_plan() -> AdminDetectionPlan {
+    AdminDetectionPlan {
+        strategy: .CheckTokenMembershipBuiltinAdministrators
+        nt_authority_id: 5u8
+        sub_authority_count: 2u8
+        builtin_domain_rid: 0x20u32
+        admins_rid: 0x220u32
+        use_effective_token: true
+    }
+}
+
+pub fn classify_admin_membership(is_admin_member: bool) -> AdminStatus {
+    if is_admin_member {
+        AdminStatus.Administrator
+    } else {
+        AdminStatus.StandardUser
+    }
+}
+
+// Real OS entry point; tests only exercise the pure plan/classification above.
+pub fn detect_admin_status() -> AdminStatus needs { daili_platform_win32.Win32TokenSys } fails { daili_platform_win32.Win32Error } {
+    let is_member = daili_platform_win32.is_current_process_administrator()?
+    classify_admin_membership(is_member)
 }
 
 pub fn record_guard_result(g: GuardState, ok: bool) -> GuardState {
@@ -57,7 +145,7 @@ priv fn trim_ascii(s: str) -> str {
         out.push_byte(s.byte(i))
         i += 1
     }
-    out.to_str() ?? ""
+    out.to_str() catch { std.Malformed { .. } => return s.clone() }
 }
 
 priv fn contains_str(items: Vec<str>, target: str) -> bool {

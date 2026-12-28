@@ -85,3 +85,111 @@ pub fn exit_lightweight(st: FeatState) -> FeatState {
 pub fn begin_quit(st: FeatState) -> FeatState {
     FeatState { mode: .Quitting, sys_proxy: st.sys_proxy, tun_mode: st.tun_mode, clash_mode: st.clash_mode.clone(), core_running: false, active_profile: st.active_profile.clone() }
 }
+
+@derive(Copy, Eq, Show)
+pub enum ActionPlanError {
+    InvalidProxyPort { port: u64 }
+    InvalidTunMtu { mtu: u64 }
+    InvalidAutostartPath
+    InvalidHotkeyId { id: i32 }
+    InvalidHotkeyVk { vk: u32 }
+}
+
+// A plan is pure data: building or storing it never touches the OS.
+@derive(Eq, Show)
+pub enum ActionPlan {
+    SystemProxy { plan: daili_platform_win32.WinProxyPlan }
+    Tun { plan: daili_sysproxy_tun.TunInjectionPlan }
+    Autostart { enabled: bool, exe_path: str }
+    HotkeyRegister { hwnd: u64, id: i32, modifiers: u32, vk: u32 }
+    HotkeyUnregister { hwnd: u64, id: i32 }
+}
+
+// Explicit result boundary: platform calls were actually attempted and
+// succeeded, or the action stopped at a core config plan.
+@derive(Copy, Eq, Show)
+pub enum ActionExecution {
+    PlatformApplied
+    ConfigPlanOnly
+}
+
+@derive(Copy, Eq, Show)
+pub struct HotkeyModifierFlags {
+    pub ctrl: bool
+    pub alt: bool
+    pub shift: bool
+    pub win: bool
+    pub norepeat: bool
+}
+
+pub fn plan_sysproxy_action(enabled: bool, port: u64) -> ActionPlan fails { ActionPlanError } {
+    if (port == 0u64 || port > 65535u64) {
+        fail ActionPlanError.InvalidProxyPort { port: port }
+    }
+    ActionPlan.SystemProxy { plan: daili_platform_win32.make_proxy_plan(enabled, port) }
+}
+
+pub fn plan_tun_action(config: daili_sysproxy_tun.TunConfig) -> ActionPlan fails { ActionPlanError } {
+    let plan = daili_sysproxy_tun.plan_tun_injection(config) catch {
+        daili_sysproxy_tun.TunInjectionError.InvalidMtu { mtu } => fail ActionPlanError.InvalidTunMtu { mtu: mtu }
+    }
+    ActionPlan.Tun { plan: plan }
+}
+
+pub fn plan_autostart_action(enabled: bool, exe_path: str) -> ActionPlan fails { ActionPlanError } {
+    if (enabled && !daili_platform_win32.is_valid_autostart_exe_path(exe_path)) {
+        fail ActionPlanError.InvalidAutostartPath
+    }
+    ActionPlan.Autostart { enabled: enabled, exe_path: exe_path.clone() }
+}
+
+pub fn plan_hotkey_register_action(
+    hwnd: u64,
+    id: i32,
+    flags: HotkeyModifierFlags,
+    vk: u32,
+) -> ActionPlan fails { ActionPlanError } {
+    if (!daili_platform_win32.is_valid_app_hotkey_id(id)) {
+        fail ActionPlanError.InvalidHotkeyId { id: id }
+    }
+    if (!daili_platform_win32.is_valid_virtual_key(vk)) {
+        fail ActionPlanError.InvalidHotkeyVk { vk: vk }
+    }
+    let modifiers = daili_platform_win32.build_hotkey_modifiers(flags.ctrl, flags.alt, flags.shift, flags.win, flags.norepeat)
+    ActionPlan.HotkeyRegister { hwnd: hwnd, id: id, modifiers: modifiers, vk: vk }
+}
+
+pub fn plan_hotkey_unregister_action(hwnd: u64, id: i32) -> ActionPlan fails { ActionPlanError } {
+    if (!daili_platform_win32.is_valid_app_hotkey_id(id)) {
+        fail ActionPlanError.InvalidHotkeyId { id: id }
+    }
+    ActionPlan.HotkeyUnregister { hwnd: hwnd, id: id }
+}
+
+// Real OS dispatch. Callers must provide the platform FFI services; tests never invoke this.
+pub fn execute_action(plan: ActionPlan) -> ActionExecution needs {
+    daili_platform_win32.Win32RegSys,
+    daili_platform_win32.WinInetSys,
+    daili_platform_win32.Win32HotKeySys,
+} fails { daili_platform_win32.Win32Error } {
+    match plan {
+        ActionPlan.SystemProxy { plan: proxy } => {
+            let _ = daili_platform_win32.apply_system_proxy(proxy)?
+            ActionExecution.PlatformApplied
+        }
+        ActionPlan.Tun { plan: _ } => ActionExecution.ConfigPlanOnly,
+        ActionPlan.Autostart { enabled: enabled, exe_path: exe_path } => {
+            let _ = daili_platform_win32.set_autostart_enabled(enabled, exe_path)?
+            ActionExecution.PlatformApplied
+        }
+        ActionPlan.HotkeyRegister { hwnd: hwnd, id: id, modifiers: modifiers, vk: vk } => {
+            let _ = daili_platform_win32.register_global_hotkey(hwnd, id, modifiers, vk)?
+            ActionExecution.PlatformApplied
+        }
+        ActionPlan.HotkeyUnregister { hwnd: hwnd, id: id } => {
+            let _ = daili_platform_win32.unregister_global_hotkey(hwnd, id)?
+            ActionExecution.PlatformApplied
+        }
+    }
+}
+

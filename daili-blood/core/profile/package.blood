@@ -1,10 +1,12 @@
 Package {
     name: "daili_profile"
     version: "0.1.0"
-    caps: [.Fs]
+    caps: [.Fs, .Clock, .Env, .Random, .Stdio]
     deps: [
         Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
         Dep { name: "daili_config", source: .Path { path: "../config" }, caps: [] },
+        Dep { name: "daili_config_render", source: .Path { path: "../config-render" }, caps: [] },
+        Dep { name: "daili_enhance_engine", source: .Path { path: "../enhance-engine" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
     ]
     windows: Windows {
         product: "daili"
