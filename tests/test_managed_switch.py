@@ -39,11 +39,14 @@ class ManagedSwitch(unittest.TestCase):
                 try:
                     rpc_port = json.loads(proc.stdout.readline())["port"]
                     with socket.create_connection(("127.0.0.1", rpc_port), timeout=6) as sock, sock.makefile() as reader:
-                        def switch(core):
-                            line = dict(jsonrpc="2.0", id=1, token="fixture", method="change_clash_core",
-                                        params={"core": core})
+                        def rpc(method, **params):
+                            line = dict(jsonrpc="2.0", id=1, token="fixture", method=method,
+                                        params=params)
                             sock.sendall((json.dumps(line) + "\n").encode())
                             return json.loads(reader.readline())
+
+                        def switch(core):
+                            return rpc("change_clash_core", core=core)
 
                         for _ in range(50):
                             try:
@@ -53,11 +56,18 @@ class ManagedSwitch(unittest.TestCase):
                                 time.sleep(.05)
                         else:
                             self.fail("initial controller did not start")
+                        logs = rpc("get_clash_logs")["result"]
+                        self.assertEqual(logs["source"], "managed-core")
+                        self.assertIn(str(port), logs["content"])
+                        self.assertIn("error", rpc("get_clash_logs", unknown=True))
+                        self.assertTrue(rpc("clear_logs")["result"]["cleared"])
+                        self.assertNotIn(str(port), rpc("get_clash_logs")["result"]["content"])
                         self.assertFalse(switch("mihomo")["result"]["changed"])
                         self.assertEqual(switch("../mihomo")["error"]["code"], -32602)
                         self.assertEqual(switch("xray")["error"]["code"], -32003)
                         self.assertTrue(switch("verge-mihomo")["result"]["changed"])
                         other = version()
+                        self.assertIn(str(port), rpc("get_clash_logs")["result"]["content"])
                         self.assertNotEqual(original, other)
                         self.assertEqual(switch("verge-mihomo-alpha")["error"]["code"], -32603)
                         self.assertEqual(version(), other)

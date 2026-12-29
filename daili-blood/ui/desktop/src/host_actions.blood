@@ -52,7 +52,7 @@ pub fn desktop_action(cfg: IpcClientConfig, action: str, value: str) -> IpcCallO
     if action == "stop_core" { return rpc_stop_core(cfg, mut ids) }
     if action == "restart_core" { return rpc_restart_core(cfg, mut ids) }
     if action == "change_clash_core" { return rpc_change_clash_core(cfg, mut ids, value) }
-    if action == "install_service" || action == "uninstall_service" || action == "open_devtools" || action == "check_update" {
+    if action == "get_clash_logs" || action == "get_runtime_logs" || action == "install_service" || action == "uninstall_service" || action == "open_devtools" || action == "check_update" {
         return ipc_call(cfg, next_rpc_id(mut ids), action, "{}")
     }
     .Err { err: .RpcFailed { code: -32601i64, message: "unknown desktop action" } }

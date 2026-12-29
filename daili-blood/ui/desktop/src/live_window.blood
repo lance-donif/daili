@@ -8,6 +8,7 @@ pub enum LiveMsg {
     Dismiss
     Page { next: bool }
     ConfirmClose
+    ToggleLogs
 }
 
 pub struct LivePanel {
@@ -19,6 +20,7 @@ pub struct LivePanel {
     dialog: str = ""
     offset: u64 = 0u64
     confirming: bool = false
+    paused: bool = false
     uploads: Vec<u64> = []
     downloads: Vec<u64> = []
 }
@@ -95,7 +97,12 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
             if s.pending == s.page { s.body = body } else { s.dialog = live_diagnostic(s.pending.clone(), body) }
             s.pending = ""
         }
+        .ToggleLogs => { s.paused = !s.paused }
         .Refresh => {
+            if s.paused && (s.page == "get_clash_logs" || s.page == "get_runtime_logs") {
+                cmds.after(std.time.seconds(1), .Refresh)
+                return
+            }
             if s.pending == "" && s.dialog == "" { s.pending = s.page.clone() }
             cmds.after(std.time.seconds(1), .Refresh)
         }
@@ -119,6 +126,21 @@ fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
         }
     }
     let .Some(result) = doc.root().get("result") else { return }
+    if result.get("content") is .Some(content) {
+        let lines = (content.as_str() ?? "").lines()
+        let filter = s.query.value.lower()
+        let cursor = lines.len()
+        let count = 0u64
+        while cursor > 0u64 && count < 14u64 {
+            cursor -= 1u64
+            let line = lines[cursor].clone()
+            if filter != "" && !line.lower().contains(filter.clone()) { continue }
+            v.text("line${cursor}", line, ui.StyleId.none())
+            count += 1u64
+        }
+        if count == 0u64 { v.text("empty", "No matching log entries", ui.StyleId.none()) }
+        return
+    }
     if result.get("providers") is .Some(providers) {
         let iter = providers.fields()
         let count = 0u64
@@ -193,6 +215,8 @@ fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
                 live_button(mut v, "get_rules", "Rules", "")
                 live_button(mut v, "get_rule_providers", "Rule providers", "")
                 live_button(mut v, "get_traffic_sample", "Traffic", "")
+                live_button(mut v, "get_clash_logs", "Core logs", "")
+                live_button(mut v, "get_runtime_logs", "App logs", "")
                 live_button(mut v, "open_devtools", "Inspector", "")
                 live_button(mut v, "check_update", "Updates", "")
             }
@@ -207,6 +231,9 @@ fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
                 live_button(mut v, "uninstall_service", "Remove unit", "")
             }
             ui.kit.field(mut v, "query", "Search", s.query, .Dark, |move c| LiveMsg.Search { change: move c })
+            if s.page == "get_clash_logs" || s.page == "get_runtime_logs" {
+                ui.kit.button(mut v, "pause", if s.paused { "Resume" } else { "Pause" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ToggleLogs)
+            }
             if s.page == "get_connections" { live_button(mut v, "close_all_connections", "Close all", "") }
             if s.page == "get_traffic_sample" {
                 v.text("up", "Upload Δ bytes (log₈)  ${traffic_plot(s.uploads)}", ui.StyleId.none())

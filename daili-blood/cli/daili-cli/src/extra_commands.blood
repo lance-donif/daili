@@ -243,6 +243,7 @@ fn load_ipc_controller_port(config_path: str) -> u16 needs { std.sys.Env, std.sy
 pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let port_req: u64 = 0u64
     let token = ""
+    let logs = ManagedLogs {}
     let clients = 1u64
     let mihomo_flag = ""
     let config_flag = ""
@@ -385,7 +386,7 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
         while open {
             match daili_proxy_ipc.recv_next_frame(conn, mut frame_state, cfg.clone()) {
                 daili_proxy_ipc.FrameOutcome.Line { text } => {
-                    if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone(), mut svc, mut spawned_core, config_path.clone(), mihomo_bin.clone()) {
+                    if !send_response(conn, home.clone(), tok.clone(), text, ctrl_port, ctrl_secret.clone(), mut svc, mut spawned_core, config_path.clone(), mihomo_bin.clone(), mut logs) {
                         return cli_err("ipc-serve: write failed", 1)
                     }
                 }
@@ -668,6 +669,7 @@ fn send_response(
     mut spawned_core: Option<std.sys.IoChild>,
     config_path: str,
     primary: str,
+    mut logs: ManagedLogs,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
@@ -692,6 +694,36 @@ fn send_response(
             return send_frame_checked(conn, err_wire, "ipc-serve")
         }
         .None => {},
+    }
+    if !config_path.is_empty() && !svc.core_binary_path.is_empty() {
+        let prev = move spawned_core
+        match prev {
+            .Some(ch) => {
+                drain_core_logs(mut logs, mut ch)
+                spawned_core = .Some(ch)
+            }
+            .None => { spawned_core = .None }
+        }
+        if meta.method == "get_clash_logs" || meta.method == "clear_logs" {
+            let validated = daili_ipc_router.dispatch_line_with_controller(home, tok, trimmed, ctrl_port, ctrl_secret)
+            let .Some(wire) = validated else { return true }
+            let envelope = std.json.Doc.parse(wire.clone()) catch {
+                _ => return send_frame_checked(conn, wire, "ipc-serve")
+            }
+            if envelope.root().get("result") is .Some(_) {
+                if meta.method == "clear_logs" {
+                    logs = ManagedLogs {}
+                } else {
+                    let body = "{\"source\":\"managed-core\",\"content\":${json_escape(logs.text.clone())}}"
+                    return send_frame_checked(conn, core_jsonrpc_ok(meta.id_json, body), "ipc-serve")
+                }
+            }
+            return send_frame_checked(conn, wire, "ipc-serve")
+        }
+        if meta.method == "stop_core" || meta.method == "restart_core" || meta.method == "change_clash_core" {
+            logs.stdout.clear()
+            logs.stderr.clear()
+        }
     }
     match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path, primary) {
         .Some(resp) => return send_frame_checked(conn, resp, "ipc-serve"),

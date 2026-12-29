@@ -82,3 +82,7 @@ Linux 运行 tests/test_managed_switch.py 时，DAILI_CLI_BIN 指向编译后的
 在仓库根目录设置 DAILI_E2E_XRAY_BIN、DAILI_E2E_MIHOMO_BIN、DAILI_CLI_BIN 指向 Xray-core、Mihomo 和编译的 Blood CLI。运行 python3 tests/e2e-xray/run_e2e.py 和 python3 tests/e2e-mihomo-xray/run_test.py。后者会启动真实 Xray SOCKS 进程，在 Mihomo 仍运行时停止 Xray 并验证请求失败，防止 NO_PROXY 绕过代理产生假绿。
 
 也可以运行 python3 tests/e2e-mihomo-xray/xraymock.py --xray /tmp/xray/xray。此测试启动器把配置经标准输入交给 Xray，仅允许回环目标。标准输出提供通过 SOCKS5 握手后的临时端口和进程号，Ctrl+C 关闭。脚本不包含内核二进制。
+
+### 托管日志
+
+ipc-serve 收到已鉴权的请求时，限量读取受管内核的标准输出和错误输出。get_clash_logs 返回最近 8 KiB 的完整日志行，每行最多保留 4096 字节，clear_logs 同时清空内存记录和本地日志。实验窗口的 Core logs 每秒刷新，最新记录在上方，可暂停或按关键词过滤。App logs 读取运行时文件。当前是按请求轮询，未实现后台推送，长时间没有请求时不会持续排空管道。

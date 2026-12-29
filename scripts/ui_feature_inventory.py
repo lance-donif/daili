@@ -472,7 +472,7 @@ PAGES: list[dict[str, Any]] = [
                 ["get_clash_logs"],
                 "daili_ipc_router",
                 "implemented",
-                "jsonrpc_bridge 已实现 get_clash_logs。",
+                "托管模式读取内核 stdout 和 stderr，窗口每秒轮询最近 8 KiB，支持暂停和关键字过滤。独立桥接读取文件。",
             ),
             opt(
                 "logs.runtime_logs",

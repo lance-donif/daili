@@ -99,7 +99,7 @@
 
 | 选项 ID | 功能/选项 | 状态枚举 | 后端 IPC 方法 | Blood 模块 | 实现状态 | 说明 |
 |---|---|---|---|---|---|---|
-| `logs.clash_stream` | Clash 内核日志视图 | `streaming`, `paused`, `empty`, `loading`, `error` | `get_clash_logs` | `daili_ipc_router` | `implemented` | jsonrpc_bridge 已实现 get_clash_logs。 |
+| `logs.clash_stream` | Clash 内核日志视图 | `streaming`, `paused`, `empty`, `loading`, `error` | `get_clash_logs` | `daili_ipc_router` | `implemented` | 托管模式读取内核 stdout 和 stderr，窗口每秒轮询最近 8 KiB，支持暂停和关键字过滤。独立桥接读取文件。 |
 | `logs.runtime_logs` | 应用运行时日志视图 | `loaded`, `empty`, `loading`, `error` | `get_runtime_logs` | `daili_ipc_router` | `implemented` | jsonrpc_bridge 已实现 get_runtime_logs。 |
 | `logs.level_filter` | 日志级别筛选 | `all`, `debug`, `info`, `warning`, `error`, `silent` | — | `daili_desktop (ui_page_logs)` | `implemented` | ui_page_logs 已实现日志级别筛选、搜索、暂停与清空。 |
 | `logs.clear` | 清空日志（二次确认） | `idle`, `confirming`, `clearing`, `cleared`, `error` | `clear_logs` | `daili_ipc_router` | `implemented` | 触发 modal_confirm_danger，确认后调用 clear_logs。 |

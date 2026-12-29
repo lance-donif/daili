@@ -1,0 +1,66 @@
+namespace daili_cli_extra
+
+// Keep complete lines only, with independent UTF-8 fragments for both pipes.
+// 8 KiB remains within the IPC frame even after JSON control-byte escaping.
+pub struct ManagedLogs {
+    text: str = ""
+    stdout: std.bytes.Bytes = std.bytes.Bytes.new()
+    stderr: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn append_complete(mut text: str, mut fragment: std.bytes.Bytes, input: std.bytes.Bytes) {
+    let i = 0u64
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    while i < input.len() {
+        let b = input.byte(i)
+        i += 1u64
+        if b == 10u8 {
+            let line = fragment.to_str() catch { _ => "[invalid UTF-8]" }
+            out.push_str(line)
+            out.push_byte(10u8)
+            fragment.clear()
+        } else if fragment.len() < 4096u64 {
+            fragment.push_byte(b)
+        }
+    }
+    let start = 0u64
+    if out.len() > 8192u64 {
+        start = out.len() - 8192u64
+        while start < out.len() && out.byte(start - 1u64) != 10u8 { start += 1u64 }
+    }
+    text = out.to_str_range(start, out.len()) catch { _ => "" }
+}
+
+pub fn drain_core_logs(mut logs: ManagedLogs, mut child: std.sys.IoChild) {
+    let rounds = 0u64
+    while rounds < 4u64 {
+        let stdout = std.bytes.Bytes.new()
+        let stderr = std.bytes.Bytes.new()
+        let n = child.read_stdout_within(mut stdout, 0u64) catch { _ => 0u64 }
+        let m = child.read_stderr_within(mut stderr, 0u64) catch { _ => 0u64 }
+        if n == 0u64 && m == 0u64 { return }
+        if n > 0u64 { append_complete(mut logs.text, mut logs.stdout, stdout) }
+        if m > 0u64 { append_complete(mut logs.text, mut logs.stderr, stderr) }
+        rounds += 1u64
+    }
+}
+
+test "managed logs retain split UTF-8 lines and evict whole records" {
+    let logs = ManagedLogs {}
+    let a = std.bytes.Bytes.new()
+    a.push_byte(195u8)
+    append_complete(mut logs.text, mut logs.stdout, a)
+    assert logs.text == ""
+    let b = std.bytes.Bytes.new()
+    b.push_byte(169u8)
+    b.push_byte(10u8)
+    append_complete(mut logs.text, mut logs.stdout, b)
+    assert logs.text == "é\n"
+    let block = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 1000u64 { block.push_str("0123456789\n")
+        i += 1u64 }
+    append_complete(mut logs.text, mut logs.stdout, block)
+    assert logs.text.len() <= 8192u64 && logs.text.starts_with("0123456789\n")
+}

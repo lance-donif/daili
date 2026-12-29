@@ -959,7 +959,7 @@
           ],
           "blood_module": "daili_ipc_router",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 get_clash_logs。"
+          "notes": "托管模式读取内核 stdout 和 stderr，窗口每秒轮询最近 8 KiB，支持暂停和关键字过滤。独立桥接读取文件。"
         },
         {
           "id": "logs.runtime_logs",
