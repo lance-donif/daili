@@ -88,7 +88,57 @@ jobs:
         shell: pwsh
         run: |
           blood pkg fetch
-          blood check
+
+      - name: Workaround upstream anomalyco/blood#214 (Clang 20+ <wchar.h> __asm__ in ui.desktop)
+        shell: pwsh
+        run: |
+          @'
+          import os, pathlib, stat, subprocess, sys
+          cache = pathlib.Path(os.environ["BLOOD_CACHE_DIR"]) / "v1" / "pkgs"
+          target = cache / "e4e07d8590da911b14f8192064170dc51ec9303924499fd6263daef58aa12a50" / "win" / "desktop_win.c"
+          if not target.is_file():
+              matches = list(cache.glob("*/win/desktop_win.c"))
+              if len(matches) != 1:
+                  raise SystemExit(f"Expected 1 desktop_win.c under {cache}, found {matches}")
+              target = matches[0]
+          os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+          src = target.read_text(encoding="utf-8")
+          inc = "#include <wchar.h>"
+          helpers = (
+              "static bool desktop_has_nul_w(const wchar_t *p, size_t n) {\n"
+              "    for (size_t i = 0; i < n; i++) { if (p[i] == L'\\0') return true; }\n"
+              "    return false;\n"
+              "}\n"
+              "static size_t desktop_wcslen(const wchar_t *s) {\n"
+              "    size_t n = 0; while (s[n] != L'\\0') n++; return n;\n"
+              "}"
+          )
+          assert src.count(inc) == 1, f"expected 1 {inc}"
+          assert src.count("wmemchr(wpath, L'\\0', wlen) != NULL") == 1, "expected 1 wmemchr"
+          assert src.count("wcslen(wpath)") == 2, f"expected 2 wcslen, got {src.count('wcslen(wpath)')}"
+          src = src.replace(inc, helpers, 1)
+          src = src.replace("wmemchr(wpath, L'\\0', wlen) != NULL", "desktop_has_nul_w(wpath, wlen)", 1)
+          src = src.replace("wcslen(wpath)", "desktop_wcslen(wpath)")
+          target.write_text(src, encoding="utf-8")
+          print(f"Patched {target} for anomalyco/blood#214")
+          clang = os.environ["BLOOD_CC"]
+          inc_dir = target.parent.parent
+          p = subprocess.run(
+              [clang, "-E", "-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", f"-I{inc_dir}", str(target)],
+              capture_output=True, text=True, encoding="utf-8", errors="replace"
+          )
+          print(f"preprocess rc={p.returncode}")
+          asm_hits = [line.strip()[:160] for line in p.stdout.splitlines() if "__asm__" in line]
+          print(f"preprocessed __asm__ lines: {len(asm_hits)}")
+          for h in asm_hits[:10]:
+              print("  ASM:", h)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Blood #214 workaround script failed" }
+
+      - name: Check workspace
+        working-directory: daili-blood
+        shell: pwsh
+        run: blood check
 
       - name: Run Blood native test suite
         working-directory: daili-blood
