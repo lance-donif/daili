@@ -1,0 +1,999 @@
+namespace bloodjs
+
+// Property attributes and descriptors, preventExtensions / seal / freeze, and Reflect.
+//
+// An own property is writable, enumerable and configurable unless its object also has a slot with one of the
+// ATTR_* prefixes and the property's name. `Shape.marked` tells whether a shape has such slots, so ordinary
+// objects pay nothing for them. `Shape.level` and `JsArray.level` hold what preventExtensions, seal and freeze
+// took away from the whole object. Elements and `length` of an array have no attributes of their own.
+
+// As long as ACC_GET, so that names cut the same way.
+pub const ATTR_HIDDEN: str = "\x01_hid_"    // not enumerable
+pub const ATTR_READONLY: str = "\x01_rdo_"  // not writable
+pub const ATTR_FIXED: str = "\x01_fix_"     // not configurable
+
+priv const NAT_OBJ_DEFINE_PROPS: u32 = 275u32
+priv const NAT_OBJ_GET_DESC: u32 = 276u32
+priv const NAT_OBJ_GET_DESCS: u32 = 277u32
+priv const NAT_OBJ_PREVENT_EXT: u32 = 278u32
+priv const NAT_OBJ_IS_EXTENSIBLE: u32 = 279u32
+priv const NAT_OBJ_SEAL: u32 = 280u32
+priv const NAT_OBJ_IS_SEALED: u32 = 281u32
+priv const NAT_REFLECT_APPLY: u32 = 282u32
+priv const NAT_REFLECT_CONSTRUCT: u32 = 283u32
+priv const NAT_REFLECT_DEFINE_PROP: u32 = 284u32
+priv const NAT_REFLECT_DELETE: u32 = 285u32
+priv const NAT_REFLECT_GET_DESC: u32 = 286u32
+priv const NAT_REFLECT_GET_PROTO: u32 = 287u32
+priv const NAT_REFLECT_SET_PROTO: u32 = 288u32
+priv const NAT_REFLECT_IS_EXTENSIBLE: u32 = 289u32
+priv const NAT_REFLECT_PREVENT_EXT: u32 = 290u32
+
+/// An own property with its attributes. `value` or `get` and `set`, by `accessor`; the others are undefined.
+@derive(Copy, Eq)
+priv struct OwnProp {
+    accessor: bool
+    value: u64
+    get: u64
+    set: u64
+    writable: bool
+    enumerable: bool
+    configurable: bool
+}
+
+// Fields of a descriptor object, in the order they are read.
+priv const DESC_ENUMERABLE: u64 = 0u64
+priv const DESC_CONFIGURABLE: u64 = 1u64
+priv const DESC_VALUE: u64 = 2u64
+priv const DESC_WRITABLE: u64 = 3u64
+priv const DESC_GET: u64 = 4u64
+priv const DESC_SET: u64 = 5u64
+priv fn desc_fields(vm: Vm) -> [u32; 6] { [vm.wk.enumerable, vm.wk.configurable, vm.wk.value, vm.wk.writable, vm.wk.get, vm.wk.set] }
+
+/// A descriptor given by a script: the fields present, and their values (booleans converted).
+@derive(Copy, Eq)
+priv struct PropDesc {
+    has: [bool; 6]
+    vals: [u64; 6]
+}
+
+/// The descriptor of an ordinary assignment to a new property.
+priv fn plain_desc(v: u64) -> PropDesc {
+    PropDesc { has: [true, true, true, true, false, false], vals: [VAL_TRUE, VAL_TRUE, v, VAL_TRUE, VAL_UNDEFINED, VAL_UNDEFINED] }
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------
+
+priv fn is_attr_name(s: str) -> bool { is_marked(s) && (s.starts_with(ATTR_HIDDEN) || s.starts_with(ATTR_READONLY) || s.starts_with(ATTR_FIXED)) }
+
+/// Slots that are not properties a script can see: they can be added to and written in frozen objects, as private names can.
+priv fn is_internal_name(s: str) -> bool { is_marked(s) && !s.starts_with(ESCAPED_KEY) && !s.starts_with(KEY_SYMBOL) }
+
+/// Record what slot name `slot` (with id `id`) stands for, if it is an accessor half or an attribute.
+priv fn note_slot_name(mut vm: Vm, slot: str, id: u32) {
+    if slot.len() < ACC_LEN || slot.byte(0) != 1u8 { return }
+    if slot.starts_with(KEY_GONE) { vm.fn_objs.any_gone = true; return }
+    let is_acc: bool = is_accessor_name(slot)
+    if !is_acc && !is_attr_name(slot) { return }
+    // A string of a script can look like such names too, one in front of the other: only the last one stands for something
+    let name: str = slot[ACC_LEN..slot.len()]
+    if is_accessor_name(name) || is_attr_name(name) { return }
+    if is_acc { note_accessor(mut vm, slot, id); return }
+    let name_id: u32 = intern_name(mut vm, slot[ACC_LEN..slot.len()].clone())
+    if vm.attrs.get_cloned(name_id) is .Some(idx) {
+        let a: AttrIds = vm.attr_entries[idx]
+        if slot.starts_with(ATTR_HIDDEN) { a.hidden = id } else if slot.starts_with(ATTR_READONLY) { a.readonly = id } else { a.fixed = id }
+        vm.attr_entries[idx] = a
+    } else {
+        let a: AttrIds = AttrIds { hidden: NO_PID, readonly: NO_PID, fixed: NO_PID }
+        if slot.starts_with(ATTR_HIDDEN) { a.hidden = id } else if slot.starts_with(ATTR_READONLY) { a.readonly = id } else { a.fixed = id }
+        let idx: u64 = vm.attr_entries.len()
+        vm.attr_entries.push(a)
+        vm.attrs.insert(name_id, idx)
+    }
+}
+
+priv fn attr_ids(vm: Vm, key_id: u32) -> AttrIds {
+    if vm.attrs.get_cloned(key_id) is .Some(idx) { vm.attr_entries[idx] } else { AttrIds { hidden: NO_PID, readonly: NO_PID, fixed: NO_PID } }
+}
+
+/// Is own data property `key_id` of objects of this shape read-only?
+priv fn is_readonly(vm: Vm, shape: u32, key_id: u32) -> bool {
+    let i: u64 = shape.to_u64()
+    if vm.shapes[i].level == FROZEN && !is_internal_name(vm.strings[key_id.to_u64()]) { return true }
+    vm.shapes[i].marked && vm.shape_find_slot(shape, attr_ids(vm, key_id).readonly).is_some()
+}
+
+/// Is own property `key_id` of objects of this shape impossible to delete and to redefine?
+priv fn is_fixed(vm: Vm, shape: u32, key_id: u32) -> bool {
+    let i: u64 = shape.to_u64()
+    vm.shapes[i].level >= SEALED || (vm.shapes[i].marked && vm.shape_find_slot(shape, attr_ids(vm, key_id).fixed).is_some())
+}
+
+/// A global data binding can also exist without a descriptor slot.
+priv fn has_slot(vm: Vm, oid: u32, id: u32) -> bool {
+    slot_of(vm, oid.to_u64(), id).is_some() || (oid == vm.global_this_oid && vm.globals.contains(id))
+}
+
+priv fn has_attr_key(vm: Vm, keys: [u32]) -> bool {
+    for k in keys { if is_attr_name(vm.strings[k.to_u64()]) { return true } }
+    false
+}
+
+/// Is `length` of array `aid` read-only (frozen or marked non-writable)?
+priv fn arr_length_readonly(vm: Vm, aid: u64) -> bool {
+    if vm.arrays[aid].level == FROZEN { return true }
+    let oid: u32 = vm.arrays[aid].props_oid
+    oid != NO_PID && is_readonly(vm, vm.objects[oid.to_u64()].shape_id, vm.wk.length)
+}
+
+/// A getter or setter slot, even if its value is undefined.
+priv fn has_accessor_slot(vm: Vm, oid: u32, key: u32) -> bool {
+    if oid == NO_PID || vm.accessors.len() == 0u64 { return false }
+    let (g, s) = get_acc_pair(vm, key)
+    (g != NO_PID && slot_of(vm, oid.to_u64(), g).is_some()) || (s != NO_PID && slot_of(vm, oid.to_u64(), s).is_some())
+}
+
+/// Does array `aid` have an own element at `idx` (not a hole)?
+@inline(always)
+priv fn arr_has_own_elem(vm: Vm, aid: u64, idx: u64) -> bool {
+    if idx >= vm.arrays[aid].elems.len() { return false }
+    if vm.arrays[aid].elems[idx] != VAL_TDZ { return true }
+    let oid: u32 = vm.arrays[aid].props_oid
+    if oid == NO_PID || vm.accessors.len() == 0u64 { return false }
+    if vm.str_intern.get_cloned("${idx}") is .Some(key) { has_accessor_slot(vm, oid, key) } else { false }
+}
+
+/// Does array `aid` have element `idx` as an own property or on its prototype chain?
+@inline(always)
+priv fn arr_has_elem(mut vm: Vm, aid: u64, idx: u64) -> bool fails { JsError } {
+    if arr_has_own_elem(vm, aid, idx) { return true }
+    let a: u64 = val_arr(aid.to_u32())
+    if native_props_link(vm, a) != NO_PID { return op_in_helper(mut vm, val_f64(idx.to_f64()), a, false)? == VAL_TRUE }
+    if !vm.fn_objs.known_changed || vm.lib_protos.is_empty() { return false }
+    arr_has_elem_proto(mut vm, idx)?
+}
+
+@cold
+priv fn arr_has_elem_proto(mut vm: Vm, idx: u64) -> bool fails { JsError } {
+    let .Some(key) = vm.str_intern.get_cloned("${idx}") else { return false }
+    if find_prop(mut vm, vm.lib_protos[LIB_ARRAY], key, false)?.kind != PROP_NONE { return true }
+    find_prop(mut vm, vm.lib_protos[LIB_OBJECT], key, false)?.kind != PROP_NONE
+}
+
+/// Element `idx` of array `recv` (`aid`), invoking its getter if it is an accessor element.
+@inline(always)
+priv fn arr_elem_at(mut vm: Vm, recv: u64, aid: u64, idx: u64) -> u64 fails { JsError } {
+    if idx < vm.arrays[aid].elems.len() {
+        let ev: u64 = vm.arrays[aid].elems[idx]
+        if ev != VAL_TDZ { return ev }
+    } else if !vm.fn_objs.known_changed && vm.arrays[aid].props_oid == NO_PID {
+        return VAL_UNDEFINED
+    }
+    arr_elem_get_slow(mut vm, recv, idx)?
+}
+
+@cold
+priv fn arr_elem_get_slow(mut vm: Vm, recv: u64, idx: u64) -> u64 fails { JsError } {
+    let aid: u64 = as_id(recv).to_u64()
+    if !vm.fn_objs.known_changed && (aid >= vm.arrays.len() || vm.arrays[aid].props_oid == NO_PID) { return VAL_UNDEFINED }
+    vm.get_prop(recv, vm.intern_checked("${idx}")?)?
+}
+
+/// Drop accessor and attribute slots for element `key` from array property object `oid`.
+priv fn drop_arr_elem_slots(mut vm: Vm, oid: u32, key: u32) fails { JsError } {
+    let ids: AttrIds = attr_ids(vm, key)
+    let (g, s) = get_acc_pair(vm, key)
+    drop_slots(mut vm, oid, [g, s, ids.hidden, ids.readonly, ids.fixed])?
+}
+
+/// Shrink array `aid` to `new_len`, checking for non-configurable elements from the end down.
+/// Returns `Some(blocking_idx)` if a non-configurable element stopped truncation (having truncated down to `blocking_idx + 1`).
+priv fn shrink_array_checked(mut vm: Vm, aid: u64, new_len: u64) -> Option<u64> fails { JsError } {
+    let cur: u64 = vm.arrays[aid].elems.len()
+    if new_len >= cur { return .None }
+    if vm.arrays[aid].level >= SEALED { return .Some(cur - 1u64) }
+    let oid: u32 = vm.arrays[aid].props_oid
+    if oid == NO_PID {
+        vm.arrays[aid].elems.truncate(new_len)
+        return .None
+    }
+    let i: u64 = cur
+    while i > new_len {
+        i -= 1u64
+        let ks: str = "${i}"
+        if arr_has_own_elem(vm, aid, i) && vm.str_intern.get_cloned(ks) is .Some(key) {
+            let shape: u32 = vm.objects[oid.to_u64()].shape_id
+            if is_fixed(vm, shape, key) {
+                vm.arrays[aid].elems.truncate(i + 1u64)
+                return .Some(i)
+            }
+            drop_arr_elem_slots(mut vm, oid, key)?
+        }
+    }
+    vm.arrays[aid].elems.truncate(new_len)
+    .None
+}
+
+/// Own property `key` of `v`.
+priv fn own_property(mut vm: Vm, v: u64, key: u32) -> Option<OwnProp> fails { JsError } {
+    if is_proxy_val(vm, v) { return proxy_get_own_prop(mut vm, v, key)? }
+    if vm.is_module_namespace(v) { return esm_ns_own_property(mut vm, v, key)? }
+    charge_keys(mut vm, v)?
+    let p: OwnProp = OwnProp { accessor: false, value: VAL_UNDEFINED, get: VAL_UNDEFINED, set: VAL_UNDEFINED, writable: true, enumerable: true, configurable: true }
+    let oid: u32 = own_props(vm, v)
+    if oid != NO_PID {
+        let is_data: bool = has_slot(vm, oid, key)
+        let (g, s) = if is_data || vm.accessors.len() == 0u64 { (NO_PID, NO_PID) } else { get_acc_pair(vm, key) }
+        if is_data || has_slot(vm, oid, g) || has_slot(vm, oid, s) {
+            p.accessor = !is_data
+            if is_data {
+                p.value = vm.obj_get_by_id(oid, key)
+            } else {
+                p.get = vm.obj_get_by_id(oid, g)
+                p.set = vm.obj_get_by_id(oid, s)
+            }
+            let shape: u32 = vm.objects[oid.to_u64()].shape_id
+            p.writable = is_data && !is_readonly(vm, shape, key)
+            p.configurable = !is_fixed(vm, shape, key)
+            p.enumerable = is_listed(vm, v, oid, key)
+            if is_fn(v) && key == vm.wk.prototype {
+                p.configurable = false
+                p.writable = p.writable && !is_class(vm, v)
+            }
+            return .Some(p)
+        }
+        if is_obj(v) && has_only_slots(vm, oid) { return .None }
+    }
+    let name: str = vm.strings[key.to_u64()].clone()
+    if !has_own_key(vm, v, key, name) { return .None }
+    if name == KEY_SPECIES && has_species_getter(vm, v) && !is_gone(vm, v, name) {
+        p.accessor = true
+        p.get = val_native(NAT_SPECIES_SELF)
+        p.writable = false
+        p.enumerable = false
+        p.configurable = level_of(vm, v) < SEALED
+        return .Some(p)
+    }
+    let elem: bool = !is_fn(v) && key_index(name).is_some()
+    if is_obj(v) && has_getter(proto_owner(vm, oid), name) {
+        p.accessor = true
+        let owner: str = proto_owner(vm, oid)
+        p.get = getter_fn(mut vm, owner, name, false)?
+        if owner == "Object" || owner == "Function" { p.set = getter_fn(mut vm, owner, name, true)? }
+        p.writable = false
+        p.enumerable = false
+        p.configurable = true
+        return .Some(p)
+    }
+    // Properties the engine answers itself
+    p.value = own_value(mut vm, v, val_str(key))?
+    if is_arr(v) {
+        let aid: u64 = as_id(v).to_u64()
+        let level: u8 = vm.arrays[aid].level
+        let aoid: u32 = vm.arrays[aid].props_oid
+        let ashape: u32 = if aoid != NO_PID { vm.objects[aoid.to_u64()].shape_id } else { 0u32 }
+        p.writable = level < FROZEN && (aoid == NO_PID || !is_readonly(vm, ashape, key))
+        p.enumerable = elem && (aoid == NO_PID || !has_slot(vm, aoid, attr_ids(vm, key).hidden))
+        p.configurable = elem && level < SEALED && (aoid == NO_PID || !is_fixed(vm, ashape, key))
+    } else if is_str(v) {
+        p.writable = false
+        p.enumerable = elem
+        p.configurable = false
+    } else if is_obj(v) {
+        let lvl: u8 = level_of(vm, v)
+        if elem {
+            p.writable = false
+            p.enumerable = true
+            p.configurable = false
+        } else if is_ctor_obj(vm, v) && v != vm.fn_objs.fn_proto {
+            p.writable = false
+            p.enumerable = false
+            p.configurable = (key == vm.wk.name || key == vm.wk.length) && lvl < SEALED
+        } else if v == vm.fn_objs.fn_proto && (key == vm.wk.name || key == vm.wk.length) {
+            p.writable = false
+            p.enumerable = false
+            p.configurable = lvl < SEALED
+        } else {
+            let owner: str = proto_owner(vm, oid)
+            let fixed_sym: bool = key == vm.wk.sym_has_instance
+            let ro_sym: bool = key == vm.wk.sym_to_string_tag || key == vm.wk.sym_to_primitive || name == KEY_UNSCOPABLES || fixed_sym
+            p.enumerable = false
+            p.configurable = !owner.is_empty() && !fixed_sym && lvl < SEALED
+            p.writable = !owner.is_empty() && !ro_sym && lvl < FROZEN
+        }
+    } else if !elem {
+        let lvl: u8 = level_of(vm, v)
+        let text: bool = key == vm.wk.name || key == vm.wk.length
+        let is_static: bool = is_native_fn(v) && !text && (is_fn(p.value) || (as_id(v) == NAT_CTOR_ERROR && name == "stackTraceLimit"))
+        let rx_ro: bool = is_regex(v) && key == vm.wk.last_index && oid != NO_PID && is_readonly(vm, vm.objects[oid.to_u64()].shape_id, key)
+        p.writable = ((is_regex(v) && !rx_ro) || is_static || (is_fn(v) && !is_native_fn(v) && !text)) && lvl < FROZEN
+        p.enumerable = false
+        p.configurable = (is_static || text) && lvl < SEALED
+    }
+    .Some(p)
+}
+
+/// Give property `key` of object `oid` the attribute that slot names starting with `prefix`, one of ATTR_*, stand for,
+/// or take it away. `id` is the id of that name, NO_PID when it is new.
+priv fn set_attr(mut vm: Vm, oid: u32, prefix: str, id: u32, key: u32, on: bool) fails { JsError } {
+    if on == has_slot(vm, oid, id) { return }
+    if !on { drop_slots(mut vm, oid, [id])?; return }
+    add_slot(mut vm, oid, if id == NO_PID { vm.intern_checked("${prefix}${vm.strings[key.to_u64()]}")? } else { id }, VAL_TRUE)?
+}
+
+/// Remove the slots `ids` from object `oid`.
+priv fn drop_slots(mut vm: Vm, oid: u32, ids: [u32]) fails { JsError } {
+    let oi: u64 = oid.to_u64()
+    let sid: u64 = vm.objects[oi].shape_id.to_u64()
+    let keys: Vec<u32> = []
+    let slots: Vec<u64> = []
+    for i in 0u64..vm.shapes[sid].keys.len() {
+        let k: u32 = vm.shapes[sid].keys[i]
+        if for id in ids { if id == k { break true } } else { false } { continue }
+        keys.push(k)
+        slots.push(vm.objects[oi].slots[i])
+    }
+    if keys.len() == vm.shapes[sid].keys.len() { return }
+    reshape_object(mut vm, oi, move keys, move slots)?
+}
+
+// ---------------------------------------------------------------------------
+// Defining properties
+// ---------------------------------------------------------------------------
+
+/// Read descriptor object `d`. The caller truncates `temp_roots`, which keep the values alive.
+priv fn to_desc(mut vm: Vm, d: u64) -> PropDesc fails { JsError } {
+    if !is_object_value(d) { fail vm_throw_type_err(mut vm, "Property description must be an object: ${vm.brief(d)}") }
+    vm.temp_roots.push(d)
+    let out: PropDesc = PropDesc { has: [false; 6], vals: [VAL_UNDEFINED; 6] }
+    let fields: [u32; 6] = desc_fields(vm)
+    for i in 0u64..6u64 {
+        let id: u32 = fields[i]
+        let (kind, v) = if is_obj(d) { chain_get(mut vm, as_id(d), id) } else { (CHAIN_NONE, VAL_UNDEFINED) }
+        if kind == CHAIN_MISSING { continue }
+        if kind != CHAIN_DATA {
+            if op_in_helper(mut vm, val_str(id), d, true)? != VAL_TRUE { continue }
+            v = vm.get_prop(d, id)?
+        }
+        vm.temp_roots.push(v)
+        if (i == DESC_GET || i == DESC_SET) && v != VAL_UNDEFINED && !is_callable(vm, v) {
+            fail vm_throw_type_err(mut vm, "${if i == DESC_GET { "Getter" } else { "Setter" }} must be a function: ${vm.brief(v)}")
+        }
+        out.has[i] = true
+        out.vals[i] = if i == DESC_GET || i == DESC_SET || i == DESC_VALUE { v } else { val_bool(vm.is_truthy(v)) }
+    }
+    if (out.has[DESC_GET] || out.has[DESC_SET]) && (out.has[DESC_VALUE] || out.has[DESC_WRITABLE]) {
+        fail vm_throw_type_err(mut vm, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+    }
+    out
+}
+
+/// The descriptor object of `p`.
+priv fn from_own_property(mut vm: Vm, p: Option<OwnProp>) -> u64 fails { JsError } {
+    let .Some(o) = p else { return VAL_UNDEFINED }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    for v in [o.value, o.get, o.set] { vm.temp_roots.push(v) }
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.temp_roots.push(val_obj(oid))
+    let head: [(u32, u64); 2] = if o.accessor { [(vm.wk.get, o.get), (vm.wk.set, o.set)] } else { [(vm.wk.value, o.value), (vm.wk.writable, val_bool(o.writable))] }
+    for f in head { add_slot(mut vm, oid, f.0, f.1)? }
+    add_slot(mut vm, oid, vm.wk.enumerable, val_bool(o.enumerable))?
+    add_slot(mut vm, oid, vm.wk.configurable, val_bool(o.configurable))?
+    val_obj(oid)
+}
+
+/// ES262 `ArraySetLength` for `Object.defineProperty(arr, "length", desc)`.
+priv fn define_array_length(mut vm: Vm, v: u64, d: PropDesc) -> bool fails { JsError } {
+    let aid: u64 = as_id(v).to_u64()
+    if aid >= vm.arrays.len() || !vm.arrays[aid].alive { return false }
+    let new_len: u64 = vm.arrays[aid].elems.len()
+    let has_val: bool = d.has[DESC_VALUE]
+    if has_val {
+        let raw: u64 = d.vals[DESC_VALUE]
+        let f: f64 = 0.0
+        if needs_prim(raw) {
+            let mark: u64 = vm.temp_roots.len()
+            defer vm.temp_roots.truncate(mark)
+            vm.temp_roots.push(v)
+            vm.temp_roots.push(raw)
+            let _ = vm.to_num(raw)?
+            f = vm.to_num(raw)?
+        } else {
+            f = vm_num(vm, raw)
+        }
+        if !(f >= 0.0 && f <= 4_294_967_295.0 && f == f.floor()) { fail vm_throw_range_err(mut vm, "Invalid array length") }
+        new_len = f.to_u64()
+    }
+    if d.has[DESC_GET] || d.has[DESC_SET] || d.vals[DESC_CONFIGURABLE] == VAL_TRUE || d.vals[DESC_ENUMERABLE] == VAL_TRUE { return false }
+    let ro: bool = arr_length_readonly(vm, aid)
+    let cur: u64 = vm.arrays[aid].elems.len()
+    if ro {
+        if d.vals[DESC_WRITABLE] == VAL_TRUE || (has_val && new_len != cur) { return false }
+        return true
+    }
+    let lock: bool = d.has[DESC_WRITABLE] && d.vals[DESC_WRITABLE] == VAL_FALSE
+    let ok: bool = true
+    if has_val && new_len > cur {
+        grow_arr(mut vm, aid, new_len)?
+    } else if has_val && new_len < cur {
+        if shrink_array_checked(mut vm, aid, new_len)?.is_some() { ok = false }
+    }
+    if lock {
+        let oid: u32 = make_props(mut vm, v)?
+        set_attr(mut vm, oid, ATTR_READONLY, attr_ids(vm, vm.wk.length).readonly, vm.wk.length, true)?
+    }
+    ok
+}
+
+/// [[DefineOwnProperty]]: false when the attributes the property has, or the object, do not allow it.
+priv fn define_own(mut vm: Vm, v: u64, key: u32, d: PropDesc) -> bool fails { JsError } {
+    if is_proxy_val(vm, v) { return proxy_define_own(mut vm, v, key, d)? }
+    if vm.is_module_namespace(v) { return esm_ns_define_own(mut vm, v, key, d)? }
+    vm.enter_native(MID_STACK)?
+    defer vm.native_used -= MID_STACK
+    if is_arr(v) && key == vm.wk.length { return define_array_length(mut vm, v, d)? }
+    let accessor: bool = d.has[DESC_GET] || d.has[DESC_SET]
+    let data: bool = d.has[DESC_VALUE] || d.has[DESC_WRITABLE]
+    let name: str = vm.strings[key.to_u64()].clone()
+    if is_num_ta(v) && names_element(name) {
+        let .Some(idx) = key_index(name) else { return false }
+        if idx >= ta_len(vm, v) || accessor { return false }
+        if (d.has[DESC_CONFIGURABLE] && d.vals[DESC_CONFIGURABLE] == VAL_FALSE)
+            || (d.has[DESC_ENUMERABLE] && d.vals[DESC_ENUMERABLE] == VAL_FALSE)
+            || (d.has[DESC_WRITABLE] && d.vals[DESC_WRITABLE] == VAL_FALSE) { return false }
+        if d.has[DESC_VALUE] { let _ = put_value(mut vm, v, val_str(key), d.vals[DESC_VALUE])? }
+        return true
+    }
+    if is_arr(v) && key_index(name) is .Some(idx) {
+        let aid: u64 = as_id(v).to_u64()
+        if idx >= vm.arrays[aid].elems.len() && arr_length_readonly(vm, aid) { return false }
+    }
+    let old: Option<OwnProp> = own_property(mut vm, v, key)?
+    let p: OwnProp = OwnProp { accessor, value: VAL_UNDEFINED, get: VAL_UNDEFINED, set: VAL_UNDEFINED, writable: false, enumerable: false, configurable: false }
+    if old is .Some(o) {
+        if !o.configurable {
+            if d.vals[DESC_CONFIGURABLE] == VAL_TRUE || (d.has[DESC_ENUMERABLE] && d.vals[DESC_ENUMERABLE] != val_bool(o.enumerable)) { return false }
+            if (accessor && !o.accessor) || (data && o.accessor) { return false }
+            if (d.has[DESC_GET] && d.vals[DESC_GET] != o.get) || (d.has[DESC_SET] && d.vals[DESC_SET] != o.set) { return false }
+            if !o.accessor && !o.writable && (d.vals[DESC_WRITABLE] == VAL_TRUE || (d.has[DESC_VALUE] && !vm_same_value(vm, d.vals[DESC_VALUE], o.value))) { return false }
+        }
+        p.enumerable = o.enumerable
+        p.configurable = o.configurable
+        if o.accessor && !data { p.accessor = true; p.get = o.get; p.set = o.set }
+        if !o.accessor && !accessor { p.value = o.value; p.writable = o.writable }
+    } else if !is_extensible(vm, v) {
+        return false
+    }
+    // A character stays what it is: `d` agrees with it
+    if is_obj(v) && text_index(vm, as_id(v), name).is_some() { return true }
+    if d.has[DESC_ENUMERABLE] { p.enumerable = d.vals[DESC_ENUMERABLE] == VAL_TRUE }
+    if d.has[DESC_CONFIGURABLE] { p.configurable = d.vals[DESC_CONFIGURABLE] == VAL_TRUE }
+    if d.has[DESC_VALUE] { p.value = d.vals[DESC_VALUE] }
+    if d.has[DESC_WRITABLE] { p.writable = d.vals[DESC_WRITABLE] == VAL_TRUE }
+    if d.has[DESC_GET] { p.get = d.vals[DESC_GET] }
+    if d.has[DESC_SET] { p.set = d.vals[DESC_SET] }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    for r in [v, p.value, p.get, p.set] { vm.temp_roots.push(r) }
+    store_property(mut vm, v, key, p, old)?
+    true
+}
+
+/// Make `p` the own property `key` of `v`. `old` is what it replaces.
+priv fn store_property(mut vm: Vm, v: u64, key: u32, p: OwnProp, old: Option<OwnProp>) fails { JsError } {
+    let name: str = vm.strings[key.to_u64()].clone()
+    if is_arr(v) && key_index(name) is .Some(idx) {
+        let aid: u64 = as_id(v).to_u64()
+        if idx >= vm.arrays[aid].elems.len() { grow_arr(mut vm, aid, idx + 1u64)? }
+        if p.accessor {
+            vm.arrays[aid].elems[idx] = VAL_TDZ
+            let oid: u32 = make_props(mut vm, v)?
+            let (g, s) = get_acc_pair(vm, key)
+            if g == NO_PID { g = vm.intern_checked("${ACC_GET}${name}")? }
+            if s == NO_PID { s = vm.intern_checked("${ACC_SET}${name}")? }
+            if is_callable(vm, p.get) || !is_callable(vm, p.set) { replace_prop(mut vm, oid, g, p.get)? } else if has_slot(vm, oid, g) { drop_slots(mut vm, oid, [g])? }
+            if is_callable(vm, p.set) { replace_prop(mut vm, oid, s, p.set)? } else if has_slot(vm, oid, s) { drop_slots(mut vm, oid, [s])? }
+            let ids: AttrIds = attr_ids(vm, key)
+            let level: u8 = vm.arrays[aid].level
+            if level < FROZEN { set_attr(mut vm, oid, ATTR_READONLY, ids.readonly, key, false)? }
+            if level < SEALED { set_attr(mut vm, oid, ATTR_FIXED, ids.fixed, key, !p.configurable)? }
+            set_attr(mut vm, oid, ATTR_HIDDEN, ids.hidden, key, !p.enumerable)?
+        } else {
+            vm.arrays[aid].elems[idx] = p.value; gc_wrote_arr(mut vm, aid, p.value)
+            let needs_oid: bool = vm.arrays[aid].props_oid != NO_PID || !p.writable || !p.enumerable || !p.configurable
+            if needs_oid {
+                let oid: u32 = make_props(mut vm, v)?
+                let (g, s) = get_acc_pair(vm, key)
+                if g != NO_PID || s != NO_PID { drop_slots(mut vm, oid, [g, s])? }
+                let ids: AttrIds = attr_ids(vm, key)
+                let level: u8 = vm.arrays[aid].level
+                if level < FROZEN { set_attr(mut vm, oid, ATTR_READONLY, ids.readonly, key, !p.writable)? }
+                if level < SEALED { set_attr(mut vm, oid, ATTR_FIXED, ids.fixed, key, !p.configurable)? }
+                set_attr(mut vm, oid, ATTR_HIDDEN, ids.hidden, key, !p.enumerable)?
+            }
+        }
+        return
+    }
+    if is_regex(v) && key == vm.wk.last_index {
+        let was_writable: bool = if old is .Some(o) { o.writable } else { true }
+        if was_writable {
+            let f: f64 = whole_num(mut vm, p.value)?
+            set_last_index(mut vm, as_id(v), if f <= 0.0 { 0u32 } else if f >= 4_294_967_295.0 { std.u32.MAX } else { f.to_u32() })?
+        }
+        if !p.writable {
+            let oid: u32 = make_props(mut vm, v)?
+            set_attr(mut vm, oid, ATTR_READONLY, attr_ids(vm, key).readonly, key, true)?
+        }
+        return
+    }
+    let oid: u32 = make_props(mut vm, v)?
+    note_proto_change(mut vm, oid, key, !p.accessor && p.writable)
+    if p.accessor {
+        let (g, s) = get_acc_pair(vm, key)
+        if g == NO_PID { g = vm.intern_checked("${ACC_GET}${name}")? }
+        if s == NO_PID { s = vm.intern_checked("${ACC_SET}${name}")? }
+        // An accessor without functions still needs a slot to exist
+        if is_callable(vm, p.get) || !is_callable(vm, p.set) { replace_prop(mut vm, oid, g, p.get)? } else if has_slot(vm, oid, g) { drop_slots(mut vm, oid, [g])? }
+        if is_callable(vm, p.set) { replace_prop(mut vm, oid, s, p.set)? } else if has_slot(vm, oid, s) { drop_slots(mut vm, oid, [s])? }
+        // A missing entry sends cached name loads through ordinary property lookup.
+        if oid == vm.global_this_oid { drop_global(mut vm, key) }
+    } else if oid == vm.global_this_oid {
+        // Only explicitly defined descriptors enter the shape for enumeration.
+        // The value stays in the global table, including after subsequent writes.
+        replace_prop(mut vm, oid, key, VAL_UNDEFINED)?
+        put_global(mut vm, key, p.value)?
+    } else {
+        replace_prop(mut vm, oid, key, p.value)?
+    }
+    let level: u8 = vm.shapes[vm.objects[oid.to_u64()].shape_id.to_u64()].level
+    let ids: AttrIds = attr_ids(vm, key)
+    if level < FROZEN { set_attr(mut vm, oid, ATTR_READONLY, ids.readonly, key, !p.accessor && !p.writable)? }
+    if level < SEALED && !(is_fn(v) && key == vm.wk.prototype) { set_attr(mut vm, oid, ATTR_FIXED, ids.fixed, key, !p.configurable)? }
+    if is_listed(vm, v, oid, key) != p.enumerable {
+        set_attr(mut vm, oid, ATTR_HIDDEN, ids.hidden, key, !p.enumerable)?
+        if p.enumerable && !is_listed(vm, v, oid, key) { show_property(mut vm, oid, key)? }
+    }
+}
+
+/// Make property `key` enumerable when it is hidden as one of the first keys (KEY_HIDDEN_END), or as `constructor`.
+priv fn show_property(mut vm: Vm, oid: u32, key: u32) fails { JsError } {
+    let oi: u64 = oid.to_u64()
+    if key == vm.wk.constructor {
+        if vm.objects[oi].kind == OBJ_CLASS_PROTO { fail vm_throw_type_err(mut vm, "An enumerable 'constructor' of a class is not supported") }
+        if vm.objects[oi].kind == OBJ_FN_PROTO { vm.objects[oi].kind = OBJ_PLAIN }
+    }
+    let keys: Vec<u32> = vm.shapes[vm.objects[oi].shape_id.to_u64()].keys.clone()
+    let end: u32 = vm.wk.hidden_end
+    if !keys.contains(end) { return }
+    // The others stay hidden one by one, so that the order does not change
+    for k in keys {
+        if k == end { break }
+        let name: str = vm.strings[k.to_u64()].clone()
+        if is_accessor_name(name) { name = name[ACC_LEN..name.len()].clone() }
+        if is_internal_name(name) || name == vm.strings[key.to_u64()] { continue }
+        charge_steps(mut vm, 1u64 + keys.len() / 64u64)?
+        let hidden: u32 = vm.intern_checked(name)?
+        set_attr(mut vm, oid, ATTR_HIDDEN, attr_ids(vm, hidden).hidden, hidden, true)?
+    }
+    drop_slots(mut vm, oid, [end])?
+}
+
+/// `Object.defineProperty`, or `Reflect.defineProperty` when `quiet`: that returns whether it worked.
+priv fn define_from(mut vm: Vm, target: u64, key: u64, desc: u64, quiet: bool) -> bool fails { JsError } {
+    need_object(mut vm, target, if quiet { "Reflect.defineProperty" } else { "Object.defineProperty" })?
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(target)
+    let kid: u32 = made_key(mut vm, key)?
+    let d: PropDesc = to_desc(mut vm, desc)?
+    if define_own(mut vm, target, kid, d)? { return true }
+    if quiet { return false }
+    fail not_definable(mut vm, target, kid)
+}
+
+priv fn not_definable(mut vm: Vm, target: u64, key: u32) -> JsError {
+    let name: str = vm.strings[key.to_u64()].clone()
+    vm_throw_type_err(mut vm, if has_own(vm, target, name) { "Cannot redefine property: ${shown_key(name)}" } else { "Cannot define property ${shown_key(name)}, object is not extensible" })
+}
+
+/// `Object.defineProperties`: reads all descriptors before it defines the first property.
+priv fn define_all(mut vm: Vm, target: u64, props: u64) fails { JsError } {
+    if props == VAL_NULL || props == VAL_UNDEFINED { fail vm_throw_type_err(mut vm, "Cannot convert undefined or null to object") }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(target)
+    vm.temp_roots.push(props)
+    let descs: Vec<(u32, PropDesc)> = []
+    let keys: Vec<u64> = copied_keys(mut vm, props)?
+    for k in keys { vm.temp_roots.push(k) }
+    let walk: PropWalk = walk_of(props)
+    for k in keys {
+        let .Some(d) = walk_value(mut vm, mut walk, k)? else { continue }
+        descs.push((as_id(k), to_desc(mut vm, d)?))
+    }
+    for d in descs { if !define_own(mut vm, target, d.0, d.1)? { fail not_definable(mut vm, target, d.0) } }
+}
+
+/// [[Delete]] of own property `key`: false when it is not configurable.
+priv fn delete_own(mut vm: Vm, v: u64, key: u32) -> bool fails { JsError } {
+    if is_proxy_val(vm, v) { return proxy_delete(mut vm, v, key)? }
+    if vm.is_module_namespace(v) { return !has_slot(vm, as_id(v), key) }
+    let name: str = vm.strings[key.to_u64()].clone()
+    charge_keys(mut vm, v)?
+    if deletes_by_mark(vm, v, key) {
+        if !has_own_key(vm, v, key, name) { return true }
+        if own_property(mut vm, v, key)? is .Some(p) && !p.configurable { return false }
+        mark_gone(mut vm, v, key)?
+        if is_obj(v) { note_proto_change(mut vm, as_id(v), key) }
+    }
+    let oid: u32 = own_props(vm, v)
+    if is_arr(v) && key_index(name) is .Some(idx) { return delete_elem_at(mut vm, v, key, idx)? }
+    if (is_arr(v) && key == vm.wk.length) || ((is_fn(v) || (is_ctor_obj(vm, v) && v != vm.fn_objs.fn_proto)) && key == vm.wk.prototype) { return !has_own(vm, v, name) }
+    if oid == NO_PID || !vm.objects[oid.to_u64()].alive { return is_obj(v) || !has_own(vm, v, name) }
+    note_proto_change(mut vm, oid, key)
+    let ids: AttrIds = attr_ids(vm, key)
+    if oid == vm.global_this_oid {
+        if has_slot(vm, oid, ids.fixed) { return false }
+        let (g, s) = get_acc_pair(vm, key)
+        drop_slots(mut vm, oid, [key, g, s, ids.hidden, ids.readonly])?
+        drop_global(mut vm, key)
+        return true
+    }
+    let (g, s) = get_acc_pair(vm, key)
+    if !has_slot(vm, oid, key) && !has_slot(vm, oid, g) && !has_slot(vm, oid, s) { return !has_own_key(vm, v, key, name) }
+    if is_fixed(vm, vm.objects[oid.to_u64()].shape_id, key) { return false }
+    drop_slots(mut vm, oid, [key, g, s, ids.hidden, ids.readonly])?
+    true
+}
+
+/// Delete element `idx` of array `v`, leaving a hole (`VAL_TDZ`).
+priv fn delete_elem_at(mut vm: Vm, v: u64, key: u32, idx: u64) -> bool fails { JsError } {
+    let aid: u64 = as_id(v).to_u64()
+    if !arr_has_own_elem(vm, aid, idx) { return true }
+    if vm.arrays[aid].level >= SEALED { return false }
+    let oid: u32 = vm.arrays[aid].props_oid
+    if oid != NO_PID && key != NO_PID {
+        if is_fixed(vm, vm.objects[oid.to_u64()].shape_id, key) { return false }
+        drop_arr_elem_slots(mut vm, oid, key)?
+    }
+    vm.arrays[aid].elems[idx] = VAL_TDZ
+    true
+}
+
+/// `delete v[key]`
+priv fn delete_or_throw(mut vm: Vm, v: u64, key: u32) fails { JsError } {
+    if v == VAL_NULL || v == VAL_UNDEFINED { fail vm_throw_type_err(mut vm, "Cannot convert undefined or null to object") }
+    if delete_own(mut vm, v, key)? { return }
+    let of: str = receiver_label(mut vm, v)
+    fail refuse(mut vm, "Cannot delete property '${shown_key(vm.strings[key.to_u64()])}' of ${of}")
+}
+
+/// Slot names of all own properties of `v`, those of symbols last.
+priv fn own_slot_names(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    let out: Vec<u64> = own_names(mut vm, v)?
+    for s in own_symbols(mut vm, v, true)? { out.push(slot_key(s)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// preventExtensions, seal and freeze
+// ---------------------------------------------------------------------------
+
+/// OPEN, CLOSED, SEALED or FROZEN
+priv fn level_of(vm: Vm, v: u64) -> u8 {
+    if is_arr(v) { return vm.arrays[as_id(v).to_u64()].level }
+    let oid: u32 = own_props(vm, v)
+    if oid == NO_PID { OPEN } else { vm.shapes[vm.objects[oid.to_u64()].shape_id.to_u64()].level }
+}
+
+priv fn is_extensible(vm: Vm, v: u64) -> bool { is_object_value(v) && level_of(vm, v) == OPEN }
+
+/// Object.preventExtensions, seal and freeze
+priv fn set_level(mut vm: Vm, v: u64, level: u8) fails { JsError } {
+    if is_proxy_val(vm, v) {
+        if !proxy_prevent_extensions(mut vm, v)? {
+            fail vm_throw_type_err(mut vm, "'preventExtensions' on proxy: trap returned falsish")
+        }
+        if level >= SEALED {
+            let mark: u64 = vm.temp_roots.len()
+            defer vm.temp_roots.truncate(mark)
+            vm.temp_roots.push(v)
+            let keys: Vec<u64> = proxy_own_keys(mut vm, v)?
+            for k in keys { vm.temp_roots.push(k) }
+            for k in keys {
+                let kid: u32 = if is_symbol(k) { as_id(k) } else { made_key(mut vm, k)? }
+                let d: PropDesc = if level == SEALED {
+                    PropDesc { has: [false, true, false, false, false, false], vals: [VAL_UNDEFINED, VAL_FALSE, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED] }
+                } else {
+                    let .Some(cur) = proxy_get_own_prop(mut vm, v, kid)? else { continue }
+                    if cur.accessor {
+                        PropDesc { has: [false, true, false, false, false, false], vals: [VAL_UNDEFINED, VAL_FALSE, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED] }
+                    } else {
+                        PropDesc { has: [false, true, false, true, false, false], vals: [VAL_UNDEFINED, VAL_FALSE, VAL_UNDEFINED, VAL_FALSE, VAL_UNDEFINED, VAL_UNDEFINED] }
+                    }
+                }
+                if !proxy_define_own(mut vm, v, kid, d)? { fail not_definable(mut vm, v, kid) }
+            }
+        }
+        return
+    }
+    if !is_object_value(v) || level_of(vm, v) >= level { return }
+    let verb: str = if level == FROZEN { "freeze" } else if level == SEALED { "seal" } else { "prevent extensions of" }
+    if is_num_ta(v) && level == FROZEN && ta_len(vm, v) > 0u64 { fail vm_throw_type_err(mut vm, "Cannot ${verb} array buffer views with elements") }
+    if is_obj(v) && as_id(v) == vm.global_this_oid && level > CLOSED { fail vm_throw_type_err(mut vm, "Cannot ${verb} globalThis") }
+    if is_arr(v) {
+        vm.arrays[as_id(v).to_u64()].level = level
+        vm.jit_descs_dirty = true
+    }
+    if is_fn(v) && !is_native_fn(v) {
+        // `prototype` is made on first use, which has to be possible later
+        if has_prototype(vm, vm.protos.view_of(), v) { let _ = closure_prototype(mut vm, as_id(v), gen_of(vm, vm.protos.view_of(), v))? }
+    }
+    let oid: u32 = if is_arr(v) { own_props(vm, v) } else { make_props(mut vm, v)? }
+    if oid == NO_PID { return }
+    // What its properties are for a write to an object below it, `plain` or not, changes for all of them at once
+    if level == FROZEN && is_builtin_proto_obj(vm, oid) { note_known_change(mut vm) }
+    vm.objects[oid.to_u64()].shape_id = vm.closed_shape(oid, vm.objects[oid.to_u64()].shape_id, level)?
+}
+
+/// Object.isSealed (`level` SEALED) and isFrozen (FROZEN).
+priv fn test_level(mut vm: Vm, v: u64, level: u8) -> bool fails { JsError } {
+    if !is_object_value(v) { return true }
+    if is_proxy_val(vm, v) {
+        if proxy_is_extensible(mut vm, v)? { return false }
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        vm.temp_roots.push(v)
+        let keys: Vec<u64> = proxy_own_keys(mut vm, v)?
+        for k in keys { vm.temp_roots.push(k) }
+        for k in keys {
+            charge_steps(mut vm, 1u64)?
+            let kid: u32 = if is_symbol(k) { as_id(k) } else { made_key(mut vm, k)? }
+            if proxy_get_own_prop(mut vm, v, kid)? is .Some(p) && (p.configurable || (level == FROZEN && !p.accessor && p.writable)) {
+                return false
+            }
+        }
+        return true
+    }
+    let have: u8 = level_of(vm, v)
+    if have >= level || have == OPEN { return have != OPEN }
+    // Not extensible: the attributes of each property decide
+    for k in own_slot_names(mut vm, v)? {
+        charge_steps(mut vm, 1u64)?
+        // V8 does not look at the elements of a typed array here
+        if level == SEALED && is_num_ta(v) && key_index(vm.strings[as_id(k).to_u64()]).is_some() { continue }
+        if own_property(mut vm, v, as_id(k))? is .Some(p) && (p.configurable || (level == FROZEN && p.writable)) { return false }
+    }
+    true
+}
+
+/// A method that changes array `recv`, which is not extensible. One that would change its length in a way
+/// that is no longer allowed throws and leaves the array as it was.
+priv fn change_closed_array(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    let aid: u64 = as_id(recv).to_u64()
+    let level: u8 = vm.arrays[aid].level
+    if level == FROZEN {
+        if key_id == vm.wk.push {
+            fail vm_throw_type_err(mut vm, "Cannot add property ${vm.arrays[aid].elems.len()}, object is not extensible")
+        }
+        fail vm_throw_type_err(mut vm, "Cannot modify a frozen array with ${vm.strings[key_id.to_u64()]}()")
+    }
+    let n: u64 = vm.arrays[aid].elems.len()
+    charge_steps(mut vm, n)?
+    vm.charge_mem(n * 8u64)?
+    defer release_mem(mut vm, n * 8u64)
+    let old: Vec<u64> = vm.arrays[aid].elems.clone()
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    for v in old { vm.temp_roots.push(v) }
+    vm.arrays[aid].level = OPEN
+    let r: Result<Option<u64>, JsError> = try call_own_method(mut vm, recv, key_id, arg_base, argc) { _, v, at => try v.exec_plainly(at) }
+    vm.arrays[aid].level = level
+    let len: u64 = vm.arrays[aid].elems.len()
+    if len <= n && (len == n || level == CLOSED) { return r? }
+    vm.arrays[aid].elems = move old
+    gc_redo_arr(mut vm, aid)
+    fail vm_throw_type_err(mut vm, if len > n { "Cannot add property ${n}, object is not extensible" } else { "Cannot delete property '${n - 1u64}' of [object Array]" })
+}
+
+// ---------------------------------------------------------------------------
+// Object and Reflect functions
+// ---------------------------------------------------------------------------
+
+priv fn need_object(mut vm: Vm, v: u64, who: str) fails { JsError } {
+    if !is_object_value(v) { fail vm_throw_type_err(mut vm, "${who} called on non-object") }
+}
+
+/// Object.getOwnPropertyDescriptors
+priv fn all_descriptors(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(v)
+    vm.charge_mem(64u64)?
+    let out: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.temp_roots.push(val_obj(out))
+    for k in own_slot_names(mut vm, v)? {
+        let p: Option<OwnProp> = own_property(mut vm, v, as_id(k))?
+        vm.obj_set_by_id_checked(out, as_id(k), from_own_property(mut vm, p)?)?
+    }
+    val_obj(out)
+}
+
+/// `Reflect.set`: false where an assignment would throw because of the attributes.
+priv fn reflect_set(mut vm: Vm, target: u64, key: u32, val: u64, receiver: u64) -> bool fails { JsError } {
+    if is_proxy_val(vm, target) { return proxy_set(mut vm, target, key, val, receiver)? }
+    if vm.is_module_namespace(target) { return false }
+    let own: Option<OwnProp> = own_property(mut vm, target, key)?
+    let setter: u64 = VAL_TDZ
+    let from: u32 = own_props(vm, target)
+    if own is .Some(o) {
+        if o.accessor { setter = o.set } else if !o.writable { return false }
+    } else {
+        if (is_ta(target) || is_native_fn(target)) && (try check_built_in(mut vm, target, key, vm.strings[key.to_u64()].clone())).is_err() { return false }
+        if from != NO_PID && from != vm.global_this_oid {
+            let h: PropHit = find_prop(mut vm, from, key, true)?
+            if h.kind == PROP_PROXY { return proxy_set(mut vm, h.val, key, val, receiver)? }
+            if h.kind == PROP_DATA && inherits_readonly(vm, h, key, from) { return false }
+            if h.kind == PROP_ACCESSOR { setter = h.val }
+            if h.kind == PROP_HALF_ACCESSOR || h.kind == PROP_CHAR { return false }
+        }
+    }
+    if setter != VAL_TDZ {
+        if !is_callable(vm, setter) { return false }
+        let args: [u64; 1] = [val]
+        let _ = vm.call_val(setter, receiver, args)?
+        return true
+    }
+    if receiver == target {
+        if own.is_none() && !is_extensible(vm, target) { return false }
+        let _ = put_value(mut vm, target, val_str(key), val)?
+        return true
+    }
+    if !is_object_value(receiver) { return false }
+    let d: PropDesc = plain_desc(val)
+    if own_property(mut vm, receiver, key)? is .Some(r) {
+        if r.accessor || !r.writable { return false }
+        d = PropDesc { has: [false, false, true, false, false, false], vals: [VAL_UNDEFINED, VAL_UNDEFINED, val, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED] }
+    }
+    define_own(mut vm, receiver, key, d)?
+}
+
+/// Fail unless native function `nid`, the value `f`, can follow `new`.
+priv fn check_native_ctor(mut vm: Vm, f: u64, nid: u32) fails { JsError } {
+    if !is_constructor_id(nid) && !is_wrapper_id(nid) { fail vm_throw_type_err(mut vm, "${ctor_name(vm, f)} is not a constructor") }
+}
+
+/// Fail unless `c` can follow `new`.
+priv fn need_constructor(mut vm: Vm, c: u64) fails { JsError } {
+    let args: Vec<u64> = []
+    let inner: u64 = unwrap_bound(mut vm, c, mut args)?
+    if is_proxy_val(vm, inner) {
+        if !is_proxy_constructable(vm, inner) { fail vm_throw_type_err(mut vm, "${vm.brief(c)} is not a constructor") }
+        return
+    }
+    if (!is_fn(inner) && native_ctor_id(vm, inner).is_none()) || !is_constructor_fn(vm, vm.protos.view_of(), inner) {
+        fail vm_throw_type_err(mut vm, "${vm.brief(c)} is not a constructor")
+    }
+    if native_ctor_id(vm, inner) is .Some(nid) { check_native_ctor(mut vm, inner, nid)? }
+}
+
+/// `Reflect.construct(f, args, target)`: `new f(...args)` for an object that inherits from `target.prototype`.
+priv fn construct(mut vm: Vm, f: u64, list: u64, target: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    for r in [f, list, target] { vm.temp_roots.push(r) }
+    let none: Vec<u64> = []
+    let shape_of: u64 = unwrap_bound(mut vm, target, mut none)?
+    for c in [f, target] {
+        let args: Vec<u64> = []
+        let inner: u64 = unwrap_bound(mut vm, c, mut args)?
+        // `new` refuses these two, but as `target` they only have to have a prototype
+        if c == target && f != target && (inner == val_native(NAT_CTOR_SYMBOL) || inner == val_native(NAT_CTOR_BIGINT)) { continue }
+        need_constructor(mut vm, c)?
+    }
+    need_object(mut vm, list, "CreateListFromArrayLike")?
+    let args: Vec<u64> = array_like_items(mut vm, list)?
+    let callee: u64 = unwrap_bound(mut vm, f, mut args)?
+    for a in args { vm.temp_roots.push(a) }
+    if is_proxy_val(vm, callee) {
+        return proxy_construct(mut vm, callee, args.view_of(), target)?
+    }
+    if native_ctor_id(vm, callee) is .Some(nid) && !(callee == vm.object_ctor_val && callee != shape_of) {
+        check_wrapped_arg(mut vm, nid, if args.is_empty() { VAL_UNDEFINED } else { args[0] })?
+        let made: u64 = wrap_made(mut vm, nid, vm.call_val(callee, if nid == NAT_CTOR_REGEX { callee } else { VAL_UNDEFINED }, args.view_of())?)?
+        if callee == shape_of { return made }
+        vm.temp_roots.push(made)
+        if (has_native_storage(nid) && is_ta(made)) || (nid == NAT_CTOR_ARRAY && is_arr(made)) {
+            let proto: u64 = vm.get_prop(shape_of, vm.wk.prototype)?
+            if is_obj(proto) { attach_native_proto(mut vm, made, proto)? }
+            return made
+        }
+        if !is_obj(made) || is_native_fn(shape_of) && err_index_of_ctor(as_id(shape_of)).is_none() {
+            fail vm_throw_type_err(mut vm, "Reflect.construct of this built-in with another target is not supported")
+        }
+        let proto: u64 = vm.get_prop(shape_of, vm.wk.prototype)?
+        if is_obj(proto) { set_proto(mut vm, as_id(made), proto)? }
+        return made
+    }
+    let this_v: u64 = if is_native_fn(shape_of) || is_obj(shape_of) {
+        let proto: u64 = vm.get_prop(shape_of, vm.wk.prototype)?
+        vm.charge_mem(64u64)?
+        let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+        vm.temp_roots.push(val_obj(oid))
+        if is_obj(proto) { set_proto(mut vm, oid, proto)? }
+        val_obj(oid)
+    } else {
+        alloc_instance(mut vm, as_id(shape_of))?
+    }
+    vm.temp_roots.push(this_v)
+    if callee == vm.object_ctor_val { return this_v }
+    run_closure(mut vm, as_id(callee), this_v, args.view_of(), true, if f == target { callee } else { target })?
+}
+
+/// Interned id of argument `i` as a property key.
+priv fn key_arg(mut vm: Vm, arg_base: u64, argc: u64, i: u64) -> u32 fails { JsError } { made_key(mut vm, arg_or_undef(vm, arg_base, argc, i))? }
+
+/// The property functions of Object and Reflect.
+priv fn call_property_native(mut vm: Vm, nid: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    vm.enter_native(RUN_STACK)?
+    defer vm.native_used -= RUN_STACK
+    let a0: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    let a1: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+    let a2: u64 = arg_or_undef(vm, arg_base, argc, 2u64)
+    match nid {
+        NAT_OBJ_GET_DESC | NAT_OBJ_GET_DESCS => if a0 == VAL_NULL || a0 == VAL_UNDEFINED { fail vm_throw_type_err(mut vm, "Cannot convert undefined or null to object") },
+        NAT_OBJ_DEFINE_PROPS => need_object(mut vm, a0, "Object.defineProperties")?,
+        NAT_REFLECT_GET | NAT_REFLECT_SET | NAT_REFLECT_HAS | NAT_REFLECT_OWN_KEYS | NAT_REFLECT_DELETE | NAT_REFLECT_GET_DESC | NAT_REFLECT_GET_PROTO
+            | NAT_REFLECT_SET_PROTO | NAT_REFLECT_IS_EXTENSIBLE | NAT_REFLECT_PREVENT_EXT => if !is_object_value(a0) {
+                need_object(mut vm, a0, "Reflect.${ctor_name(vm, val_native(nid))}")?
+            },
+        _ => {},
+    }
+    match nid {
+        NAT_OBJ_DEFINE_PROP => {
+            let _ = define_from(mut vm, a0, a1, a2, false)?
+            .Some(a0)
+        },
+        NAT_OBJ_DEFINE_PROPS => {
+            define_all(mut vm, a0, a1)?
+            .Some(a0)
+        },
+        NAT_OBJ_GET_DESC | NAT_REFLECT_GET_DESC => .Some(from_own_property(mut vm, own_property(mut vm, a0, key_arg(mut vm, arg_base, argc, 1u64)?)?)?),
+        NAT_OBJ_GET_DESCS => .Some(all_descriptors(mut vm, a0)?),
+        NAT_OBJ_PREVENT_EXT | NAT_OBJ_SEAL | NAT_OBJ_FREEZE => {
+            set_level(mut vm, a0, if nid == NAT_OBJ_FREEZE { FROZEN } else if nid == NAT_OBJ_SEAL { SEALED } else { CLOSED })?
+            .Some(a0)
+        },
+        NAT_OBJ_IS_EXTENSIBLE | NAT_REFLECT_IS_EXTENSIBLE => .Some(val_bool(is_extensible_val(mut vm, a0)?)),
+        NAT_OBJ_IS_SEALED => .Some(val_bool(test_level(mut vm, a0, SEALED)?)),
+        NAT_OBJ_IS_FROZEN => .Some(val_bool(test_level(mut vm, a0, FROZEN)?)),
+        NAT_REFLECT_APPLY => {
+            if !is_callable(vm, a0) { fail vm_throw_type_err(mut vm, "Function.prototype.apply was called on ${vm.brief(a0)}, which is a ${typeof_text(vm, a0)} and not a function") }
+            need_object(mut vm, a2, "CreateListFromArrayLike")?
+            let args: Vec<u64> = array_like_items(mut vm, a2)?
+            .Some(vm.call_val(a0, a1, args.view_of())?)
+        },
+        NAT_REFLECT_CONSTRUCT => .Some(construct(mut vm, a0, a1, if argc > 2u64 { a2 } else { a0 })?),
+        NAT_REFLECT_DEFINE_PROP => .Some(val_bool(define_from(mut vm, a0, a1, a2, true)?)),
+        NAT_REFLECT_DELETE => .Some(val_bool(delete_own(mut vm, a0, key_arg(mut vm, arg_base, argc, 1u64)?)?)),
+        NAT_REFLECT_GET => {
+            let key: u32 = key_arg(mut vm, arg_base, argc, 1u64)?
+            let recv: u64 = if argc < 3u64 { a0 } else { a2 }
+            .Some(get_with_receiver(mut vm, a0, key, recv)?)
+        },
+        NAT_REFLECT_SET => .Some(val_bool(reflect_set(mut vm, a0, key_arg(mut vm, arg_base, argc, 1u64)?, a2, if argc > 3u64 { vm.regs[arg_base + 3u64] } else { a0 })?)),
+        NAT_REFLECT_HAS => .Some(op_in_helper(mut vm, val_str(key_arg(mut vm, arg_base, argc, 1u64)?), a0, true)?),
+        NAT_REFLECT_OWN_KEYS => {
+            .Some(vm.new_array_of(all_own_keys(mut vm, a0)?)?)
+        },
+        NAT_REFLECT_GET_PROTO => .Some(object_get_proto(mut vm, a0)?),
+        NAT_REFLECT_SET_PROTO => .Some(val_bool(reflect_set_proto_val(mut vm, a0, a1)?)),
+        NAT_REFLECT_PREVENT_EXT => .Some(val_bool(prevent_extensions_val(mut vm, a0)?)),
+        _ => .None,
+    }
+}

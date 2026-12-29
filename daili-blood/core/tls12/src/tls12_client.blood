@@ -267,6 +267,51 @@ pub fn complete_client_handshake(
     }
 }
 
+// Hardened TLS 1.2 client handshake: mandatorily validates the X.509 DER certificate chain
+// (SAN-only hostname, validity window, issuer->subject DN chaining, BasicConstraints cA,
+// KeyUsage keyCertSign, and trusted root CA signature), extracts the leaf SPKI P-256 key,
+// and restricts negotiation to the implemented ECDHE-ECDSA-CHACHA20-POLY1305 suite.
+pub fn complete_verified_client_handshake(
+    cfg: Tls12ClientConfig,
+    leaf_to_ca_der: Vec<Vec<u8>>,
+    roots: Vec<TrustedRootCa>,
+    server_random32: Vec<u8>,
+    server_hello_body: Vec<u8>,
+    server_eph_pub32: Vec<u8>,
+    ske_r32: Vec<u8>,
+    ske_s32: Vec<u8>,
+    handshake_transcript_hash32: Vec<u8>
+) -> Tls12HandshakeResult fails { ClientError } {
+    let chain_ok: bool = verify_cert_chain_strict(
+        leaf_to_ca_der.clone(),
+        cfg.sni_host.clone(),
+        roots,
+        cfg.now_unix
+    ) catch {
+        _ => fail ClientError.VerifyFailed
+    }
+    if !chain_ok {
+        fail ClientError.VerifyFailed
+    }
+    let leaf_pub65: Vec<u8> = extract_p256_spki_pub65(leaf_to_ca_der[0u64].clone()) catch {
+        _ => fail ClientError.VerifyFailed
+    }
+    let res: Tls12HandshakeResult = complete_client_handshake(
+        cfg,
+        server_random32,
+        server_hello_body,
+        server_eph_pub32,
+        leaf_pub65,
+        ske_r32,
+        ske_s32,
+        handshake_transcript_hash32
+    )?
+    if !is_verified_tls12_suite(res.negotiated_suite) {
+        fail ClientError.HandshakeError
+    }
+    res
+}
+
 // Constant-time verification of the server Finished verify_data (12 bytes).
 // Fails closed with ClientError.BadVerifyData on any mismatch or wrong length.
 pub fn verify_server_finished(

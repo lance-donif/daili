@@ -1,11 +1,11 @@
 # daili-blood
 
-Modular rewrite of Clash Verge Rev client logic in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), targeting **Windows (`windows-x64`)** with native Linux verification (`clang-16`) and local `Xray-core v26.12.22` E2E traffic testing.
+Modular rewrite of Clash Verge Rev client logic in [Blood](https://github.com/anomalyco/blood) (`0.0.26`), targeting **Windows (`windows-x64`)** with native Linux verification (`clang`) and local `Xray-core v26.12.22` E2E traffic testing.
 
 ## Windows x64
 
 Run `bash scripts/package-windows.sh` from the project root. See the
-[offline build guide](../WINDOWS.md) for the SDK, output and smoke tests.
+[offline build guide](../WINDOWS.md) for the SDK, green portable ZIP (`--core-dir`, `--portable`), output and smoke tests.
 
 ## Selected workspace modules
 
@@ -19,20 +19,20 @@ Run `bash scripts/package-windows.sh` from the project root. See the
 | `core/enhance` | Ordered rule prepend/append, dedupe, keyword & TLS-pinned node filters, `Select`/`UrlTest`/`Fallback` groups, patch chaining | Checked + Native Tests Passing |
 | `core/observability` | Structured JSON log formatting, rotation check, file append (`std.sys.Fs`), retry backoff, token-bucket rate budget | Checked + Native Tests Passing |
 | `core/backup` | Snapshot metadata, `BackupIndex` retention pruning, JSON encode/decode | Checked + Native Tests Passing |
-| `cli/daili-cli` | Native CLI executable (`help`, `self-check`, `route`, `fake-ip`, `check-legacy`, `ipc`, `backoff`, `prune`) | Linux and local Windows x64 builds |
-| `platform/win32` | Windows WinINET / Named Pipe / Tray / Credential Manager boundary docs | Documented (CI) |
-| `ui/desktop` | Win32 default configuration preview | Local Windows GUI executable |
+| `cli/daili-cli` | Native CLI executable & `ipc-serve` (66 routes, `--clients 0`, HTTPS TLS 1.3) | Linux and Windows x64 builds |
+| `platform/win32` | Windows WinINET / Named Pipe / Tray / Credential Manager FFI wrappers (87/87 bound) | Runtime acceptance requires Windows 10/11 |
+| `ui/desktop` | Official Blood `pkg/ui` (D3D12 + DirectWrite, no bare Win32 fallback), 8 pages + 14 modals, `zh`-only | Scene tests passing; GPU GUI requires Windows 10/11 |
 
 ## Verification
 
 ```bash
 cd daili-blood
-export BLOOD_HOME=/tmp/blood BLOOD_CACHE_DIR=/tmp/blood-cache BLOOD_CACHE_MAX_GB=1
-export BLOOD_CC=/usr/bin/clang-16
+export BLOOD_HOME="$HOME/.local/blood" BLOOD_TOOLCHAIN=local BLOOD_CC=/usr/bin/clang
 export PATH="$BLOOD_HOME:$PATH"
 blood check
-blood test
-blood build daili_cli.main -o /tmp/daili-cli
+blood test --engine vm
+blood test --engine native
+blood build daili_cli.main -o /tmp/daili-cli-linux
 ```
 
 ## Local Xray E2E Traffic Tests
@@ -45,7 +45,7 @@ Covers 19/19 checks against `Xray-core v26.12.22`: server/client config validati
 
 ### Linux 托管模式实测
 
-使用 Blood 0.0.25 和支持 C23 的 Clang 19。官方 ui、ui.app 和 ui.desktop 仍处于 pre-alpha。Linux 窗口需要在编译时提供 Wayland、XCB、xkbcommon、字体开发头文件和 wgpu-native v29，并在运行时提供图形会话与 Vulkan 驱动。无显示环境可使用 --check。
+使用 Blood `0.0.26` 和 Clang 18+。官方 `ui`、`ui.app` 和 `ui.desktop` 仍处于 pre-alpha。Linux 窗口需要在编译时提供 Wayland、XCB、xkbcommon、字体开发头文件和 wgpu-native，并在运行时提供图形会话与 Vulkan 驱动。无显示环境可使用 `--check` 与 `--engine native` 场景测试。
 
 下面的测试会关闭连接、修改内核运行状态并操作应用数据目录，只应对隔离的 Mihomo 实例执行。在仓库根目录运行，确保测试端口空闲，先退出其他使用同一配置的内核。
 

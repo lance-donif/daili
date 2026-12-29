@@ -9,7 +9,7 @@ test "desktop state transitions and rendering" {
     assert st0.theme == .System
 
     let st1 = set_locale(st0, "en_US")
-    assert st1.locale == "en"
+    assert st1.locale == "zh"
     let st2 = set_mode(st1, "GLOBAL")
     assert st2.mode == "global"
     let st3 = toggle_system_proxy(st2)
@@ -22,14 +22,14 @@ test "desktop state transitions and rendering" {
     assert st6.theme == .Dark
 
     let view = render_dashboard(st6)
-    assert view.contains("Dashboard")
-    assert view.contains("Exit")
+    assert view.contains("Daili 主界面")
+    assert view.contains("退出")
     assert view.contains("mode=global")
     assert view.contains("page=rules")
     assert view.contains("theme=dark")
 }
 
-test "desktop supports 8 pages, 3 themes, and 15 locales" {
+test "desktop supports 8 pages, 3 themes, and zh locale" {
     let pages = all_pages()
     assert pages.len() == 8u64
     assert page_id(pages[0]) == "home"
@@ -50,13 +50,10 @@ test "desktop supports 8 pages, 3 themes, and 15 locales" {
     assert parse_theme("unknown") == .System
 
     let locales = supported_languages()
-    assert locales.len() == 15u64
-    let i: u64 = 0u64
-    while i < locales.len() {
-        let st = set_locale(default_state(), locales[i].clone())
-        assert st.locale == locales[i]
-        i += 1u64
-    }
+    assert locales.len() == 1u64
+    assert locales[0] == "zh"
+    let st = set_locale(default_state(), "zh")
+    assert st.locale == "zh"
 }
 
 test "headless --check mode emits ok without window" {
@@ -64,7 +61,7 @@ test "headless --check mode emits ok without window" {
     assert report.starts_with("ok")
     assert report.contains("pages=8")
     assert report.contains("themes=3")
-    assert report.contains("locales=15")
+    assert report.contains("locales=1")
     assert report.contains("loopback_only=true")
 }
 

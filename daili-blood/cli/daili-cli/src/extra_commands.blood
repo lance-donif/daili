@@ -240,11 +240,15 @@ fn load_ipc_controller_port(config_path: str) -> u16 needs { std.sys.Env, std.sy
     }
 }
 
-pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+pub fn run_ipc_serve(args: [str]) -> CliResult needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process,
+    std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     let port_req: u64 = 0u64
     let token = ""
     let logs = ManagedLogs {}
     let clients = 1u64
+    let unlimited_clients = false
     let mihomo_flag = ""
     let config_flag = ""
     let i: u64 = 1
@@ -252,8 +256,11 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
         let a = args[i].clone()
         if a == "--clients" && i + 1 < args.len() {
             clients = parse_u64_arg(args[i + 1].clone()) ?? 0u64
-            if clients == 0u64 || clients > 1000000u64 {
+            if clients > 1000000u64 {
                 return cli_err("ipc-serve: invalid --clients count", 2)
+            }
+            if clients == 0u64 {
+                unlimited_clients = true
             }
             i += 2
         } else if a == "--port" && i + 1 < args.len() {
@@ -375,8 +382,10 @@ pub fn run_ipc_serve(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, 
     }
     // Desktop actions reconnect between calls. Preserve one client by default.
     defer { daili_proxy_ipc.close_listener(move listener) }
-    while clients > 0u64 {
-        clients -= 1u64
+    while unlimited_clients || clients > 0u64 {
+        if !unlimited_clients {
+            clients -= 1u64
+        }
         let conn = daili_proxy_ipc.accept_once(listener) catch {
             _ => return cli_err("ipc-serve: accept failed", 1)
         }
@@ -430,14 +439,17 @@ test "managed switch rejects caller paths and incompatible core formats" {
     assert !matches_mihomo("/opt/mihomo", "/opt/mihomo")
 }
 
-fn start_checked_core(mut svc: daili_runtime.RuntimeServices, config: str) -> Option<std.sys.IoChild> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+fn start_checked_core(mut svc: daili_runtime.RuntimeServices, config: str, mut logs: ManagedLogs) -> Option<std.sys.IoChild> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let child = daili_runtime.start_core_sidecar(mut svc, config) catch { _ => return .None }
     let attempts = 0u64
     while attempts < 30u64 {
+        drain_core_logs(mut logs, mut child)
         std.sys.Clock.sleep(std.time.millis(50))
+        drain_core_logs(mut logs, mut child)
         if daili_runtime.probe_core_health(mut svc, 3u64).ok { return .Some(child) }
         attempts += 1u64
     }
+    drain_core_logs(mut logs, mut child)
     let _ = daili_runtime.stop_core_sidecar(mut svc, move child)
     .None
 }
@@ -449,6 +461,7 @@ fn handle_managed_core_rpc(
     config_path: str,
     primary: str,
     controller_configured: bool,
+    mut logs: ManagedLogs,
 ) -> Option<str> needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let m = meta.method.clone()
     // Authenticated transport diagnostics, separate from the UI route list.
@@ -542,7 +555,7 @@ fn handle_managed_core_rpc(
             .None => {}
         }
         let next: Option<std.sys.IoChild> = if controller_configured {
-            start_checked_core(mut svc, config_path)
+            start_checked_core(mut svc, config_path, mut logs)
         } else {
             try { .Some(daili_runtime.start_core_sidecar(mut svc, config_path)?) } catch { _ => .None }
         }
@@ -602,7 +615,7 @@ fn handle_managed_core_rpc(
         }
         svc.core_binary_path = path.clone()
         svc.core_state = daili_core_lifecycle.initial_state(target.clone())
-        let next = start_checked_core(mut svc, config_path.clone())
+        let next = start_checked_core(mut svc, config_path.clone(), mut logs)
         match next {
             .Some(child) => {
                 spawned_core = .Some(child)
@@ -612,7 +625,7 @@ fn handle_managed_core_rpc(
                 svc.core_binary_path = previous.clone()
                 svc.core_state = daili_core_lifecycle.initial_state(daili_core_lifecycle.basename_of(previous))
                 if running {
-                    spawned_core = start_checked_core(mut svc, config_path)
+                    spawned_core = start_checked_core(mut svc, config_path, mut logs)
                 } else {
                     spawned_core = .None
                 }
@@ -643,7 +656,10 @@ fn send_response(
     config_path: str,
     primary: str,
     mut logs: ManagedLogs,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process } {
+) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return true
@@ -710,11 +726,10 @@ fn send_response(
             return send_frame_checked(conn, wire, "ipc-serve")
         }
         if meta.method == "stop_core" || meta.method == "restart_core" || meta.method == "change_clash_core" {
-            logs.stdout.clear()
-            logs.stderr.clear()
+            logs = ManagedLogs {}
         }
     }
-    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path, primary, ctrl_port > 0u16) {
+    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path, primary, ctrl_port > 0u16, mut logs) {
         .Some(resp) => return send_frame_checked(conn, resp, "ipc-serve"),
         .None => {},
     }
@@ -778,19 +793,24 @@ pub fn run_ipc_call(args: [str]) -> CliResult needs { std.sys.Net, std.sys.Fs, s
 // ---------------------------------------------------------------------------
 // sub-fetch
 
-pub fn run_sub_fetch(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Net } {
+pub fn run_sub_fetch(args: [str]) -> CliResult needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     if args.len() != 3 {
         return cli_err("usage: daili-cli sub-fetch <url> <out.yaml>", 2)
     }
     let url = args[1].clone()
     let out_path = args[2].clone()
     let opts = daili_subscription.default_fetch_options()
-    let doc = daili_subscription.fetch_subscription_document(url.clone(), opts) catch {
+    let doc = try {
+        let resp = daili_subscription.fetch_subscription_auto(url.clone(), opts)?
+        daili_subscription.parse_subscription_body(resp.body)?
+    } catch {
         daili_subscription.FetchError.EmptyUrl => return cli_err("sub-fetch: empty url", 1),
         daili_subscription.FetchError.InvalidUrl => return cli_err("sub-fetch: ${daili_subscription.redact_url_for_log(url.clone())} invalid url", 1),
-        daili_subscription.FetchError.UnsupportedScheme => return cli_err("sub-fetch: unsupported scheme (http only)", 1),
-        daili_subscription.FetchError.TlsUnavailable => return cli_err("sub-fetch: https requires a TLS stack (unavailable)", 1),
-        daili_subscription.FetchError.UnsupportedHost => return cli_err("sub-fetch: host not reachable by loopback transport", 1),
+        daili_subscription.FetchError.UnsupportedScheme => return cli_err("sub-fetch: unsupported scheme (http/https only)", 1),
+        daili_subscription.FetchError.TlsUnavailable => return cli_err("sub-fetch: TLS handshake failed for ${daili_subscription.redact_url_for_log(url.clone())}", 1),
+        daili_subscription.FetchError.UnsupportedHost => return cli_err("sub-fetch: host rejected by transport policy", 1),
         daili_subscription.FetchError.ConnectFailed => return cli_err("sub-fetch: connect failed for ${daili_subscription.redact_url_for_log(url.clone())}", 1),
         daili_subscription.FetchError.SendFailed => return cli_err("sub-fetch: send failed", 1),
         daili_subscription.FetchError.RecvFailed => return cli_err("sub-fetch: receive failed", 1),
@@ -877,15 +897,11 @@ pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.C
         }
         final_yaml = emitted
     } else if !daili_enhance_engine.is_safe_script_source(script_src.clone()) {
-        final_yaml = profile_text.clone()
-        used_fallback = true
-        warn = "profile-build: script rejected by safety filter; wrote original profile\n"
+        return cli_err("profile-build: script rejected by safety filter", 1)
     } else {
         let res = daili_enhance_engine.run_bloodjs_profile_script(script_src.clone(), json_in, daili_enhance_engine.default_bloodjs_policy())
         if !res.ok {
-            final_yaml = profile_text.clone()
-            used_fallback = true
-            warn = "profile-build: script failed (${res.error_kind}: ${res.error_message}); wrote original profile\n"
+            return cli_err("profile-build: script failed (${res.error_kind}: ${res.error_message})", 1)
         } else {
             let parsed_out = daili_config_render.json_to_config_value(res.config_json.clone()) catch {
                 daili_config_render.RenderError.EmptyConfig => return cli_err("profile-build: script output JSON decode failed (empty config)", 1),
@@ -904,18 +920,12 @@ pub fn run_profile_build(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.C
                 }
                 final_yaml = emitted
             } else {
-                final_yaml = profile_text.clone()
-                used_fallback = true
-                warn = "profile-build: script returned a non-object config; wrote original profile\n"
+                return cli_err("profile-build: script returned a non-object config", 1)
             }
         }
     }
     if final_yaml.trim().is_empty() {
-        final_yaml = profile_text.clone()
-        used_fallback = true
-        if warn.is_empty() {
-            warn = "profile-build: empty result; wrote original profile\n"
-        }
+        return cli_err("profile-build: empty rendered YAML result", 1)
     }
     // Validate the final text is YAML before writing.
     daili_config_render.parse_yaml_value(final_yaml.clone()) catch {
@@ -1908,7 +1918,10 @@ pub fn is_extra_command(name: str) -> bool {
     name == "ipc-serve" || name == "ipc-call" || name == "sub-fetch" || name == "profile-build" || name == "runtime-service"
 }
 
-pub fn run_extra_command(args: [str]) -> CliResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+pub fn run_extra_command(args: [str]) -> CliResult needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process,
+    std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     let cmd = args[0].clone()
     if cmd == "ipc-serve" {
         run_ipc_serve(args)

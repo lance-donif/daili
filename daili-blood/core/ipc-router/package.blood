@@ -4,14 +4,15 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "jsonrpc", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "daili_types", source: .Path { path: "../types" }, caps: [] },
         Dep { name: "daili_config", source: .Path { path: "../config" }, caps: [] },
         Dep { name: "daili_config_render", source: .Path { path: "../config-render" }, caps: [] },
         Dep { name: "daili_enhance_engine", source: .Path { path: "../enhance-engine" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
         Dep { name: "daili_profile", source: .Path { path: "../profile" }, caps: [.Fs, .Clock, .Env, .Random, .Stdio] },
         Dep { name: "daili_subscription", source: .Path { path: "../subscription" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
-        Dep { name: "daili_media_unlock", source: .Path { path: "../media-unlock" }, caps: [.Net] },
-        Dep { name: "daili_webdav_backup", source: .Path { path: "../webdav-backup" }, caps: [.Net] },
+        Dep { name: "daili_media_unlock", source: .Path { path: "../media-unlock" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "daili_webdav_backup", source: .Path { path: "../webdav-backup" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "daili_backup", source: .Path { path: "../backup" }, caps: [] },
         Dep { name: "daili_logging", source: .Path { path: "../logging" }, caps: [.Clock, .Env, .Fs, .Stdio] },
         Dep { name: "daili_proxy_view", source: .Path { path: "../proxy-view" }, caps: [.Net] },

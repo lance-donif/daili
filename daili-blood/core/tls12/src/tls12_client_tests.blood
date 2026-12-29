@@ -609,3 +609,47 @@ test "client http non 200 and malformed response" {
     assert got_http_err_2
     assert p2.0 == 0u16
 }
+
+test "tls12 extended client hello includes supported_groups ec_point_formats and signature_algorithms" {
+    let ch: Vec<u8> = build_client_hello_body_tls12_ext(mock_client_random32(), "sub.example.com") catch {
+        _ => {
+            assert false
+            []
+        }
+    }
+    assert ch.len() > 60u64
+    // Check cipher suite list advertises only ECDHE-ECDSA-CHACHA20-POLY1305 (length 2, 0xCCA9).
+    assert ch[35u64] == 0x00u8 && ch[36u64] == 0x02u8
+    assert ch[37u64] == 0xCCu8 && ch[38u64] == 0xA9u8
+    assert is_verified_tls12_suite(TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+    assert !is_verified_tls12_suite(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+}
+
+test "complete_verified_client_handshake rejects empty cert chain fail-closed" {
+    let cfg = Tls12ClientConfig {
+        sni_host: "sub.example.com"
+        client_random32: mock_client_random32()
+        client_ephemeral_priv32: mock_client_eph_priv32()
+        now_unix: 1735689600u64
+    }
+    let empty_chain: Vec<Vec<u8>> = []
+    let empty_roots: Vec<TrustedRootCa> = []
+    let rejected: bool = try {
+        let _ = complete_verified_client_handshake(
+            cfg,
+            empty_chain,
+            empty_roots,
+            mock_server_random32(),
+            [],
+            mock_client_random32(),
+            mock_client_random32(),
+            mock_client_random32(),
+            mock_client_random32()
+        )?
+        false
+    } catch {
+        ClientError.VerifyFailed => true
+        _ => false
+    }
+    assert rejected
+}

@@ -32,6 +32,12 @@ pub struct ParsedCertSummary {
     pub san_dns_names: Vec<str>
     pub not_before_utc: str
     pub not_after_utc: str
+    pub issuer_der: Vec<u8> = []
+    pub subject_der: Vec<u8> = []
+    pub has_basic_constraints: bool = false
+    pub is_ca: bool = false
+    pub has_key_usage: bool = false
+    pub key_cert_sign: bool = false
 }
 
 priv fn x509_slice(bytes: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
@@ -78,6 +84,24 @@ priv fn x509_is_oid_san(oid_bytes: Vec<u8>) -> bool {
         return false
     }
     oid_bytes[0u64] == 0x55u8 && oid_bytes[1u64] == 0x1Du8 && oid_bytes[2u64] == 0x11u8
+}
+
+priv fn x509_is_oid_basic_constraints(oid_bytes: Vec<u8>) -> bool {
+    // 2.5.29.19 -> 0x55 0x1D 0x13
+    oid_bytes.len() == 3u64 && oid_bytes[0u64] == 0x55u8 && oid_bytes[1u64] == 0x1Du8 && oid_bytes[2u64] == 0x13u8
+}
+
+priv fn x509_is_oid_key_usage(oid_bytes: Vec<u8>) -> bool {
+    // 2.5.29.15 -> 0x55 0x1D 0x0F
+    oid_bytes.len() == 3u64 && oid_bytes[0u64] == 0x55u8 && oid_bytes[1u64] == 0x1Du8 && oid_bytes[2u64] == 0x0Fu8
+}
+
+priv struct ParsedCertExtensions {
+    pub san_dns_names: Vec<str>
+    pub has_basic_constraints: bool
+    pub is_ca: bool
+    pub has_key_usage: bool
+    pub key_cert_sign: bool
 }
 
 // Strict ASN.1/DER TLV decoder.
@@ -238,8 +262,12 @@ priv fn parse_san_extension(ext_val: Vec<u8>) -> Vec<str> fails { X509Error } {
     names
 }
 
-priv fn parse_extensions_for_san(exts_explicit_val: Vec<u8>) -> Vec<str> fails { X509Error } {
+priv fn parse_extensions(exts_explicit_val: Vec<u8>) -> ParsedCertExtensions fails { X509Error } {
     let san_names: Vec<str> = []
+    let has_bc = false
+    let is_ca = false
+    let has_ku = false
+    let key_cert_sign = false
     let exts_seq: DerTlv = parse_der_tlv(exts_explicit_val.clone(), 0u64)?
     if exts_seq.tag != 0x30u8 {
         fail X509Error.InvalidTag
@@ -273,17 +301,47 @@ priv fn parse_extensions_for_san(exts_explicit_val: Vec<u8>) -> Vec<str> fails {
         if epos + val_tlv.total_len != ext.value.len() {
             fail X509Error.InvalidCertificate
         }
-        if x509_is_oid_san(oid_tlv.value) {
+        if x509_is_oid_san(oid_tlv.value.clone()) {
             let parsed_names: Vec<str> = parse_san_extension(val_tlv.value)?
             let i: u64 = 0u64
             while i < parsed_names.len() {
                 san_names.push(parsed_names[i].clone())
                 i += 1u64
             }
+        } else if x509_is_oid_basic_constraints(oid_tlv.value.clone()) {
+            let bc_seq: DerTlv = parse_der_tlv(val_tlv.value.clone(), 0u64)?
+            if bc_seq.tag != 0x30u8 || bc_seq.total_len != val_tlv.value.len() {
+                fail X509Error.InvalidCertificate
+            }
+            has_bc = true
+            is_ca = false
+            if bc_seq.value.len() > 0u64 {
+                let first_bc: DerTlv = parse_der_tlv(bc_seq.value.clone(), 0u64)?
+                if first_bc.tag == 0x01u8 {
+                    if first_bc.value.len() != 1u64 {
+                        fail X509Error.InvalidCertificate
+                    }
+                    is_ca = first_bc.value[0u64] == 0xFFu8
+                }
+            }
+        } else if x509_is_oid_key_usage(oid_tlv.value) {
+            let ku_bs: DerTlv = parse_der_tlv(val_tlv.value.clone(), 0u64)?
+            if ku_bs.tag != 0x03u8 || ku_bs.total_len != val_tlv.value.len() || ku_bs.value.len() < 2u64 {
+                fail X509Error.InvalidCertificate
+            }
+            has_ku = true
+            // Bit 5 (MSB-first) = keyCertSign (0x04 in first content byte).
+            key_cert_sign = (ku_bs.value[1u64] & 0x04u8) != 0u8
         }
         pos += ext.total_len
     }
-    san_names
+    ParsedCertExtensions {
+        san_dns_names: san_names
+        has_basic_constraints: has_bc
+        is_ca: is_ca
+        has_key_usage: has_ku
+        key_cert_sign: key_cert_sign
+    }
 }
 
 // Parses an X.509 certificate encoded in strict DER format.
@@ -365,6 +423,7 @@ pub fn parse_x509_der(cert_der: Vec<u8>) -> ParsedCertSummary fails { X509Error 
     if issuer_tlv.tag != 0x30u8 {
         fail X509Error.InvalidTag
     }
+    let issuer_der: Vec<u8> = x509_slice(tval.clone(), tpos, tpos + issuer_tlv.total_len)
     tpos += issuer_tlv.total_len
 
     // validity Validity (SEQUENCE)
@@ -386,6 +445,7 @@ pub fn parse_x509_der(cert_der: Vec<u8>) -> ParsedCertSummary fails { X509Error 
     if subject_tlv.tag != 0x30u8 {
         fail X509Error.InvalidTag
     }
+    let subject_der: Vec<u8> = x509_slice(tval.clone(), tpos, tpos + subject_tlv.total_len)
     let subject_cn: str = parse_subject_cn(subject_tlv.value)?
     tpos += subject_tlv.total_len
 
@@ -398,16 +458,28 @@ pub fn parse_x509_der(cert_der: Vec<u8>) -> ParsedCertSummary fails { X509Error 
 
     // Optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
     let san_dns_names: Vec<str> = []
+    let has_bc = false
+    let is_ca = false
+    let has_ku = false
+    let key_cert_sign = false
     while tpos < tend {
         let opt_tlv: DerTlv = parse_der_tlv(tval.clone(), tpos)?
         if opt_tlv.tag == 0x81u8 || opt_tlv.tag == 0x82u8 {
             tpos += opt_tlv.total_len
         } else if opt_tlv.tag == 0xA3u8 {
-            let parsed_san: Vec<str> = parse_extensions_for_san(opt_tlv.value)?
+            let parsed_exts: ParsedCertExtensions = parse_extensions(opt_tlv.value)?
             let si: u64 = 0u64
-            while si < parsed_san.len() {
-                san_dns_names.push(parsed_san[si].clone())
+            while si < parsed_exts.san_dns_names.len() {
+                san_dns_names.push(parsed_exts.san_dns_names[si].clone())
                 si += 1u64
+            }
+            if parsed_exts.has_basic_constraints {
+                has_bc = true
+                is_ca = parsed_exts.is_ca
+            }
+            if parsed_exts.has_key_usage {
+                has_ku = true
+                key_cert_sign = parsed_exts.key_cert_sign
             }
             tpos += opt_tlv.total_len
         } else {
@@ -423,6 +495,12 @@ pub fn parse_x509_der(cert_der: Vec<u8>) -> ParsedCertSummary fails { X509Error 
         san_dns_names: san_dns_names
         not_before_utc: not_before_utc
         not_after_utc: not_after_utc
+        issuer_der: issuer_der
+        subject_der: subject_der
+        has_basic_constraints: has_bc
+        is_ca: is_ca
+        has_key_usage: has_ku
+        key_cert_sign: key_cert_sign
     }
 }
 
@@ -588,4 +666,19 @@ pub fn verify_cert_hostname(cert: ParsedCertSummary, host: str) -> bool fails { 
     } else {
         fail X509Error.MissingSanAndCn
     }
+}
+
+// Strict RFC 6125 hostname verifier: requires SAN dNSName match and forbids legacy CN fallback.
+pub fn verify_cert_hostname_strict(cert: ParsedCertSummary, host: str) -> bool fails { X509Error } {
+    if cert.san_dns_names.len() == 0u64 {
+        fail X509Error.MissingSanAndCn
+    }
+    let i: u64 = 0u64
+    while i < cert.san_dns_names.len() {
+        if match_dns_hostname(cert.san_dns_names[i].clone(), host) {
+            return true
+        }
+        i += 1u64
+    }
+    fail X509Error.HostnameMismatch
 }

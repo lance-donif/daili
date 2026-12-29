@@ -70,7 +70,7 @@ pub fn fetch_subscription_tls13_with_client(url: str, timeout_ms: u64, max_bytes
     body
 }
 
-// Note: Blood 0.0.25 forbids providing `http.Client.Host` outside `main` or `test` because
+// Note: Blood 0.0.26 forbids providing `http.Client.Host` outside `main` or `test` because
 // it bundles `std.sys.Host` ("only a program root grants it"). This helper layers
 // `http.DnsLookup` + `http.Client.Live` over the caller-granted host services.
 pub fn fetch_subscription_tls13(url: str, opts: FetchOptions) -> str needs {
@@ -85,4 +85,110 @@ pub fn fetch_subscription_tls13(url: str, opts: FetchOptions) -> str needs {
     provide { http.DnsLookup, http.Client.Live } {
         fetch_subscription_tls13_with_client(url, opts.timeout_ms, opts.max_bytes)?
     }
+}
+
+// Fetches an HTTPS subscription via `http.Client` and preserves response headers
+// (such as `subscription-userinfo`, `profile-update-interval`, and `content-disposition`).
+pub fn fetch_subscription_response_tls13_with_client(url: str, timeout_ms: u64, max_bytes: u64) -> HttpResponse needs { http.Client } fails { FetchError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail FetchError.EmptyUrl
+    }
+    if !sub_starts_with_ci(trimmed.clone(), "https://") {
+        fail FetchError.UnsupportedScheme
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req = http.ClientRequest.get(trimmed)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_bytes)
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail map_http_client_error(err),
+    }
+    let status = resp.status.to_u64()
+    if !resp.is_ok() {
+        fail FetchError.HttpStatus { status: status }
+    }
+    let headers: Vec<HttpHeader> = []
+    match resp.header("subscription-userinfo") {
+        .Some(v) => headers.push(HttpHeader { name: "subscription-userinfo", value: v }),
+        .None => {}
+    }
+    match resp.header("profile-update-interval") {
+        .Some(v) => headers.push(HttpHeader { name: "profile-update-interval", value: v }),
+        .None => {}
+    }
+    match resp.header("content-disposition") {
+        .Some(v) => headers.push(HttpHeader { name: "content-disposition", value: v }),
+        .None => {}
+    }
+    match resp.header("profile-web-page-url") {
+        .Some(v) => headers.push(HttpHeader { name: "profile-web-page-url", value: v }),
+        .None => {}
+    }
+    let body = try {
+        resp.text()?
+    } catch {
+        err => fail map_http_client_error(err),
+    }
+    if body.is_empty() {
+        fail FetchError.EmptyBody
+    }
+    HttpResponse { status: status, headers: headers, body: body }
+}
+
+pub fn fetch_subscription_response_tls13(url: str, opts: FetchOptions) -> HttpResponse needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { FetchError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_subscription_response_tls13_with_client(url, opts.timeout_ms, opts.max_bytes)?
+    }
+}
+
+// Unified subscription fetcher: HTTPS uses official Blood `http` + `pkg/tls` (TLS 1.3),
+// while HTTP uses the loopback-only plain HTTP transport (preserving isolated test semantics).
+pub fn fetch_subscription_auto(url: str, opts: FetchOptions) -> HttpResponse needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { FetchError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail FetchError.EmptyUrl
+    }
+    if sub_starts_with_ci(trimmed.clone(), "https://") {
+        let attempts: u64 = opts.max_retries + 1u64
+        let last: FetchError = FetchError.ConnectFailed
+        let i: u64 = 0u64
+        while i < attempts {
+            try {
+                return fetch_subscription_response_tls13(trimmed.clone(), opts.clone())?
+            } catch {
+                FetchError.HttpStatus { status } => fail FetchError.HttpStatus { status: status },
+                FetchError.UnsupportedScheme => fail FetchError.UnsupportedScheme,
+                FetchError.InvalidUrl => fail FetchError.InvalidUrl,
+                FetchError.EmptyUrl => fail FetchError.EmptyUrl,
+                e => { last = e },
+            }
+            i += 1u64
+        }
+        fail last
+    }
+    fetch_subscription(trimmed, opts)?
 }

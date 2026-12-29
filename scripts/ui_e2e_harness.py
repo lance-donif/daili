@@ -1638,7 +1638,19 @@ class BloodDriver(UiDriver):
                         failed_asserts.append(f"rpc:{method}:error={resp.get('error')}")
                 except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as exc:
                     failed_asserts.append(f"rpc:{method}:exc={exc}")
-            status = STATUS_PASS if not failed_asserts else STATUS_FAIL
+            missing_ipc = [m for m in case.required_ipc if m not in run_methods]
+            if failed_asserts:
+                status = STATUS_FAIL
+                reason = f"Live TCP JSON-RPC probe failed: {failed_asserts}"
+            elif missing_ipc:
+                status = STATUS_SKIPPED
+                reason = (
+                    f"Partial TCP JSON-RPC probe: verified {len(passed_asserts)}/{len(case.required_ipc)} "
+                    f"required_ipc method(s); skipped={missing_ipc}"
+                )
+            else:
+                status = STATUS_PASS
+                reason = f"Live TCP JSON-RPC probe verified {len(passed_asserts)}/{len(case.required_ipc)} required_ipc method(s)"
             return CaseExecutionResult(
                 case_id=case.case_id,
                 kind=case.kind,
@@ -1646,11 +1658,7 @@ class BloodDriver(UiDriver):
                 option_id=case.option_id,
                 title=case.title,
                 status=status,
-                reason=(
-                    f"Live TCP JSON-RPC probe verified {len(passed_asserts)} method(s)"
-                    if status == STATUS_PASS
-                    else f"Live TCP JSON-RPC probe failed: {failed_asserts}"
-                ),
+                reason=reason,
                 observed_states=[],
                 checked_ipc=run_methods,
                 assertions_passed=passed_asserts,

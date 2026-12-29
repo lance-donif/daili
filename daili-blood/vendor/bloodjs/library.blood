@@ -1,0 +1,954 @@
+namespace bloodjs
+
+// The parts of the standard library written in JavaScript, and the built-in prototypes that scripts can add to. Both
+// are made when a script first uses them, so a VM that needs neither pays nothing for them.
+
+/// Which prototype a value uses, in the order of `Vm.lib_protos`.
+priv const LIB_ARRAY: u64 = 0u64
+priv const LIB_STRING: u64 = 1u64
+priv const LIB_NUMBER: u64 = 2u64
+priv const LIB_TYPED: u64 = 3u64
+priv const LIB_MAP: u64 = 4u64
+priv const LIB_SET: u64 = 5u64
+priv const LIB_REGEX: u64 = 6u64
+priv const LIB_OBJECT: u64 = 7u64
+priv const LIB_BIGINT: u64 = 8u64
+priv const LIB_COUNT: u64 = 9u64
+/// Their names. Each kind of typed array has a prototype of its own in front of the shared one: see `typed_proto`.
+priv const LIB_OWNERS: [str; 9] = ["Array", "String", "Number", "TypedArray", "Map", "Set", "RegExp", "Object", "BigInt"]
+
+pub const NAT_ARR_TO_SORTED: u32 = 300u32
+pub const NAT_ARR_TO_REVERSED: u32 = 301u32
+pub const NAT_ARR_TO_SPLICED: u32 = 302u32
+pub const NAT_ARR_WITH: u32 = 303u32
+pub const NAT_TA_TO_SORTED: u32 = 304u32
+pub const NAT_TA_TO_REVERSED: u32 = 305u32
+pub const NAT_TA_WITH: u32 = 306u32
+pub const NAT_TA_FROM: u32 = 307u32
+pub const NAT_TA_OF: u32 = 308u32
+pub const NAT_SET_UNION: u32 = 309u32
+pub const NAT_SET_INTERSECTION: u32 = 310u32
+pub const NAT_SET_DIFFERENCE: u32 = 311u32
+pub const NAT_SET_SYMMETRIC_DIFFERENCE: u32 = 312u32
+pub const NAT_SET_IS_SUBSET: u32 = 313u32
+pub const NAT_SET_IS_SUPERSET: u32 = 314u32
+pub const NAT_SET_IS_DISJOINT: u32 = 315u32
+pub const NAT_OBJ_GROUP_BY: u32 = 316u32
+pub const NAT_MAP_GROUP_BY: u32 = 317u32
+pub const NAT_STRUCTURED_CLONE: u32 = 318u32
+pub const NAT_CONSOLE_ASSERT: u32 = 319u32
+// Only for the parts written in JavaScript, see LIB_GIVEN
+priv const NAT_LIB_KIND: u32 = 320u32
+priv const NAT_LIB_CALL: u32 = 321u32
+priv const NAT_LIB_ITEMS: u32 = 322u32
+priv const NAT_LIB_NAMES: u32 = 323u32
+priv const NAT_LIB_PUT: u32 = 324u32
+priv const NAT_LIB_DETACH: u32 = 325u32
+
+/// What all constructors of typed arrays inherit, in the place of a prototype in the next table.
+priv const LIB_TYPED_STATIC: u64 = 9u64
+/// Id, which prototype has it, name and `length`.
+priv const LIB_METHODS: [(u32, u64, str, i32); 16] = [
+    (NAT_ARR_TO_SORTED, LIB_ARRAY, "toSorted", 1i32), (NAT_ARR_TO_REVERSED, LIB_ARRAY, "toReversed", 0i32),
+    (NAT_ARR_TO_SPLICED, LIB_ARRAY, "toSpliced", 2i32), (NAT_ARR_WITH, LIB_ARRAY, "with", 2i32),
+    (NAT_TA_TO_SORTED, LIB_TYPED, "toSorted", 1i32), (NAT_TA_TO_REVERSED, LIB_TYPED, "toReversed", 0i32), (NAT_TA_WITH, LIB_TYPED, "with", 2i32),
+    (NAT_SET_UNION, LIB_SET, "union", 1i32), (NAT_SET_INTERSECTION, LIB_SET, "intersection", 1i32), (NAT_SET_DIFFERENCE, LIB_SET, "difference", 1i32),
+    (NAT_SET_SYMMETRIC_DIFFERENCE, LIB_SET, "symmetricDifference", 1i32), (NAT_SET_IS_SUBSET, LIB_SET, "isSubsetOf", 1i32),
+    (NAT_SET_IS_SUPERSET, LIB_SET, "isSupersetOf", 1i32), (NAT_SET_IS_DISJOINT, LIB_SET, "isDisjointFrom", 1i32),
+    (NAT_TA_FROM, LIB_TYPED_STATIC, "from", 1i32), (NAT_TA_OF, LIB_TYPED_STATIC, "of", 0i32),
+]
+
+// ---------------------------------------------------------------------------
+// The parts written in JavaScript
+// ---------------------------------------------------------------------------
+
+priv const JS_ARRAYS: u64 = 0u64
+priv const JS_TYPED: u64 = 1u64
+priv const JS_SETS: u64 = 2u64
+priv const JS_GROUPS: u64 = 3u64
+priv const JS_CLONE: u64 = 4u64
+priv const JS_CONSOLE: u64 = 5u64
+priv const JS_ITERATORS: u64 = 6u64
+priv const JS_ASYNC_GEN: u64 = 7u64
+priv const JS_SYNC_STEP: u64 = 8u64
+priv const JS_BIND: u64 = 9u64
+priv const JS_PROMISES: u64 = 10u64
+priv const JS_LIKES: u64 = 11u64
+priv const JS_LEVELS: u64 = 12u64
+/// Their names in `Vm.helper_fns`. One with a hidden name is an object of functions, the others are a function.
+/// What runs is their compiled code in library_code.blood. After a change to one or to the compiler:
+/// `./bloodjs --emit-library library_code.blood`. A test fails until then. A part that has to know something new gets a
+/// new name, or a restored snapshot goes on with the code of the engine that wrote it.
+priv const JS_PARTS: [str; 13] = ["\x01arrays", "\x01typed arrays", "\x01sets", "\x01groups", "\x01copies v5", "\x01console", "\x01iterator helpers", "async generator", "sync iterator step", "bind", "\x01promises", "\x01array-likes", "console with levels"]
+
+/// What the parts use instead of globals and methods, which a script can replace or hide with a property of its own:
+/// - `kindOf(v)`: the name of its type, such as "Map". That of all typed arrays is "TypedArray".
+/// - `call(v, name, ...args)`: the built-in method or `size` of `v`. For a wrapper object, another one.
+/// - `items(v)`: what a loop over `v` sees if nothing was replaced. `items(it, next)` steps through any iterator.
+/// - `names(v)`: the names of its enumerable properties, without the elements of an array.
+/// - `put(v, name, x)`: gives it an own property, whatever it inherits.
+priv const LIB_GIVEN: [(str, u32); 28] = [
+    ("kindOf", NAT_LIB_KIND), ("call", NAT_LIB_CALL), ("items", NAT_LIB_ITEMS), ("names", NAT_LIB_NAMES), ("put", NAT_LIB_PUT), ("detachBuffer", NAT_LIB_DETACH),
+    ("apply", NAT_REFLECT_APPLY), ("trunc", NAT_MATH_TRUNC), ("listOf", NAT_ARRAY_FROM), ("create", NAT_OBJ_CREATE), ("sliceBuffer", NAT_ARRBUF_SLICE),
+    ("hasOwn", NAT_OBJ_HAS_OWN), ("defineProperty", NAT_OBJ_DEFINE_PROP), ("resolved", NAT_PROMISE_RESOLVE),
+    ("String", NAT_CTOR_STRING), ("Map", NAT_CTOR_MAP), ("Set", NAT_CTOR_SET), ("Date", NAT_CTOR_DATE), ("RegExp", NAT_CTOR_REGEX), ("DataView", NAT_CTOR_DATA_VIEW),
+    ("Error", NAT_CTOR_ERROR), ("TypeError", NAT_CTOR_TYPE_ERROR), ("RangeError", NAT_CTOR_RANGE_ERROR), ("SyntaxError", NAT_CTOR_SYNTAX_ERROR),
+    ("ReferenceError", NAT_CTOR_REF_ERROR), ("URIError", NAT_CTOR_URI_ERROR), ("EvalError", NAT_CTOR_EVAL_ERROR), ("AggregateError", NAT_CTOR_AGGREGATE_ERROR),
+]
+
+/// The source of a part: up to JS_LEVELS a function that `js_helper` calls with LIB_GIVEN.
+priv fn js_source(part: u64) -> str {
+    let code: str = match part {
+        JS_ARRAYS => ARRAYS_SOURCE,
+        JS_TYPED => TYPED_SOURCE,
+        JS_SETS => SETS_SOURCE,
+        JS_GROUPS => GROUPS_SOURCE,
+        JS_CLONE => CLONE_SOURCE,
+        JS_CONSOLE => CONSOLE_SOURCE,
+        JS_ITERATORS => HELPER_SOURCE,
+        JS_ASYNC_GEN => ASYNC_GEN,
+        JS_SYNC_STEP => SYNC_STEP,
+        JS_BIND => "(f, t, ...a) => (...b) => { if (f === Date) return Date(); const c = []; for (let i = 0; i < a.length; i++) c.push(a[i]); for (let i = 0; i < b.length; i++) c.push(b[i]); return apply(f, t, c); }",
+        JS_PROMISES => PROMISES_SOURCE,
+        JS_LIKES => LIKES_SOURCE,
+        _ => return LEVELS_SOURCE,
+    }
+    let names: str = ""
+    for g in LIB_GIVEN { names = "${names}${g.0}, " }
+    "((${names}) => (${code}))"
+}
+
+priv const ARRAYS_SOURCE: str = """
+{
+  toSorted(f) { return call(this, "slice").sort(f); },
+  toReversed() { return call(this, "slice").reverse(); },
+  toSpliced(...a) { const c = call(this, "slice"); apply(c.splice, c, a); return c; },
+  with(i, v) {
+    const c = call(this, "slice"), at = trunc(i) || 0, k = at < 0 ? c.length + at : at;
+    if (!(k >= 0 && k < c.length)) throw new RangeError("Invalid index : " + i);
+    c[k] = v;
+    return c;
+  },
+}
+"""
+
+/// Methods of `Array.prototype` called on something else, step by step as the standard has them: what the callback does
+/// to the receiver shows, absent elements are passed over, and getters and setters run. Arrays they make hold
+/// `undefined` for absent elements.
+priv const LIKES_SOURCE: str = """
+(() => {
+  const MAX = 9007199254740991;
+  const int = (v) => trunc(v) || 0;
+  const len = (o) => { const n = int(o.length); return n > 0 ? n < MAX ? n : MAX : 0; };
+  // An index counted from the end when negative, from 0 to n
+  const rel = (v, n, none) => {
+    if (v === undefined) return none;
+    const i = int(v);
+    return i < 0 ? n + i > 0 ? n + i : 0 : i < n ? i : n;
+  };
+  // An array has the right error for what is not a function
+  const need = (f, method) => { if (typeof f !== "function") call([], method, f); };
+  const room = (n) => { const a = []; a.length = n; return a; };
+  const fits = (n, what) => { if (n > MAX) throw new TypeError(what); };
+  const text = (v) => typeof v === "symbol" ? "" + v : String(v);
+  const present = (o, n) => { const out = []; for (let i = 0; i < n; i++) if (i in o) out.push(o[i]); return out; };
+  const search = (o, f, self, last) => {
+    const n = len(o);
+    need(f, "find");
+    for (let j = 0; j < n; j++) {
+      const i = last ? n - 1 - j : j, v = o[i];
+      if (apply(f, self, [v, i, o])) return [i, v];
+    }
+    return [-1];
+  };
+  const fold = (o, f, a, last) => {
+    const n = len(o);
+    need(f, "find");
+    let j = 0, sum = a[0];
+    if (a.length === 0) {
+      while (j < n && !((last ? n - 1 - j : j) in o)) j++;
+      if (j === n) throw new TypeError("Reduce of empty array with no initial value");
+      sum = o[last ? n - 1 - j : j];
+      j++;
+    }
+    for (; j < n; j++) { const i = last ? n - 1 - j : j; if (i in o) sum = f(sum, o[i], i, o); }
+    return sum;
+  };
+  const move = (o, from, to, count, last) => {
+    for (let j = 0; j < count; j++) {
+      const i = last ? count - 1 - j : j;
+      if (from + i in o) o[to + i] = o[from + i]; else delete o[to + i];
+    }
+  };
+  // Start and number of the elements that `splice` takes out of n
+  const cut = (a, n) => {
+    const at = rel(a[0], n, 0);
+    if (a.length < 2) return [at, a.length === 0 ? 0 : n - at];
+    const c = int(a[1]);
+    return [at, c > 0 ? c < n - at ? c : n - at : 0];
+  };
+  return {
+    forEach(f, self) { const n = len(this); need(f, "find"); for (let i = 0; i < n; i++) if (i in this) apply(f, self, [this[i], i, this]); },
+    map(f, self) {
+      const n = len(this);
+      need(f, "find");
+      const out = room(n);
+      for (let i = 0; i < n; i++) if (i in this) out[i] = apply(f, self, [this[i], i, this]);
+      return out;
+    },
+    filter(f, self) {
+      const n = len(this), out = [];
+      need(f, "find");
+      for (let i = 0; i < n; i++) if (i in this) { const v = this[i]; if (apply(f, self, [v, i, this])) out.push(v); }
+      return out;
+    },
+    some(f, self) { const n = len(this); need(f, "find"); for (let i = 0; i < n; i++) if (i in this && apply(f, self, [this[i], i, this])) return true; return false; },
+    every(f, self) { const n = len(this); need(f, "find"); for (let i = 0; i < n; i++) if (i in this && !apply(f, self, [this[i], i, this])) return false; return true; },
+    find(f, self) { return search(this, f, self, false)[1]; },
+    findIndex(f, self) { return search(this, f, self, false)[0]; },
+    findLast(f, self) { return search(this, f, self, true)[1]; },
+    findLastIndex(f, self) { return search(this, f, self, true)[0]; },
+    reduce(f, ...a) { return fold(this, f, a, false); },
+    reduceRight(f, ...a) { return fold(this, f, a, true); },
+    flat(depth) { const n = len(this), d = depth === undefined ? 1 : int(depth); return call(present(this, n), "flat", d); },
+    flatMap(f, self) {
+      const n = len(this), out = [];
+      need(f, "flatMap");
+      for (let i = 0; i < n; i++) if (i in this) out.push(apply(f, self, [this[i], i, this]));
+      return call(out, "flat", 1);
+    },
+    indexOf(v, from) { const n = len(this); if (n > 0) for (let i = rel(from, n, 0); i < n; i++) if (i in this && this[i] === v) return i; return -1; },
+    lastIndexOf(v, ...a) {
+      const n = len(this);
+      if (n === 0) return -1;
+      let i = a.length === 0 ? n - 1 : int(a[0]);
+      for (i = i < 0 ? n + i : i < n ? i : n - 1; i >= 0; i--) if (i in this && this[i] === v) return i;
+      return -1;
+    },
+    includes(v, from) {
+      const n = len(this);
+      if (n > 0) for (let i = rel(from, n, 0); i < n; i++) { const x = this[i]; if (x === v || (x !== x && v !== v)) return true; }
+      return false;
+    },
+    at(i) { const n = len(this), at = int(i), k = at < 0 ? n + at : at; return k >= 0 && k < n ? this[k] : undefined; },
+    join(between) {
+      const n = len(this), sep = between === undefined ? "," : text(between), out = [];
+      for (let i = 0; i < n; i++) { const v = this[i]; out.push(v === undefined || v === null ? "" : text(v)); }
+      return call(out, "join", sep);
+    },
+    slice(from, to) {
+      const n = len(this), at = rel(from, n, 0), end = rel(to, n, n), out = room(at < end ? end - at : 0);
+      for (let i = at; i < end; i++) if (i in this) out[i - at] = this[i];
+      return out;
+    },
+    concat(...a) { const args = [[this], "concat"]; for (let i = 0; i < a.length; i++) args.push(a[i]); return apply(call, undefined, args); },
+    push(...a) {
+      const n = len(this), c = a.length;
+      fits(n + c, "Pushing " + c + " elements on an array-like of length " + n + " is disallowed, as the total surpasses 2**53-1");
+      for (let i = 0; i < c; i++) this[n + i] = a[i];
+      this.length = n + c;
+      return n + c;
+    },
+    pop() {
+      const n = len(this);
+      if (n === 0) { this.length = 0; return undefined; }
+      const v = this[n - 1];
+      delete this[n - 1];
+      this.length = n - 1;
+      return v;
+    },
+    shift() {
+      const n = len(this);
+      if (n === 0) { this.length = 0; return undefined; }
+      const v = this[0];
+      move(this, 1, 0, n - 1, false);
+      delete this[n - 1];
+      this.length = n - 1;
+      return v;
+    },
+    unshift(...a) {
+      const n = len(this), c = a.length;
+      if (c > 0) {
+        fits(n + c, "Invalid array length");
+        move(this, 0, c, n, true);
+        for (let i = 0; i < c; i++) this[i] = a[i];
+      }
+      this.length = n + c;
+      return n + c;
+    },
+    splice(...a) {
+      const n = len(this), r = cut(a, n), at = r[0], gone = r[1], c = a.length > 2 ? a.length - 2 : 0, left = n - gone + c;
+      fits(left, "Invalid array length");
+      const out = room(gone);
+      for (let i = 0; i < gone; i++) if (at + i in this) out[i] = this[at + i];
+      if (c !== gone) move(this, at + gone, at + c, n - gone - at, c > gone);
+      for (let i = n; i > left; i--) delete this[i - 1];
+      for (let i = 0; i < c; i++) this[at + i] = a[i + 2];
+      this.length = left;
+      return out;
+    },
+    reverse() {
+      const n = len(this);
+      for (let i = 0, j = n - 1; i < j; i++, j--) {
+        const low = i in this, x = low ? this[i] : 0, high = j in this, y = high ? this[j] : 0;
+        if (high) this[i] = y; else if (low) delete this[i];
+        if (low) this[j] = x; else if (high) delete this[j];
+      }
+      return this;
+    },
+    fill(v, from, to) { const n = len(this), at = rel(from, n, 0), end = rel(to, n, n); for (let i = at; i < end; i++) this[i] = v; return this; },
+    copyWithin(target, from, to) {
+      const n = len(this), t = rel(target, n, 0), at = rel(from, n, 0), end = rel(to, n, n), c = end - at < n - t ? end - at : n - t;
+      move(this, at, t, c, at < t && t < at + c);
+      return this;
+    },
+    sort(f) {
+      if (f !== undefined) need(f, "sort");
+      const n = len(this), all = present(this, n);
+      call(all, "sort", f);
+      for (let i = 0; i < all.length; i++) this[i] = all[i];
+      for (let i = all.length; i < n; i++) if (i in this) delete this[i];
+      return this;
+    },
+    toSorted(f) {
+      if (f !== undefined) need(f, "sort");
+      const n = len(this), out = room(n);
+      for (let i = 0; i < n; i++) out[i] = this[i];
+      return call(out, "sort", f);
+    },
+    toReversed() { const n = len(this), out = room(n); for (let i = 0; i < n; i++) out[i] = this[n - 1 - i]; return out; },
+    toSpliced(...a) {
+      const n = len(this), r = cut(a, n), at = r[0], gone = r[1], c = a.length > 2 ? a.length - 2 : 0, left = n - gone + c;
+      fits(left, "Invalid array length");
+      const out = room(left);
+      for (let i = 0; i < at; i++) out[i] = this[i];
+      for (let i = 0; i < c; i++) out[at + i] = a[i + 2];
+      for (let i = at + c; i < left; i++) out[i] = this[i + gone - c];
+      return out;
+    },
+    with(i, v) {
+      const n = len(this), at = int(i), k = at < 0 ? n + at : at;
+      if (!(k >= 0 && k < n)) throw new RangeError("Invalid index : " + at);
+      const out = room(n);
+      for (let j = 0; j < n; j++) out[j] = j === k ? v : this[j];
+      return out;
+    },
+  };
+})()
+"""
+
+priv const TYPED_SOURCE: str = """
+{
+  toSorted(f) { return call(this, "slice").sort(f); },
+  toReversed() { return call(this, "slice").reverse(); },
+  with(i, v) {
+    const at = trunc(i) || 0, n = call(this, "length"), k = at < 0 ? n + at : at;
+    const item = +v;
+    if (!(k >= 0 && k < call(this, "length"))) throw new RangeError("Invalid typed array index");
+    const c = call(this, "slice");
+    c[k] = item;
+    return c;
+  },
+  from(src, f, self) {
+    if (f !== undefined && typeof f !== "function") throw new TypeError(String(f) + " is not a function");
+    const list = listOf(src);
+    const out = new this(list.length);
+    if (kindOf(out) !== "TypedArray") throw new TypeError("TypedArray constructor did not return a TypedArray");
+    if (call(out, "length") < list.length) throw new TypeError("Derived TypedArray constructor created an array which was too small");
+    for (let i = 0; i < list.length; i++) out[i] = f === undefined ? list[i] : apply(f, self, [list[i], i]);
+    return out;
+  },
+  of(...a) {
+    const out = new this(a.length);
+    if (kindOf(out) !== "TypedArray") throw new TypeError("TypedArray constructor did not return a TypedArray");
+    if (call(out, "length") < a.length) throw new TypeError("Derived TypedArray constructor created an array which was too small");
+    for (let i = 0; i < a.length; i++) out[i] = a[i];
+    return out;
+  },
+}
+"""
+
+/// These take anything with a size, `has` and `keys` as the other set.
+priv const SETS_SOURCE: str = """
+(() => {
+  const other = (o) => {
+    if (o === null || (typeof o !== "object" && typeof o !== "function")) throw new TypeError("other is not an object");
+    const size = +o.size;
+    if (size !== size) throw new TypeError("The .size property is NaN");
+    if (size <= -1) throw new RangeError("'" + size + "' is an invalid size");
+    const r = { o, size: trunc(size), has: o.has, keys: null };
+    if (typeof r.has !== "function") throw new TypeError("The .has property is not a function");
+    r.keys = o.keys;
+    if (typeof r.keys !== "function") throw new TypeError("The .keys property is not a function");
+    return r;
+  };
+  const inOther = (r, v) => apply(r.has, r.o, [v]);
+  const keysOf = (r) => {
+    const it = apply(r.keys, r.o, []);
+    if (it === null || (typeof it !== "object" && typeof it !== "function")) throw new TypeError("The iterator of .keys is not an object");
+    return items(it, it.next);
+  };
+  const isLarger = (self, r) => call(self, "size") > r.size;
+  return {
+    union(o) { const r = other(o), keys = keysOf(r), out = new Set(items(this)); for (const v of keys) out.add(v); return out; },
+    intersection(o) {
+      const r = other(o), out = new Set();
+      if (!isLarger(this, r)) { for (const v of items(this)) if (inOther(r, v)) out.add(v); }
+      else for (const v of keysOf(r)) if (call(this, "has", v)) out.add(v);
+      return out;
+    },
+    difference(o) {
+      const r = other(o), out = new Set(items(this));
+      if (!isLarger(this, r)) { for (const v of items(this)) if (inOther(r, v)) out.delete(v); }
+      else for (const v of keysOf(r)) out.delete(v);
+      return out;
+    },
+    symmetricDifference(o) {
+      const r = other(o), keys = keysOf(r), out = new Set(items(this));
+      for (const v of keys) if (call(this, "has", v)) out.delete(v); else out.add(v);
+      return out;
+    },
+    isSubsetOf(o) {
+      const r = other(o);
+      if (isLarger(this, r)) return false;
+      for (const v of items(this)) if (!inOther(r, v)) return false;
+      return true;
+    },
+    isSupersetOf(o) {
+      const r = other(o);
+      if (call(this, "size") < r.size) return false;
+      for (const v of keysOf(r)) if (!call(this, "has", v)) return false;
+      return true;
+    },
+    isDisjointFrom(o) {
+      const r = other(o);
+      if (!isLarger(this, r)) { for (const v of items(this)) if (inOther(r, v)) return false; }
+      else for (const v of keysOf(r)) if (call(this, "has", v)) return false;
+      return true;
+    },
+  };
+})()
+"""
+
+priv const GROUPS_SOURCE: str = """
+(() => {
+  const group = (items, f, put) => { let i = 0; for (const v of items) put(f(v, i++), v); };
+  return {
+    Map(items, f) {
+      const out = new Map();
+      group(items, f, (k, v) => { if (out.has(k)) out.get(k).push(v); else out.set(k, [v]); });
+      return out;
+    },
+    Object(items, f) {
+      const out = create(null);
+      group(items, f, (key, v) => { const k = typeof key === "symbol" ? key : String(key); (out[k] = out[k] || []).push(v); });
+      return out;
+    },
+  };
+})()
+"""
+
+priv const CLONE_SOURCE: str = """
+{
+  structuredClone(root, options) {
+    const done = new Map(), errors = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+    const toDetach = [];
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" && typeof options !== "function") throw new TypeError('The "options" argument must be of type object');
+      const tr = options.transfer;
+      if (tr !== undefined) {
+        const seen = new Set();
+        const list = listOf(tr);
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (kindOf(item) !== "ArrayBuffer") throw new Error("Found invalid value in transferList.");
+          if (seen.has(item)) throw new Error("Transfer list contains duplicate ArrayBuffer.");
+          if (call(item, "detached")) throw new Error("ArrayBuffer at index " + i + " is already detached.");
+          seen.add(item);
+          toDetach.push(item);
+        }
+      }
+    }
+    const copy = (v) => {
+      if (v === null || typeof v !== "object") {
+        if (typeof v === "function" || typeof v === "symbol") throw new Error((typeof v === "symbol" ? "Symbols" : "Functions") + " could not be cloned");
+        return v;
+      }
+      if (done.has(v)) return done.get(v);
+      const keep = (c) => { done.set(v, c); return c; };
+      const kind = kindOf(v);
+      if (kind === "Map") { const c = keep(new Map()); for (const e of items(v)) c.set(copy(e[0]), copy(e[1])); return c; }
+      if (kind === "Set") { const c = keep(new Set()); for (const x of items(v)) c.add(copy(x)); return c; }
+      if (kind === "Proxy" || kind === "Arguments") throw new Error("#<Object> could not be cloned");
+      if (kind === "WeakMap" || kind === "WeakSet" || kind === "WeakRef" || kind === "FinalizationRegistry" || kind === "Promise") throw new Error(v + " could not be cloned");
+      if (kind === "Wrapper") return keep(call(v, "copy"));
+      if (kind === "Date") return keep(new Date(call(v, "getTime")));
+      if (kind === "RegExp") return keep(new RegExp(v));
+      if (kind === "ArrayBuffer") {
+        if (call(v, "detached")) throw new Error("An ArrayBuffer is detached and could not be cloned.");
+        return keep(apply(sliceBuffer, v, []));
+      }
+      if (kind === "SharedArrayBuffer") return keep(call(v, "cloneShared"));
+      if (kind === "TypedArray") {
+        const buf = call(v, "buffer");
+        if (call(buf, "detached")) throw new Error("An ArrayBuffer is detached and could not be cloned.");
+        return keep(new (call(v, "constructor"))(copy(buf), call(v, "byteOffset"), call(v, "length")));
+      }
+      if (kind === "DataView") {
+        const buf = call(v, "buffer");
+        if (call(buf, "detached")) throw new Error("An ArrayBuffer is detached and could not be cloned.");
+        return keep(new DataView(copy(buf), call(v, "byteOffset"), call(v, "byteLength")));
+      }
+      if (kind === "Error") {
+        const name = String(v.name), make = hasOwn(errors, name) ? errors[name] : Error;
+        const c = keep(hasOwn(v, "message") ? new make(String(v.message)) : new make());
+        const take = (k) => {
+          if (!hasOwn(v, k)) return;
+          const d = create(null);
+          d.value = copy(v[k]); d.writable = true; d.enumerable = false; d.configurable = true;
+          defineProperty(c, k, d);
+        };
+        take("cause");
+        take("stack");
+        return c;
+      }
+      const c = keep(kind === "Array" ? [] : {});
+      if (kind === "Array") for (const x of items(v)) c.push(copy(x));
+      const ks = names(v);
+      for (let i = 0; i < ks.length; i++) put(c, ks[i], copy(v[ks[i]]));
+      return c;
+    };
+    const out = copy(root);
+    for (let i = 0; i < toDetach.length; i++) detachBuffer(toDetach[i]);
+    return out;
+  },
+}
+"""
+
+/// The functions of `Promise` when `this` is another constructor, which makes the promise and may do so in its own
+/// way, and `finally` of anything with a `then` of its own. `mode` is one of ALL_*.
+priv const PROMISES_SOURCE: str = """
+(() => {
+  const need = (f) => { if (typeof f !== "function") throw new TypeError("Promise resolve or reject function is not callable"); };
+  const promiseOf = (C) => {
+    let resolve, reject;
+    const promise = new C((a, b) => {
+      if (resolve !== undefined || reject !== undefined) throw new TypeError("Promise executor has already been invoked with non-undefined arguments");
+      resolve = a;
+      reject = b;
+    });
+    need(resolve);
+    need(reject);
+    return { promise, resolve, reject };
+  };
+  // What `finally` waits for, and then the outcome from before
+  const after = (made, failed, v, P) => apply(resolved, P, [made]).then(failed ? () => { throw v; } : () => v);
+  return {
+    resolve(v) {
+      if (kindOf(v) === "Promise" && v.constructor === this) return v;
+      const { promise, resolve } = promiseOf(this);
+      resolve(v);
+      return promise;
+    },
+    reject(reason) {
+      const { promise, reject } = promiseOf(this);
+      reject(reason);
+      return promise;
+    },
+    combine(items, mode) {
+      const { promise, resolve, reject } = promiseOf(this), out = [];
+      let left = 1;
+      const finish = () => {
+        if (--left === 0) {
+          if (mode === 3) {
+            const it = create(null);
+            let k = 0;
+            it[Symbol.iterator] = () => ({ next: () => k < out.length ? { value: out[k++], done: false } : { value: undefined, done: true } });
+            reject(new AggregateError(it, "All promises were rejected"));
+          } else resolve(out);
+        }
+      };
+      const one = (input, i) => {
+        let called = false;
+        const record = (shape) => (v) => { if (called) return; called = true; out[i] = shape(v); finish(); };
+        const same = (v) => v;
+        out[i] = undefined;
+        left++;
+        input.then(
+          mode > 1 ? resolve : record(mode === 1 ? (value) => ({ status: "fulfilled", value }) : same),
+          mode === 1 ? record((reason) => ({ status: "rejected", reason })) : mode === 3 ? record(same) : reject);
+      };
+      try {
+        const make = this.resolve;
+        if (typeof make !== "function") throw new TypeError("resolve is not a function");
+        let i = 0;
+        for (const item of items) one(apply(make, this, [item]), i++);
+        if (mode !== 2) finish();
+      } catch (e) { reject(e); }
+      return promise;
+    },
+    finally(f, P) {
+      const by = this.constructor;
+      if (by !== undefined) P = by[Symbol.species] ?? P;
+      const then = this.then;
+      if (typeof then !== "function") throw new TypeError(String(then) + " is not a function");
+      if (typeof f !== "function") return apply(then, this, [f, f]);
+      return apply(then, this, [(v) => after(f(), false, v, P), (reason) => after(f(), true, reason, P)]);
+    },
+    after,
+  };
+})()
+"""
+
+priv const CONSOLE_SOURCE: str = """
+{
+  assert(ok, ...a) {
+    if (ok) return;
+    if (typeof a[0] === "string") a[0] = "Assertion failed: " + a[0]; else a.unshift("Assertion failed");
+    apply(console.error, console, a);
+  },
+}
+"""
+
+/// Replaces `console` by one that marks each line with its level: see `SandboxHost.install_structured_console`.
+priv const LEVELS_SOURCE: str = """
+(function(__rawLog) {
+    const send = (tag) => (...a) => { const b = [tag]; for (let i = 0; i < a.length; i++) b.push(a[i]); return Reflect.apply(__rawLog, undefined, b); };
+    console = {
+        log: send("\\x01log\\x02"),
+        info: send("\\x01info\\x02"),
+        warn: send("\\x01warn\\x02"),
+        error: send("\\x01error\\x02"),
+        debug: send("\\x01debug\\x02"),
+        assert: console.assert,
+    };
+})(console.log);
+"""
+
+priv fn compiled_part(part: u64) -> Vec<u8> fails { JsError } { serialize_bytecode(compile_module("bloodjs:library.js", js_source(part))?) }
+
+/// The text of library_code.blood.
+priv fn library_code_source() -> str fails { JsError } {
+    let mark: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    out.push_str("namespace bloodjs\n\n// Made by `bloodjs --emit-library` from the sources in library.blood. Do not edit.\n\n")
+    for part in 0u64..JS_PARTS.len() {
+        let bytes: Vec<u8> = compiled_part(part)?
+        mark = mix_bytes(mark, bytes)
+        out.push_str("priv const LIB_CODE_${part}: [u8; ${bytes.len()}] = b\"")
+        for b in bytes {
+            if b >= 32u8 && b < 127u8 && b != '"' && b != '\\' && b != '$' && b != '{' && b != '}' { out.push_byte(b) } else {
+                out.push_str("\\x")
+                out.push_byte(hex_digit_lower(b >> 4))
+                out.push_byte(hex_digit_lower(b & 15u8))
+            }
+        }
+        out.push_str("\"\n")
+    }
+    out.push_str("\n/// Another number when the compiler makes something else of the library: for telling versions apart.\npriv const LIBRARY_MARK: u64 = ${mark}u64\n")
+    out.push_str("\npriv fn js_code(part: u64) -> ModuleBytecode fails { JsError } {\n    match part {\n")
+    for part in 0u64..JS_PARTS.len() {
+        out.push_str(if part + 1u64 < JS_PARTS.len() { "        ${part}u64 => deserialize_bytecode(LIB_CODE_${part})?,\n" } else { "        _ => deserialize_bytecode(LIB_CODE_${part})?,\n" })
+    }
+    out.push_str("    }\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Part `part` of JS_PARTS, loaded on first use. Expects `vm.protos` to be in place.
+priv fn js_helper(mut vm: Vm, part: u64) -> u64 fails { JsError } {
+    let name: str = JS_PARTS[part].clone()
+    if vm.helper_fns.get_cloned(name) is .Some(f) { return f }
+    vm.enter_native(HELPER_STACK)?
+    defer vm.native_used -= HELPER_STACK
+    let cid: u32 = link_closure(mut vm, js_code(part)?)?
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_closure(cid))
+    defer vm.temp_roots.truncate(mark)
+    let none: [u64; 0] = []
+    let make: u64 = vm.call_closure(cid, VAL_UNDEFINED, none)?
+    vm.temp_roots.push(make)
+    let given: Vec<u64> = []
+    for g in LIB_GIVEN { given.push(if g.1 == NAT_CTOR_DATE { vm.date_ctor_val } else { val_native(g.1) }) }
+    let f: u64 = vm.call_val(make, VAL_UNDEFINED, given.view_of())?
+    vm.helper_fns.insert(name, f)
+    f
+}
+
+/// The first five of LIB_GIVEN.
+priv fn call_library_help(mut vm: Vm, nid: u32, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let v: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    let what: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+    match nid {
+        NAT_LIB_KIND => val_str(vm.intern(if is_proxy_val(vm, v) { "Proxy" } else if vm.is_module_namespace(v) { "Module" } else if vm.is_arguments_object(v) { "Arguments" } else if vm.is_array_object(v) { "Array" } else if vm.is_shared_array_buffer(v) { "SharedArrayBuffer" } else if vm.is_array_buffer(v) { "ArrayBuffer" } else if is_data_view(vm, v) { "DataView" } else if vm_is_error_obj(vm, v) { "Error" } else if wrapped(vm, v).is_some() { "Wrapper" } else { type_name(vm, v) })),
+        NAT_LIB_CALL => {
+            if !is_str(what) { fail js_type_err("a method needs a name") }
+            if wrapped(vm, v) is .Some(p) {
+                if is_symbol(p) { fail JsError.JsThrow { val: new_error(mut vm, "Error", "[object Symbol] could not be cloned", .None, .None)? } }
+                return wrap_value(mut vm, p)?
+            }
+            if is_data_view(vm, v) {
+                let key: str = vm.val_to_str(what)
+                if key == "buffer" || key == "byteOffset" || key == "byteLength" { return data_view_field(vm, v, key) }
+                if key == "hasBuffer" { return val_bool(vm.view_has_buffer(v)) }
+            }
+            if buffer_store(vm, v).is_some() {
+                let key: str = vm.val_to_str(what)
+                if key == "detached" { return val_bool(vm.is_detached_buffer(v)) }
+                if key == "cloneShared" { return clone_shared_buffer(mut vm, v)? }
+            }
+            let own: u64 = get_prop_slow(mut vm, v, as_id(what))
+            if own != VAL_UNDEFINED { return own }
+            if is_num_ta(v) && as_id(what) == vm.wk.constructor { return ctor_of(vm, v) }
+            // The copy methods need a fresh view of the same type. Public slice reads .constructor.
+            if is_num_ta(v) && as_id(what) == vm.wk.slice && argc == 2u64 {
+                return ta_slice(mut vm, v, 0u64, ta_len(vm, v), elem_kind(vm, v))?
+            }
+            if is_num_ta(v) && vm.val_to_str(what) == "buffer" { return buffer_of(mut vm, v)? }
+            call_builtin_method(mut vm, v, as_id(what), arg_base + 2u64, argc - 2u64)? ?? fail vm_throw_type_err(mut vm, "Method ${vm.brief(what)} called on incompatible receiver ${vm.brief(v)}")
+        },
+        NAT_LIB_ITEMS => {
+            if argc > 1u64 { return new_record(mut vm, v, what, ITER_NO_END)? }
+            let mark: u64 = vm.temp_roots.len()
+            defer vm.temp_roots.truncate(mark)
+            let it: u64 = new_iterator(mut vm, iter_proto_index(lib_kind(v)), v, if is_map(v) { IT_ENTRIES } else { IT_VALUES })?
+            vm.temp_roots.push(it)
+            new_record(mut vm, it, val_native(NAT_ITER_NEXT), ITER_NO_END)?
+        },
+        NAT_LIB_PUT => {
+            define_prop(mut vm, v, made_key(mut vm, what)?, arg_or_undef(vm, arg_base, argc, 2u64))?
+            VAL_UNDEFINED
+        },
+        NAT_LIB_DETACH => {
+            vm.detach_array_buffer(v)?
+            VAL_UNDEFINED
+        },
+        _ => {
+            let oid: u32 = own_props(vm, v)
+            let keys: Vec<u32> = if oid == NO_PID { [] } else { vm.own_keys(oid)? }
+            vm.new_array_of(key_values(mut vm, keys.map { k => val_str(k) })?)?
+        },
+    }
+}
+
+/// `ta.with(i, v)` of a typed array of BigInts.
+priv fn big_array_with(mut vm: Vm, ta: u64, i: u64, v: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(ta)
+    vm.temp_roots.push(v)
+    let n: u64 = ta_len(vm, ta)
+    let at: f64 = whole_num(mut vm, i)?
+    let item: u64 = to_bigint_any(mut vm, v)?
+    if at < 0.0 { at += n.to_f64() }
+    let left: u64 = ta_len(vm, ta)
+    if !(at >= 0.0 && at < left.to_f64()) { fail vm_throw_range_err(mut vm, "Invalid typed array index") }
+    // `i` or `v` ran code that made the buffer shorter: what is gone reads as undefined, which is no BigInt
+    if left < n { let _ = to_bigint(mut vm, VAL_UNDEFINED)? }
+    vm.temp_roots.push(item)
+    let out: u64 = ta_slice(mut vm, ta, 0u64, n, elem_kind(vm, ta))?
+    put_elem(mut vm, out, at.to_u64(), item)
+    out
+}
+
+/// The native functions from NAT_ARR_TO_SORTED to NAT_LIB_PUT.
+priv fn call_library(mut vm: Vm, nid: u32, this_val: u64, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    if nid >= NAT_LIB_KIND { return call_library_help(mut vm, nid, arg_base, argc)? }
+    let name: str = (native_entry(nid) ?? ("", 0i32)).0
+    let part: u64 = match nid {
+        NAT_ARR_TO_SORTED | NAT_ARR_TO_REVERSED | NAT_ARR_TO_SPLICED | NAT_ARR_WITH => {
+            if this_val == VAL_UNDEFINED || this_val == VAL_NULL { fail vm_throw_type_err(mut vm, "Cannot convert undefined or null to object") }
+            // The slice shortcut is valid only for plain arrays. Read elements directly for
+            // receivers with accessors, including a constructor getter that must never run.
+            // A slice also keeps holes, which these methods turn into undefined.
+            if is_arr(this_val) && vm.arrays[as_id(this_val).to_u64()].props_oid == NO_PID && vm.arrays[as_id(this_val).to_u64()].elems_kind != EK_HOLEY { JS_ARRAYS } else { JS_LIKES }
+        },
+        NAT_TA_TO_SORTED | NAT_TA_TO_REVERSED | NAT_TA_WITH => {
+            if !is_num_ta(this_val) { fail vm_throw_type_err(mut vm, "this is not a typed array.") }
+            if nid == NAT_TA_WITH && holds_bigs(vm, this_val) { return big_array_with(mut vm, this_val, arg_or_undef(vm, arg_base, argc, 0u64), arg_or_undef(vm, arg_base, argc, 1u64))? }
+            JS_TYPED
+        },
+        NAT_TA_FROM | NAT_TA_OF => {
+            if !is_constructor_fn(vm, vm.protos.view_of(), this_val) || (native_ctor_id(vm, this_val) is .Some(cnid) && !is_constructor_id(cnid)) || (!is_fn(this_val) && !is_ctor_obj(vm, this_val)) {
+                fail vm_throw_type_err(mut vm, "${vm.brief(this_val)} is not a constructor")
+            }
+            JS_TYPED
+        },
+        NAT_OBJ_GROUP_BY | NAT_MAP_GROUP_BY => {
+            name = if nid == NAT_OBJ_GROUP_BY { "Object" } else { "Map" }
+            let of: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            if of == VAL_UNDEFINED || of == VAL_NULL { fail vm_throw_type_err(mut vm, "${name}.groupBy called on null or undefined") }
+            if !is_callable(vm, arg_or_undef(vm, arg_base, argc, 1u64)) { fail not_a_function(mut vm, arg_or_undef(vm, arg_base, argc, 1u64)) }
+            JS_GROUPS
+        },
+        NAT_STRUCTURED_CLONE => JS_CLONE,
+        NAT_CONSOLE_ASSERT => {
+            name = "assert"
+            JS_CONSOLE
+        },
+        _ => {
+            if !is_set(this_val) { fail vm_throw_type_err(mut vm, "Method Set.prototype.${name} called on incompatible receiver ${vm.brief(this_val)}") }
+            JS_SETS
+        },
+    }
+    call_js_part(mut vm, part, name, this_val, arg_base, argc)?
+}
+
+/// Method `name` of part `part` of the library, called on `this_val`.
+priv fn call_js_part(mut vm: Vm, part: u64, name: str, this_val: u64, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(this_val)
+    defer vm.temp_roots.truncate(mark)
+    let args: Vec<u64> = Vec.with_capacity(argc)
+    for i in 0u64..argc { args.push(vm.regs[arg_base + i]) }
+    if this_val == val_native(NAT_CTOR_TYPED_ARRAY) && name == "from" && argc > 1u64 {
+        // It never gets to calling the function
+        if args[1] != VAL_UNDEFINED && !is_callable(vm, args[1]) { fail vm_throw_type_err(mut vm, "${vm.brief(args[1])} is not a function") }
+        args.truncate(1u64)
+    }
+    let f: u64 = vm.get_prop(js_helper(mut vm, part)?, vm.intern(name))?
+    vm.call_val(f, this_val, args.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Prototypes that scripts can add to
+// ---------------------------------------------------------------------------
+
+/// Load the JavaScript behind the library now. Every VM has the whole library without this, and loads a part of it
+/// when a script first needs that: call it only to spend the time and the memory before scripts run.
+pub fn Vm.install_library(mut vm: Vm) fails { JsError } {
+    let steps: u64 = vm.steps_used
+    for part in 0u64..JS_LEVELS { let _ = js_helper(mut vm, part)? }
+    vm.steps_used = steps
+}
+
+priv fn lib_ctor(vm: Vm, lib: u64) -> u64 {
+    match lib {
+        LIB_ARRAY => vm.array_ctor_val,
+        LIB_OBJECT => vm.object_ctor_val,
+        LIB_STRING => val_native(NAT_CTOR_STRING),
+        LIB_NUMBER => val_native(NAT_CTOR_NUMBER),
+        LIB_BIGINT => val_native(NAT_CTOR_BIGINT),
+        LIB_MAP => val_native(NAT_CTOR_MAP),
+        LIB_SET => val_native(NAT_CTOR_SET),
+        LIB_REGEX => val_native(NAT_CTOR_REGEX),
+        _ => val_native(NAT_CTOR_TYPED_ARRAY),
+    }
+}
+
+/// Make the objects of `Vm.lib_protos`. Until then `lib_prop` answers what they hold.
+@cold
+priv fn make_lib_protos(mut vm: Vm) fails { JsError } {
+    vm.charge_mem(LIB_COUNT * 64u64)? // the only thing here that can start a collection
+    for lib in 0u64..LIB_COUNT {
+        let keys: Vec<u32> = [vm.intern(KEY_BUILTIN)]
+        let slots: Vec<u64> = [VAL_TRUE]
+        keys.push(vm.wk.constructor)
+        slots.push(lib_ctor(vm, lib))
+        if lib == LIB_OBJECT {
+            keys.push(vm.wk.to_string)
+            slots.push(val_native(NAT_OBJ_TO_STRING))
+        }
+        if lib == LIB_ARRAY {
+            // Array.prototype is itself an Array exotic object with own non-configurable, writable length = 0
+            keys.push(vm.wk.length)
+            slots.push(val_int(0i32))
+            push_prop(mut vm, mut keys, mut slots, "${ATTR_FIXED}length", VAL_TRUE)
+        }
+        if lib == LIB_STRING {
+            // The prototype of strings is the wrapper of an empty one
+            keys.push(vm.wk.length)
+            slots.push(val_int(0i32))
+            push_lock(mut vm, mut keys, mut slots, "length")
+        }
+        for m in LIB_METHODS { if m.1 == lib { push_prop(mut vm, mut keys, mut slots, m.2, val_native(m.0)) } }
+        keys.push(vm.wk.hidden_end)
+        slots.push(VAL_TRUE)
+        let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+        vm.objects[oid.to_u64()].kind = OBJ_LIB_PROTO
+        fill_object(mut vm, oid, move keys, move slots)
+        vm.lib_protos.push(oid)
+    }
+}
+
+priv fn lib_kind(v: u64) -> u64 {
+    if is_arr(v) { return LIB_ARRAY }
+    if is_str(v) { return LIB_STRING }
+    if is_number(v) { return LIB_NUMBER }
+    if is_map(v) { return LIB_MAP }
+    if is_set(v) { return LIB_SET }
+    if is_regex(v) { return LIB_REGEX }
+    if is_num_ta(v) { return LIB_TYPED }
+    if is_obj(v) { return LIB_OBJECT }
+    if is_big(v) { return LIB_BIGINT }
+    LIB_COUNT
+}
+
+/// Method `name` of prototype `lib` before `make_lib_protos` has made it.
+priv fn lib_method(lib: u64, name: str) -> u64 {
+    for m in LIB_METHODS { if m.1 == lib && m.2 == name { return val_native(m.0) } }
+    VAL_UNDEFINED
+}
+
+/// A property the library or a script gave to values of this kind; undefined when it has none.
+pub fn Vm.lib_prop(vm: Vm, v: u64, key_id: u32) -> u64 {
+    if is_native_fn(v) {
+        let given: PropHit = inherited_static(vm, v, key_id)
+        return if given.kind == PROP_DATA { given.val } else { VAL_UNDEFINED }
+    }
+    let k: u64 = lib_kind(v)
+    if k >= LIB_COUNT { return VAL_UNDEFINED }
+    if vm.lib_protos.is_empty() { return lib_method(k, vm.strings[key_id.to_u64()]) }
+    if k == LIB_TYPED && own_typed_proto(vm, v) != NO_PID {
+        let own: u64 = vm.obj_get_by_id(own_typed_proto(vm, v), key_id)
+        if own != VAL_UNDEFINED { return own }
+    }
+    let r: u64 = vm.obj_get_by_id(vm.lib_protos[k], key_id)
+    // Errors and dates have a `toString` of their own, which the VM answers
+    if r == val_native(NAT_OBJ_TO_STRING) && (vm_is_error_obj(vm, v) || vm.date_ms(v).is_some()) { return VAL_UNDEFINED }
+    r
+}
+
+/// Has a script given Object.prototype a property `key_id`?
+priv fn root_has(vm: Vm, key_id: u32) -> bool { !vm.lib_protos.is_empty() && slot_of(vm, vm.lib_protos[LIB_OBJECT].to_u64(), key_id).is_some() }
+
+/// What a value that is not an ordinary object inherits from there.
+priv fn root_prop(vm: Vm, key_id: u32) -> u64 {
+    if key_id == vm.wk.constructor || key_id == vm.wk.to_string || !root_has(vm, key_id) { VAL_UNDEFINED } else { vm.obj_get_by_id(vm.lib_protos[LIB_OBJECT], key_id) }
+}
+
+/// Which of these prototypes constructor `ctor` has; LIB_COUNT for none.
+priv fn lib_of_ctor(vm: Vm, ctor: u64) -> u64 {
+    if ctor == vm.array_ctor_val { LIB_ARRAY }
+        else if ctor == vm.object_ctor_val { LIB_OBJECT }
+        else if !is_native_fn(ctor) { LIB_COUNT }
+        else {
+            match as_id(ctor) {
+                NAT_CTOR_STRING => LIB_STRING,
+                NAT_CTOR_NUMBER => LIB_NUMBER,
+                NAT_CTOR_BIGINT => LIB_BIGINT,
+                NAT_CTOR_MAP => LIB_MAP,
+                NAT_CTOR_SET => LIB_SET,
+                NAT_CTOR_REGEX => LIB_REGEX,
+                NAT_CTOR_TYPED_ARRAY => LIB_TYPED,
+                _ => LIB_COUNT,
+            }
+        }
+}
+
+/// The `prototype` of a built-in constructor whose prototype scripts can add to.
+pub fn Vm.lib_proto_of(mut vm: Vm, ctor: u64) -> Option<u64> fails { JsError } {
+    let k: u64 = lib_of_ctor(vm, ctor)
+    if k == LIB_COUNT { return .None }
+    if vm.lib_protos.is_empty() { make_lib_protos(mut vm)? }
+    .Some(val_obj(vm.lib_protos[k]))
+}
+
+/// Calls a library method with the arguments in the registers; none when there is no such method.
+pub fn Vm.call_lib_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    let f: u64 = vm.lib_prop(recv, key_id)
+    if f == VAL_UNDEFINED { f = root_prop(vm, key_id) }
+    if !is_callable(vm, f) { return .None }
+    let args: Vec<u64> = Vec.with_capacity(argc)
+    for i in 0u64..argc { args.push(vm.regs[arg_base + i]) }
+    .Some(vm.call_val(f, recv, args.view_of())?)
+}

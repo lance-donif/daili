@@ -1,0 +1,2938 @@
+namespace bloodjs
+
+// Ahead-Of-Time (AOT) JS-to-Blood Compiler (`bloodjs --aot`).
+//
+// Compiles game modules (`export const systems = [{ name, run(ctx) { ... } }]`) into standalone,
+// statically typed Blood source that LLVM turns into native or Wasm code.
+//
+// The rule everything here follows: generated code computes exactly what the interpreter computes,
+// bit for bit, or the module is refused with an error. Nothing is approximated and nothing is
+// skipped. Numbers are f64; a value is only kept in an integer register when the range analysis in
+// `aot_range.blood` proves it is an integer below 2^53 that is never NaN, undefined or -0.
+//
+//   aot.blood        source -> resolved IR, and the refusals that depend on the language
+//   aot_range.blood  value ranges and types of every IR node
+//   aot_emit.blood   IR -> Blood source
+//   aot_simd.blood   which loops and branches may run as vectors, and why that is exact
+//   aot_emit_simd.blood  those loops -> Blood source
+
+pub struct AotCompileOptions {
+    pub mod_name: str
+    pub ns_name: str
+    pub prefix: str
+}
+
+const AOT_MAX_NODES: u64 = 400_000u64
+const AOT_MAX_CALL_DEPTH: u64 = 64u64
+const AOT_MAX_STATE_BYTES: u64 = 268_435_456u64
+
+// ---------------------------------------------------------------------------
+// IR
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum IOp {
+    Num      // num
+    Bool     // num != 0
+    Undef
+    Var      // v
+    Load     // v = array, a = index
+    Len      // v = array (only the host's: other lengths are constants)
+    Bin      // bop, a, b
+    Neg      // a
+    Pos      // a (ToNumber)
+    Not      // a
+    BitNot   // a
+    Cmp      // bop, a, b
+    And      // a, b
+    Or       // a, b
+    Nullish  // a, b
+    Cond     // a ? b : c
+    Assign   // v = variable, a = value
+    Store    // v = array, a = index, b = value
+    Fill     // v = array, a = value, b = start, c = end (NO_NODE when absent)
+    Math     // mf, kids[a..a + b]
+    Seq      // a for its effects, then b
+    Call     // v = function, kids[a..a + b]
+}
+
+@derive(Copy, Eq)
+pub enum MathFn {
+    Sqrt
+    Sin
+    Cos
+    Tan
+    Abs
+    Exp
+    Log
+    Floor
+    Ceil
+    Round
+    Trunc
+    Sign
+    Hypot
+    Atan2
+    Min
+    Max
+    Pow
+    Cbrt
+    Log2
+    Log10
+    Expm1
+    Log1p
+    Sinh
+    Cosh
+    Tanh
+    Asinh
+    Acosh
+    Atanh
+    Asin
+    Acos
+    Atan
+    Fround
+    Imul
+    Clz32
+    ToNum          // Number(x)
+    IsNan          // isNaN(x)
+    IsFinite       // isFinite(x)
+    NumIsNan       // Number.isNaN(x)
+    NumIsFinite    // Number.isFinite(x)
+    NumIsInteger
+    NumIsSafeInteger
+}
+
+@derive(Copy)
+pub struct INode {
+    pub op: IOp
+    pub bop: BinOp
+    pub mf: MathFn
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub v: u32
+    pub num: f64
+    pub eff: bool // evaluating it may write a variable or an array
+    pub cond: bool // it is true or false, whatever its operands are
+}
+
+@derive(Copy, Eq)
+pub enum SK {
+    Expr      // a = node, for its effects
+    Decl      // v = variable, a = node
+    If        // a = condition, b = list, c = list or NO_NODE
+    Loop      // a = condition or NO_NODE, b = body list, c = update list or NO_NODE, v = set, w = body set, flag = do-while
+    Switch    // a = selector variable, b = index into `cases`, v = set, flag = has a default
+    Break
+    Continue
+    Return    // a = node or NO_NODE
+    Scope     // b = list whose variables end with it
+}
+
+@derive(Copy)
+pub struct IStmt {
+    pub k: SK
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub v: u32
+    pub w: u32
+    pub flag: bool
+    pub line: u32
+}
+
+@derive(Copy, Eq)
+pub enum VK {
+    Local
+    Temp     // compiler temporary, declared where it is assigned
+    Hoisted  // `var`, declared at the top of its function
+    Param
+    Module
+    Host     // ctx.dt, ctx.time, ctx.tick
+}
+
+pub struct IVar {
+    pub name: str  // in the generated code
+    pub js: str    // in messages
+    pub kind: VK
+    pub sum: AV    // every value ever stored in it
+    pub cur: AV    // at the current point of the analysis
+    pub grow: u32
+    pub next: AV   // `sum` as recomputed by a narrowing round
+    pub needed: bool    // some read is not a known constant
+    pub seen_und: bool  // some read may see `undefined`
+}
+
+@derive(Copy, Eq)
+pub enum TaKind {
+    F32
+    F64
+    I32
+    U32
+    U16
+    U8
+    Js // plain array of numbers
+}
+
+@derive(Copy, Eq)
+pub enum HostBufKind {
+    Rows
+    Transforms
+    Cells
+}
+
+pub struct HostColumnSpec {
+    pub name: str
+    pub count: u64
+    pub lanes: Vec<(str, u64)>
+    pub rows_len: u64
+    pub transforms_len: u64
+    pub cells_len: u64
+    pub rows_lin_base: i64
+    pub rows_lin_step: i64
+    pub transforms_lin_base: i64
+    pub transforms_lin_step: i64
+}
+
+pub struct HostBufRef {
+    pub col_name: str
+    pub kind: HostBufKind
+    pub arr_id: u32
+    pub len: u64
+}
+
+pub struct IArr {
+    pub name: str
+    pub js: str
+    pub ty: TaKind
+    pub len: u64
+    pub host: bool // ctx.transforms or a ctx.queryColumns host buffer
+    pub host_slot: u32 // 0 = ctx.transforms (dynamic len), 1+ = host_bufs[host_slot - 1]
+    pub lin_base: i64 // if lin_step != 0: read-only host index table where arr[k] == lin_base + k * lin_step
+    pub lin_step: i64
+    pub sum: AV    // every element value
+    pub next: AV
+    pub grow: u32
+}
+
+pub fn IArr.dynamic_len(a: IArr) -> bool { a.host && a.host_slot == 0u32 }
+
+@derive(Copy, Eq)
+pub enum FK {
+    Init
+    System
+    User
+}
+
+pub struct IFn {
+    pub name: str
+    pub js: str
+    pub kind: FK
+    pub params: Vec<u32>  // variables of the parameters that are passed as numbers or booleans
+    pub vars: Vec<u32>    // `var`s to declare on entry
+    pub body: u32
+    pub ret: AV
+    pub next: AV
+    pub grow: u32
+    pub mods: Vec<u32>    // module variables it may assign, directly or through calls
+    pub arrs: Vec<u32>    // arrays it touches
+    pub hosts: Vec<u32>   // host variables it reads
+    pub calls: Vec<u32>
+    pub needs: Vec<str>   // module names that must be initialised before it runs
+    pub uses_scalars: bool
+    pub eff: bool
+    pub reached: bool     // some call to it can run
+    pub dual: bool        // emitted twice: `transforms` long enough for unchecked indices, or not
+}
+
+pub struct FnDecl {
+    name: str
+    params: Vec<str>
+    body: u32
+    has_rest: bool
+    is_async: bool
+    is_gen: bool
+    self_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Bind {
+    None
+    Var { v: u32 }
+    Lit { n: u32 }     // constant: a literal node
+    Arr { a: u32 }
+    Obj { o: u32 }     // object literal whose properties became variables
+    Tuple { o: u32 }   // array destructuring source
+    Fn { d: u32 }
+    Ctx
+    Hud
+    MathObj
+    NumberObj
+    MathFn { f: MathFn }
+    Opaque             // a value with no number in it (string, null, ...)
+}
+
+@derive(Copy)
+pub struct BindInfo {
+    b: Bind
+    live: bool   // past its declaration
+    konst: bool
+    used: bool
+}
+
+pub struct ObjEnt {
+    key: str
+    b: Bind
+}
+
+@derive(Copy)
+pub struct Target {
+    is_switch: bool
+    set: u32
+}
+
+pub struct Aot {
+    pub nodes: Vec<INode>
+    pub nval: Vec<AV>
+    pub kids: Vec<u32>
+    pub stmts: Vec<IStmt>
+    pub seen: Vec<bool>
+    pub lists: Vec<Vec<u32>>
+    pub sets: Vec<Vec<u32>>
+    pub breaks: Vec<bool>   // per set: a `break` leaves it
+    pub conts: Vec<bool>    // per set: a `continue` for an outer loop crosses this switch
+    pub cases: Vec<Vec<u32>>
+    pub vars: Vec<IVar>
+    pub arrs: Vec<IArr>
+    pub fns: Vec<IFn>
+    pub fn_index: Map<str, u32>
+    pub decls: Vec<FnDecl>
+    pub objs: Vec<Vec<ObjEnt>>
+    pub mod_scope: Map<str, BindInfo>
+    pub scopes: Vec<Map<str, BindInfo>>
+    pub open_sets: Vec<u32>
+    pub targets: Vec<Target>
+    pub cur_fn: u32
+    pub nest: u32           // how deep inside blocks and loops of the current function
+    pub stack: Vec<str>
+    pub stack_used: u64      // native stack that the code being read takes, see MAX_SOURCE_STACK
+    pub node_need: Vec<u32>  // native stack that the stages after this one take for each node and what is below it
+    pub stmt_need: Vec<u32>  // the same for each statement
+    pub list_need: Vec<u32>  // the same for each list
+    pub deepest: u64         // the most of them
+    pub line: u32               // of the statement being read
+    pub written: Set<str>       // property names the module assigns to somewhere
+    pub names: Set<str>
+    pub systems: Vec<u32>   // function instances, in order
+    pub sys_decls: Vec<u32>
+    pub has_systems: bool
+    pub state_bytes: u64
+    // analysis
+    pub trail: Vec<(u32, AV)>
+    pub stamp: Vec<u32>
+    pub dead: bool
+    pub changed: bool
+    pub narrow: bool
+    pub host_need: u64
+    pub host_ok: bool   // set by a back end: the code being written only runs with `host_need` elements in `transforms`
+    pub host_cols: Vec<HostColumnSpec>
+    pub host_bufs: Vec<HostBufRef>
+    pub uses_columns: bool
+    col_objs: Map<str, u32>
+    score0: AV          // `ctx.hud.score` before the first step
+    best: bool          // look for the fastest code, else only decide what is refused
+    pub wide: bool      // for tests: write every loop as vectors that may be one, also where it does not pay
+    marks: Vec<f64>     // numbers where a growing range is likely to stop, in order
+}
+
+pub const HV_DT: u32 = 0u32
+pub const HV_TIME: u32 = 1u32
+pub const HV_TICK: u32 = 2u32
+pub const HV_SCORE: u32 = 3u32
+
+priv fn aot_err(msg: str) -> JsError {
+    js_compile_err("AOT: ${msg}")
+}
+
+/// An AOT error with the source line it is about, if known.
+priv fn aot_err_at(msg: str, line: u32) -> JsError {
+    if line == 0u32 || !msg.starts_with("AOT: ") { return js_compile_err(msg) }
+    aot_err("line ${line}: ${msg[5..msg.len()]}")
+}
+
+pub fn Aot.new() -> Aot {
+    let g: Aot = Aot {
+        nodes: [],
+        nval: [],
+        kids: [],
+        stmts: [],
+        seen: [],
+        lists: [],
+        sets: [],
+        breaks: [],
+        conts: [],
+        cases: [],
+        vars: [],
+        arrs: [],
+        fns: [],
+        fn_index: Map.new(),
+        decls: [],
+        objs: [],
+        mod_scope: Map.new(),
+        scopes: [],
+        open_sets: [],
+        targets: [],
+        cur_fn: 0u32,
+        nest: 0u32,
+        stack: [],
+        stack_used: 0u64,
+        node_need: [],
+        stmt_need: [],
+        list_need: [],
+        deepest: 0u64,
+        line: 0u32,
+        written: Set.new(),
+        names: Set.new(),
+        systems: [],
+        sys_decls: [],
+        has_systems: false,
+        state_bytes: 0u64,
+        trail: [],
+        stamp: [],
+        dead: false,
+        changed: false,
+        narrow: false,
+        host_need: 0u64,
+        host_ok: false,
+        host_cols: [],
+        host_bufs: [],
+        uses_columns: false,
+        col_objs: Map.new(),
+        score0: av_int(0.0, 0.0),
+        best: false,
+        wide: false,
+        marks: [],
+    }
+    let _ = g.add_var("dt", "ctx.dt", .Host)
+    let _ = g.add_var("time", "ctx.time", .Host)
+    let _ = g.add_var("tick", "ctx.tick", .Host)
+    let _ = g.add_var("hud", "ctx.hud.score", .Module)
+    g.vars[HV_DT.to_u64()].sum = av_any_num()
+    g.vars[HV_TIME.to_u64()].sum = av_any_num()
+    g.vars[HV_TICK.to_u64()].sum = av_int(-2147483648.0, 2147483647.0)
+    g.vars[HV_SCORE.to_u64()].sum = g.score0
+    g.arrs.push(IArr { name: "transforms", js: "ctx.transforms", ty: .F32, len: 0u64, host: true, host_slot: 0u32, lin_base: 0i64, lin_step: 0i64, sum: av_any_num(), next: av_any_num(), grow: 0u32 })
+    g
+}
+
+pub fn Aot.add_var(mut g: Aot, name: str, js: str, kind: VK) -> u32 {
+    let id: u32 = g.vars.len().to_u32()
+    g.vars.push(IVar { name: name.clone(), js: js.clone(), kind, sum: av_bottom(), cur: av_bottom(), next: av_bottom(), grow: 0u32, needed: false, seen_und: false })
+    g.stamp.push(NO_NODE)
+    id
+}
+
+/// A name for the generated code: `js_<name>`, unique in the module, whatever characters the JS name has.
+pub fn Aot.fresh_name(mut g: Aot, js: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("js_")
+    for i in 0u64..js.len() {
+        let c: u8 = js.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        b.push_byte(if ok { c } else { '_' })
+        if i > 40u64 { break }
+    }
+    let base: str = b.to_str() ?? "js_v"
+    let name: str = base.clone()
+    let k: u64 = 2u64
+    while g.names.contains(name) {
+        name = "${base}_${k}"
+        k += 1u64
+    }
+    let _ = g.names.insert(name.clone())
+    name
+}
+
+pub fn Aot.new_js_var(mut g: Aot, js: str, kind: VK) -> u32 {
+    let name: str = g.fresh_name(js)
+    g.add_var(name, js, kind)
+}
+
+pub fn Aot.new_temp(mut g: Aot) -> u32 {
+    let name: str = "t${g.vars.len()}"
+    g.add_var(name, "a temporary", .Temp)
+}
+
+priv fn inode(op: IOp) -> INode {
+    INode { op, bop: .Add, mf: .Sqrt, a: NO_NODE, b: NO_NODE, c: NO_NODE, v: NO_NODE, num: 0.0, eff: false, cond: false }
+}
+
+/// Native stack, in bytes, that the stages after this one take for one level of the tree: the most of all of them, for
+/// ARM64 and x86-64, and of the program and the JIT.
+priv fn aot_node_stack(op: IOp) -> u64 {
+    match op {
+        .Cmp | .Not | .And | .Or | .Nullish | .Assign | .Store | .Fill | .Call => 5_650u64,
+        _ => 3_350u64,
+    }
+}
+
+/// The same for the first operand: a long chain of one operator takes less.
+priv fn Aot.left_stack(g: Aot, n: INode) -> u64 {
+    let left: INode = g.node(n.a)
+    match n.op {
+        .Bin | .Seq if left.op == n.op => 1_850u64,
+        .And | .Or if left.op is .And | .Or => if n.cond { 1_850u64 } else { 3_300u64 },
+        _ => aot_node_stack(n.op),
+    }
+}
+
+priv const AOT_STMT_STACK: u64 = 3_250u64
+
+pub fn Aot.add_node(mut g: Aot, n: INode) -> u32 fails { JsError } {
+    if g.nodes.len() >= AOT_MAX_NODES { fail aot_err("the module is too large") }
+    let id: u32 = g.nodes.len().to_u32()
+    let at: INode = n
+    at.cond = n.op is .Cmp | .Not | .Bool || (n.op is .And | .Or && g.node(n.a).cond && g.node(n.b).cond)
+    g.nodes.push(at)
+    let own: u64 = aot_node_stack(n.op)
+    let need: u64 = own
+    if n.op == .Call { need += g.need_of_list(g.fns[n.v.to_u64()].body) }
+    for k in aot_operands(g, id) {
+        need = std.num.max(need, g.node_need[k.to_u64()].to_u64() + (if k == n.a { g.left_stack(at) } else { own }))
+    }
+    g.node_need.push(aot_fits(need)?)
+    id
+}
+
+pub fn Aot.node(g: Aot, id: u32) -> INode { g.nodes[id.to_u64()] }
+
+pub fn Aot.eff(g: Aot, id: u32) -> bool { id != NO_NODE && g.nodes[id.to_u64()].eff }
+
+pub fn Aot.mk_num(mut g: Aot, x: f64) -> u32 fails { JsError } {
+    let n: INode = inode(.Num)
+    n.num = x
+    g.add_node(n)?
+}
+
+pub fn Aot.mk_bool(mut g: Aot, x: bool) -> u32 fails { JsError } {
+    let n: INode = inode(.Bool)
+    n.num = if x { 1.0 } else { 0.0 }
+    g.add_node(n)?
+}
+
+pub fn Aot.mk_undef(mut g: Aot) -> u32 fails { JsError } { g.add_node(inode(.Undef))? }
+
+pub fn Aot.mk_var(mut g: Aot, v: u32) -> u32 fails { JsError } {
+    let k: VK = g.vars[v.to_u64()].kind
+    let f: u64 = g.cur_fn.to_u64()
+    if k == .Host { if !g.fns[f].hosts.contains(v) { g.fns[f].hosts.push(v) } }
+    if k == .Module { g.fns[f].uses_scalars = true }
+    let n: INode = inode(.Var)
+    n.v = v
+    g.add_node(n)?
+}
+
+pub fn Aot.use_arr(mut g: Aot, a: u32) {
+    let f: u64 = g.cur_fn.to_u64()
+    if !g.fns[f].arrs.contains(a) { g.fns[f].arrs.push(a) }
+}
+
+pub fn Aot.mk_load(mut g: Aot, a: u32, idx: u32) -> u32 fails { JsError } {
+    g.use_arr(a)
+    let n: INode = inode(.Load)
+    n.v = a
+    n.a = idx
+    n.eff = g.eff(idx)
+    g.add_node(n)?
+}
+
+pub fn Aot.mk_store(mut g: Aot, a: u32, idx: u32, val: u32) -> u32 fails { JsError } {
+    g.use_arr(a)
+    g.fns[g.cur_fn.to_u64()].eff = true
+    let n: INode = inode(.Store)
+    n.v = a
+    n.a = idx
+    n.b = val
+    n.eff = true
+    g.add_node(n)?
+}
+
+pub fn Aot.note_assign(mut g: Aot, v: u32) {
+    let nsets: u64 = g.open_sets.len()
+    for i in 0u64..nsets {
+        let s: u64 = g.open_sets[i].to_u64()
+        if !g.sets[s].contains(v) { g.sets[s].push(v) }
+    }
+    if g.vars[v.to_u64()].kind == .Module {
+        let f: u64 = g.cur_fn.to_u64()
+        if !g.fns[f].mods.contains(v) { g.fns[f].mods.push(v) }
+        g.fns[f].uses_scalars = true
+        g.fns[f].eff = true
+    }
+}
+
+pub fn Aot.mk_assign(mut g: Aot, v: u32, val: u32) -> u32 fails { JsError } {
+    g.note_assign(v)
+    let n: INode = inode(.Assign)
+    n.v = v
+    n.a = val
+    n.eff = true
+    g.add_node(n)?
+}
+
+pub fn Aot.mk1(mut g: Aot, op: IOp, a: u32) -> u32 fails { JsError } {
+    let n: INode = inode(op)
+    n.a = a
+    n.eff = g.eff(a)
+    g.add_node(n)?
+}
+
+pub fn Aot.mk2(mut g: Aot, op: IOp, a: u32, b: u32) -> u32 fails { JsError } {
+    let n: INode = inode(op)
+    n.a = a
+    n.b = b
+    n.eff = g.eff(a) || g.eff(b)
+    g.add_node(n)?
+}
+
+pub fn Aot.mk_seq(mut g: Aot, a: u32, b: u32) -> u32 fails { JsError } {
+    if a == NO_NODE || !g.eff(a) { return b }
+    g.mk2(.Seq, a, b)?
+}
+
+pub fn Aot.mk_neg(mut g: Aot, a: u32) -> u32 fails { JsError } {
+    let n: INode = g.node(a)
+    if n.op == .Num { return g.mk_num(-n.num)? }
+    g.mk1(.Neg, a)?
+}
+
+/// ToInt32 of a number.
+@overflow(wrap)
+pub fn aot_const_i32(x: f64) -> i32 { val_to_i32(val_f64(x)) }
+
+@overflow(wrap)
+priv fn aot_fold_bin(op: BinOp, a: f64, b: f64) -> Option<f64> {
+    match op {
+        .Add => .Some(a + b),
+        .Sub => .Some(a - b),
+        .Mul => .Some(a * b),
+        .Div => .Some(a / b),
+        .Mod => .Some(a % b),
+        .BitAnd => .Some((aot_const_i32(a) & aot_const_i32(b)).to_f64()),
+        .BitOr => .Some((aot_const_i32(a) | aot_const_i32(b)).to_f64()),
+        .BitXor => .Some((aot_const_i32(a) ^ aot_const_i32(b)).to_f64()),
+        .Shl => .Some((aot_const_i32(a) << (aot_const_i32(b) & 31i32)).to_f64()),
+        .Shr => .Some((aot_const_i32(a) >> (aot_const_i32(b) & 31i32)).to_f64()),
+        .UShr => .Some((aot_const_i32(a).to_u32() >> (aot_const_i32(b) & 31i32).to_u32()).to_f64()),
+        .Pow => aot_exact_pow(a, b),
+        _ => .None,
+    }
+}
+
+/// `a ** b` when it is a small integer power that no math library can round differently.
+priv fn aot_exact_pow(a: f64, b: f64) -> Option<f64> {
+    if !(b >= 0.0 && b <= 64.0 && b.trunc() == b && a.is_finite() && a.trunc() == a) { return .None }
+    let r: f64 = 1.0
+    for _ in 0u64..b.to_u64() {
+        r *= a
+        if r.abs() > 9007199254740991.0 { return .None }
+    }
+    .Some(r)
+}
+
+pub fn Aot.mk_bin(mut g: Aot, op: BinOp, a: u32, b: u32) -> u32 fails { JsError } {
+    let x: INode = g.node(a)
+    let y: INode = g.node(b)
+    if x.op == .Num && y.op == .Num && aot_fold_bin(op, x.num, y.num) is .Some(r) { return g.mk_num(r)? }
+    let n: INode = inode(.Bin)
+    n.bop = op
+    n.a = a
+    n.b = b
+    n.eff = x.eff || y.eff
+    g.add_node(n)?
+}
+
+pub fn Aot.mk_cmp(mut g: Aot, op: BinOp, a: u32, b: u32) -> u32 fails { JsError } {
+    let x: INode = g.node(a)
+    let y: INode = g.node(b)
+    if x.op == .Num && y.op == .Num {
+        let r: bool = match op {
+            .Lt => x.num < y.num,
+            .Le => x.num <= y.num,
+            .Gt => x.num > y.num,
+            .Ge => x.num >= y.num,
+            .Eq | .StrictEq => x.num == y.num,
+            _ => x.num != y.num,
+        }
+        return g.mk_bool(r)?
+    }
+    let n: INode = inode(.Cmp)
+    n.bop = op
+    n.a = a
+    n.b = b
+    n.eff = x.eff || y.eff
+    g.add_node(n)?
+}
+
+/// The JS truth value of a literal node.
+priv fn aot_lit_truth(n: INode) -> Option<bool> {
+    match n.op {
+        .Bool => .Some(n.num != 0.0),
+        .Num => .Some(n.num != 0.0 && !n.num.is_nan()),
+        .Undef => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn aot_fold_math(f: MathFn, x: f64) -> Option<f64> {
+    match f {
+        .Sqrt => .Some(x.sqrt()),
+        .Abs => .Some(x.abs()),
+        .Floor => .Some(x.floor()),
+        .Ceil => .Some(x.ceil()),
+        .Trunc => .Some(x.trunc()),
+        .Round => .Some(js_math_round(x)),
+        .Sign => .Some(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }),
+        .Fround => .Some(x.to_f32().to_f64()),
+        .Clz32 => .Some(aot_const_i32(x).to_u32().leading_zeros().to_f64()),
+        .ToNum => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn Aot.mk_math(mut g: Aot, f: MathFn, args: Vec<u32>) -> u32 fails { JsError } {
+    if args.len() == 1u64 {
+        let x: INode = g.node(args[0])
+        if x.op == .Num && aot_fold_math(f, x.num) is .Some(r) { return g.mk_num(r)? }
+    }
+    if args.len() == 2u64 {
+        let x: INode = g.node(args[0])
+        let y: INode = g.node(args[1])
+        if x.op == .Num && y.op == .Num {
+            if f == .Min { return g.mk_num(js_math_min(x.num, y.num))? }
+            if f == .Max { return g.mk_num(js_math_max(x.num, y.num))? }
+            if f == .Pow && aot_exact_pow(x.num, y.num) is .Some(r) { return g.mk_num(r)? }
+        }
+    }
+    let n: INode = inode(.Math)
+    n.mf = f
+    n.a = g.kids.len().to_u32()
+    n.b = args.len().to_u32()
+    for a in args {
+        g.kids.push(a)
+        if g.eff(a) { n.eff = true }
+    }
+    g.add_node(n)?
+}
+
+pub fn Aot.add_stmt(mut g: Aot, s: IStmt) -> u32 fails { JsError } {
+    if g.stmts.len() >= AOT_MAX_NODES { fail aot_err("the module is too large") }
+    let id: u32 = g.stmts.len().to_u32()
+    let at: IStmt = s
+    at.line = g.line
+    g.stmts.push(at)
+    let need: u64 = if s.a == NO_NODE { 0u64 } else { g.node_need[s.a.to_u64()].to_u64() }
+    if s.k == .Switch { for l in g.cases[s.b.to_u64()] { need = std.num.max(need, g.need_of_list(l)) } } else {
+        need = std.num.max(need, std.num.max(g.need_of_list(s.b), g.need_of_list(s.c)))
+    }
+    need += AOT_STMT_STACK
+    // A ladder of `else if`s takes less
+    if s.k == .If && s.c != NO_NODE && g.lists[s.c.to_u64()].len() == 1u64 && g.stmts[g.lists[s.c.to_u64()][0].to_u64()].k == .If {
+        let body: u64 = std.num.max(g.node_need[s.a.to_u64()].to_u64(), g.need_of_list(s.b)) + AOT_STMT_STACK
+        need = std.num.max(body, g.need_of_list(s.c) + 700u64)
+    }
+    g.stmt_need.push(aot_fits(need)?)
+    g.deepest = std.num.max(g.deepest, need)
+    id
+}
+
+priv fn istmt(k: SK) -> IStmt {
+    IStmt { k, a: NO_NODE, b: NO_NODE, c: NO_NODE, v: NO_NODE, w: NO_NODE, flag: false, line: 0u32 }
+}
+
+pub fn Aot.push_expr(mut g: Aot, mut out: Vec<u32>, e: u32) fails { JsError } {
+    if e == NO_NODE || !g.eff(e) { return }
+    let s: IStmt = istmt(.Expr)
+    s.a = e
+    out.push(g.add_stmt(s)?)
+}
+
+pub fn Aot.push_decl(mut g: Aot, mut out: Vec<u32>, v: u32, e: u32) fails { JsError } {
+    g.note_assign(v)
+    let s: IStmt = istmt(.Decl)
+    s.v = v
+    s.a = e
+    out.push(g.add_stmt(s)?)
+}
+
+pub fn Aot.add_list(mut g: Aot, move l: Vec<u32>) -> u32 {
+    let id: u32 = g.lists.len().to_u32()
+    let need: u32 = 0u32
+    for k in l { need = std.num.max(need, g.stmt_need[k.to_u64()]) }
+    g.list_need.push(need)
+    g.lists.push(move l)
+    id
+}
+
+priv fn Aot.need_of_list(g: Aot, l: u32) -> u64 { if l == NO_NODE { 0u64 } else { g.list_need[l.to_u64()].to_u64() } }
+
+pub fn Aot.new_set(mut g: Aot) -> u32 {
+    let id: u32 = g.sets.len().to_u32()
+    g.sets.push([])
+    g.breaks.push(false)
+    g.conts.push(false)
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Scopes
+// ---------------------------------------------------------------------------
+
+pub fn Aot.at_module(g: Aot) -> bool { g.cur_fn == 0u32 && g.scopes.is_empty() }
+
+/// Bind a name that is initialised now, in the innermost scope.
+pub fn Aot.bind(mut g: Aot, name: str, b: Bind, konst: bool) { g.bind_info(name, BindInfo { b, live: true, konst, used: false }) }
+
+pub fn Aot.bind_info(mut g: Aot, name: str, info: BindInfo) {
+    let n: u64 = g.scopes.len()
+    if n == 0u64 {
+        g.mod_scope.insert(name.clone(), info)
+    } else {
+        g.scopes[n - 1].insert(name.clone(), info)
+    }
+}
+
+/// Bind a hoisted `var` in the function scope.
+pub fn Aot.bind_fn_level(mut g: Aot, name: str, b: Bind) {
+    let info: BindInfo = BindInfo { b, live: true, konst: false, used: false }
+    if g.scopes.is_empty() {
+        g.mod_scope.insert(name.clone(), info)
+    } else {
+        g.scopes[0].insert(name.clone(), info)
+    }
+}
+
+pub fn Aot.peek(g: Aot, name: str) -> Option<BindInfo> {
+    let i: u64 = g.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.scopes[i].get_cloned(name) is .Some(b) { return .Some(b) }
+    }
+    g.mod_scope.get_cloned(name)
+}
+
+/// Look a name up for use. Refuses a use that may run before the declaration.
+pub fn Aot.lookup(mut g: Aot, name: str) -> Option<BindInfo> fails { JsError } {
+    let i: u64 = g.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.scopes[i].get_cloned(name) is .Some(b) {
+            if !b.live { fail aot_err("'${name}' may be used before its declaration") }
+            if !b.used {
+                let used: BindInfo = b
+                used.used = true
+                g.scopes[i].insert(name.clone(), used)
+                return .Some(used)
+            }
+            return .Some(b)
+        }
+    }
+    if g.mod_scope.get_cloned(name) is .Some(b) {
+        if g.cur_fn == 0u32 {
+            if !b.live { fail aot_err("'${name}' may be used before its declaration") }
+        } else if !g.fns[g.cur_fn.to_u64()].needs.contains(name) {
+            g.fns[g.cur_fn.to_u64()].needs.push(name.clone())
+        }
+        if !b.used {
+            let used: BindInfo = b
+            used.used = true
+            g.mod_scope.insert(name.clone(), used)
+            return .Some(used)
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn aot_math_fn(name: str) -> Option<MathFn> {
+    match name {
+        "sqrt" => .Some(.Sqrt),
+        "sin" => .Some(.Sin),
+        "cos" => .Some(.Cos),
+        "tan" => .Some(.Tan),
+        "abs" => .Some(.Abs),
+        "exp" => .Some(.Exp),
+        "log" => .Some(.Log),
+        "floor" => .Some(.Floor),
+        "ceil" => .Some(.Ceil),
+        "round" => .Some(.Round),
+        "trunc" => .Some(.Trunc),
+        "sign" => .Some(.Sign),
+        "hypot" => .Some(.Hypot),
+        "atan2" => .Some(.Atan2),
+        "min" => .Some(.Min),
+        "max" => .Some(.Max),
+        "pow" => .Some(.Pow),
+        "cbrt" => .Some(.Cbrt),
+        "log2" => .Some(.Log2),
+        "log10" => .Some(.Log10),
+        "expm1" => .Some(.Expm1),
+        "log1p" => .Some(.Log1p),
+        "sinh" => .Some(.Sinh),
+        "cosh" => .Some(.Cosh),
+        "tanh" => .Some(.Tanh),
+        "asinh" => .Some(.Asinh),
+        "acosh" => .Some(.Acosh),
+        "atanh" => .Some(.Atanh),
+        "asin" => .Some(.Asin),
+        "acos" => .Some(.Acos),
+        "atan" => .Some(.Atan),
+        "fround" => .Some(.Fround),
+        "imul" => .Some(.Imul),
+        "clz32" => .Some(.Clz32),
+        _ => .None,
+    }
+}
+
+priv fn aot_math_const(name: str) -> Option<f64> {
+    match name {
+        "PI" => .Some(3.141592653589793),
+        "E" => .Some(2.718281828459045),
+        "LN2" => .Some(0.6931471805599453),
+        "LN10" => .Some(2.302585092994046),
+        "LOG2E" => .Some(1.4426950408889634),
+        "LOG10E" => .Some(0.4342944819032518),
+        "SQRT2" => .Some(1.4142135623730951),
+        "SQRT1_2" => .Some(0.7071067811865476),
+        _ => .None,
+    }
+}
+
+priv fn aot_number_const(name: str) -> Option<f64> {
+    match name {
+        "EPSILON" => .Some(2.220446049250313e-16),
+        "MAX_SAFE_INTEGER" => .Some(9007199254740991.0),
+        "MIN_SAFE_INTEGER" => .Some(-9007199254740991.0),
+        "MAX_VALUE" => .Some(1.7976931348623157e308),
+        "MIN_VALUE" => .Some(5e-324),
+        "POSITIVE_INFINITY" => .Some(std.f64.INFINITY),
+        "NEGATIVE_INFINITY" => .Some(std.f64.NEG_INFINITY),
+        "NaN" => .Some(std.f64.NAN),
+        _ => .None,
+    }
+}
+
+priv fn aot_number_fn(name: str) -> Option<MathFn> {
+    match name {
+        "isNaN" => .Some(.NumIsNan),
+        "isFinite" => .Some(.NumIsFinite),
+        "isInteger" => .Some(.NumIsInteger),
+        "isSafeInteger" => .Some(.NumIsSafeInteger),
+        _ => .None,
+    }
+}
+
+priv fn aot_global(name: str) -> Bind {
+    match name {
+        "Math" => .MathObj,
+        "Number" => .NumberObj,
+        "isNaN" => .MathFn { f: .IsNan },
+        "isFinite" => .MathFn { f: .IsFinite },
+        _ => .None,
+    }
+}
+
+/// A property name written as `o.name` or `o["name"]`.
+priv fn aot_const_key(ast: Ast, id: u32) -> Option<str> {
+    match ast.exprs[id.to_u64()] {
+        .Member { prop, optional, .. } => if optional { .None } else { .Some(prop.clone()) },
+        .Index { idx, optional, .. } => {
+            if !optional && ast.exprs[idx.to_u64()] is .Str { val } { return .Some(val.clone()) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// What a name or a property path stands for. `.None` when the expression is an ordinary one.
+priv fn aot_resolve(ast: Ast, mut g: Aot, id: u32) -> Bind fails { JsError } {
+    match ast.exprs[id.to_u64()] {
+        .Ident { name } => {
+            if name == "arguments" { fail aot_err("'arguments' is not supported") }
+            if g.lookup(name)? is .Some(info) { return info.b }
+            aot_global(name)
+        },
+        .NewTarget => fail aot_err("new.target is not supported"),
+        .ImportMeta | .ImportCall { .. } => fail aot_err("ES module expressions are not supported"),
+        .This => fail aot_err("'this' is not supported"),
+        .Member { obj, optional, .. } | .Index { obj, optional, .. } => {
+            let below: u64 = g.enter(1_600u64)?
+            defer g.stack_used = below
+            let base: Bind = aot_resolve(ast, mut g, obj)?
+            if base == .None { return .None }
+            if optional { fail aot_err("optional chaining is not supported") }
+            if base is .Tuple { o } && ast.exprs[id.to_u64()] is .Index { idx, .. } && ast.exprs[idx.to_u64()] is .Int { val } {
+                let n: u64 = g.objs[o.to_u64()].len()
+                if val < 0i32 || val.to_u64() >= n { return .Lit { n: g.mk_undef()? } }
+                return g.objs[o.to_u64()][val.to_u64()].b
+            }
+            let .Some(key) = aot_const_key(ast, id) else { return .None }
+            match base {
+                .Ctx => match key {
+                    "dt" => .Var { v: HV_DT },
+                    "time" => .Var { v: HV_TIME },
+                    "tick" => .Var { v: HV_TICK },
+                    "transforms" => .Arr { a: 0u32 },
+                    "hud" => .Hud,
+                    _ => fail aot_err("'ctx.${key}' is not available to compiled code (only dt, time, tick, transforms and hud.score are)"),
+                },
+                .Hud => {
+                    if key != "score" { fail aot_err("'ctx.hud.${key}' is not available to compiled code (only hud.score is)") }
+                    .Var { v: HV_SCORE }
+                },
+                .Obj { o } => {
+                    for i in 0u64..g.objs[o.to_u64()].len() {
+                        if g.objs[o.to_u64()][i].key == key { return g.objs[o.to_u64()][i].b }
+                    }
+                    fail aot_err("property '${key}' is not in the object literal; adding or probing properties is not supported")
+                },
+                .MathObj => {
+                    if aot_math_fn(key) is .Some(f) { return .MathFn { f } }
+                    if aot_math_const(key) is .Some(x) { return .Lit { n: g.mk_num(x)? } }
+                    if key == "random" { fail aot_err("Math.random is not supported: compiled code must be deterministic") }
+                    fail aot_err("'Math.${key}' is not supported")
+                },
+                .NumberObj => {
+                    if aot_number_fn(key) is .Some(f) { return .MathFn { f } }
+                    if aot_number_const(key) is .Some(x) { return .Lit { n: g.mk_num(x)? } }
+                    fail aot_err("'Number.${key}' is not supported")
+                },
+                .Arr { .. } => .None,
+                .Fn { .. } | .MathFn { .. } => fail aot_err("properties of functions are not supported ('${key}')"),
+                .Opaque => fail aot_err("property '${key}' of a value that is not a number is not supported"),
+                _ => fail aot_err("property '${key}' of a number or boolean is not supported"),
+            }
+        },
+        .Call { callee, args } => {
+            if aot_try_query_columns(ast, mut g, callee, args)? is .Some(b) { return b }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// True when `d` is a pure identity function `function(x) { return x; }` or `(x) => x`.
+priv fn aot_is_identity_fn(ast: Ast, d: FnDecl) -> bool {
+    if d.has_rest || d.is_async || d.is_gen || d.params.len() != 1u64 || d.body == NO_NODE { return false }
+    if ast.param_stmts.contains(d.body) { return false }
+    let p0: str = d.params[0]
+    match ast.stmts[d.body.to_u64()] {
+        .Return { arg } => arg != NO_NODE && ast.exprs[arg.to_u64()] is .Ident { name } && name == p0,
+        .Block { stmts } => {
+            if stmts.len() != 1u64 { return false }
+            ast.stmts[stmts[0].to_u64()] is .Return { arg } && arg != NO_NODE && ast.exprs[arg.to_u64()] is .Ident { name } && name == p0
+        },
+        _ => false,
+    }
+}
+
+/// If `id` is `defineSystem(x)` (host global or an identity helper), return `Some(x)`.
+priv fn aot_unwrap_define_system(ast: Ast, mut g: Aot, id: u32) -> Option<u32> fails { JsError } {
+    let .Call { callee, args } = ast.exprs[id.to_u64()] else { return .None }
+    if args.len() != 1u64 || ast.exprs[args[0].to_u64()] is .Spread { .. } { return .None }
+    if ast.exprs[callee.to_u64()] is .Ident { name } && name == "defineSystem" && g.peek("defineSystem").is_none() {
+        return .Some(args[0])
+    }
+    if aot_resolve(ast, mut g, callee)? is .Fn { d } && aot_is_identity_fn(ast, g.decls[d.to_u64()]) {
+        return .Some(args[0])
+    }
+    .None
+}
+
+priv fn Aot.add_host_col_arr(mut g: Aot, col_name: str, kind: HostBufKind, label: str, ty: TaKind, len: u64, lin_base: i64, lin_step: i64) -> u32 {
+    let id: u32 = g.arrs.len().to_u32()
+    let slot: u32 = (g.host_bufs.len() + 1u64).to_u32()
+    let name: str = g.fresh_name(label)
+    let sum: AV = if ty == .I32 { av_int(-2147483648.0, 2147483647.0) } else { av_any_num() }
+    g.arrs.push(IArr { name, js: "ctx.queryColumns('${col_name}').${label}", ty, len, host: true, host_slot: slot, lin_base, lin_step, sum, next: sum, grow: 0u32 })
+    g.host_bufs.push(HostBufRef { col_name: col_name.clone(), kind, arr_id: id, len })
+    id
+}
+
+/// Lower `ctx.queryColumns("ComponentName")` to a compile-time object binding backed by host column buffers.
+priv fn aot_try_query_columns(ast: Ast, mut g: Aot, callee: u32, args: Vec<u32>) -> Option<Bind> fails { JsError } {
+    let .Member { obj, prop, optional } = ast.exprs[callee.to_u64()] else { return .None }
+    if optional || prop != "queryColumns" { return .None }
+    if aot_resolve(ast, mut g, obj)? != .Ctx { return .None }
+    if args.len() != 1u64 { fail aot_err("ctx.queryColumns expects one string argument") }
+    let .Str { val: col_name } = ast.exprs[args[0].to_u64()] else { fail aot_err("ctx.queryColumns name must be a string literal") }
+    g.uses_columns = true
+    if g.col_objs.get_cloned(col_name) is .Some(o) { return .Some(.Obj { o }) }
+    let found: Option<u64> = for i in 0u64..g.host_cols.len() {
+        if g.host_cols[i].name == col_name { break .Some(i) }
+    } else { .None }
+    let ents: Vec<ObjEnt> = []
+    if found is .Some(ci) {
+        let spec: HostColumnSpec = g.host_cols[ci].clone()
+        let rows_a: u32 = g.add_host_col_arr(col_name, .Rows, "rows", .I32, spec.rows_len, spec.rows_lin_base, spec.rows_lin_step)
+        let tfs_a: u32 = g.add_host_col_arr(col_name, .Transforms, "transforms", .I32, spec.transforms_len, spec.transforms_lin_base, spec.transforms_lin_step)
+        let cells_a: u32 = g.add_host_col_arr(col_name, .Cells, "cells", .F64, spec.cells_len, 0i64, 0i64)
+        let lane_ents: Vec<ObjEnt> = []
+        for l in spec.lanes {
+            let n: u32 = g.mk_num(l.1.to_f64())?
+            lane_ents.push(ObjEnt { key: l.0.clone(), b: .Lit { n } })
+        }
+        let lanes_o: u32 = g.objs.len().to_u32()
+        g.objs.push(move lane_ents)
+        let cnt_n: u32 = g.mk_num(spec.count.to_f64())?
+        ents.push(ObjEnt { key: "count", b: .Lit { n: cnt_n } })
+        ents.push(ObjEnt { key: "rows", b: .Arr { a: rows_a } })
+        ents.push(ObjEnt { key: "transforms", b: .Arr { a: tfs_a } })
+        ents.push(ObjEnt { key: "cells", b: .Arr { a: cells_a } })
+        ents.push(ObjEnt { key: "lanes", b: .Obj { o: lanes_o } })
+    } else {
+        let rows_a: u32 = g.add_arr("empty_rows", .I32, 0.0)?
+        let tfs_a: u32 = g.add_arr("empty_tfs", .I32, 0.0)?
+        let cells_a: u32 = g.add_arr("empty_cells", .F64, 0.0)?
+        let lanes_o: u32 = g.objs.len().to_u32()
+        g.objs.push([])
+        let cnt_n: u32 = g.mk_num(0.0)?
+        ents.push(ObjEnt { key: "count", b: .Lit { n: cnt_n } })
+        ents.push(ObjEnt { key: "rows", b: .Arr { a: rows_a } })
+        ents.push(ObjEnt { key: "transforms", b: .Arr { a: tfs_a } })
+        ents.push(ObjEnt { key: "cells", b: .Arr { a: cells_a } })
+        ents.push(ObjEnt { key: "lanes", b: .Obj { o: lanes_o } })
+    }
+    let o: u32 = g.objs.len().to_u32()
+    g.objs.push(move ents)
+    g.col_objs.insert(col_name.clone(), o)
+    .Some(.Obj { o })
+}
+
+priv fn aot_is_alias(b: Bind) -> bool {
+    match b {
+        .None | .Var { .. } | .Lit { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn aot_alias_what(b: Bind) -> str {
+    match b {
+        .Arr { .. } => "an array",
+        .Obj { .. } | .Ctx | .Hud | .MathObj | .NumberObj => "an object",
+        .Tuple { .. } => "a destructured array",
+        .Fn { .. } | .MathFn { .. } => "a function",
+        .Opaque => "a string, null or other value that is not a number",
+        _ => "a number",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+/// Like `Compiler.enter`.
+priv fn Aot.enter(mut g: Aot, bytes: u64) -> u64 fails { JsError } {
+    let below: u64 = g.stack_used
+    g.stack_used = aot_fits(below + bytes)?.to_u64()
+    below
+}
+
+priv fn aot_fits(bytes: u64) -> u32 fails { JsError } {
+    if bytes > MAX_SOURCE_STACK { fail aot_err("code is nested too deeply") }
+    bytes.to_u32()
+}
+
+priv fn aot_expr(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    let below: u64 = g.enter(3_050u64)?
+    defer g.stack_used = below
+    aot_expr_inner(ast, mut g, id)?
+}
+
+priv fn aot_bind_value(mut g: Aot, b: Bind, what: str) -> u32 fails { JsError } {
+    match b {
+        .Var { v } => g.mk_var(v)?,
+        .Lit { n } => {
+            let c: INode = g.node(n)
+            g.add_node(c)?
+        },
+        _ => fail aot_err("${what} is ${aot_alias_what(b)} and cannot be used as a number here"),
+    }
+}
+
+/// `'a.b.c'`, or the part of it that is known.
+priv fn aot_expr_name(ast: Ast, id: u32) -> str {
+    let parts: Vec<str> = []
+    let at: u32 = id
+    while ast.exprs[at.to_u64()] is .Member { obj, prop, .. } {
+        parts.push(".${prop}")
+        at = obj
+    }
+    if ast.exprs[at.to_u64()] is .Ident { name } { parts.push(name.clone()) }
+    if parts.is_empty() { return "this expression" }
+    parts.reverse()
+    "'${std.text.join(parts, "")}'"
+}
+
+priv fn aot_expr_inner(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    match ast.exprs[id.to_u64()] {
+        .Num { val } => g.mk_num(val)?,
+        .Int { val } => g.mk_num(val.to_f64())?,
+        .Bool { val } => g.mk_bool(val)?,
+        .Undefined => g.mk_undef()?,
+        .Ident { .. } => aot_name(ast, mut g, id)?,
+        .Member { .. } => aot_member(ast, mut g, id)?,
+        .Index { .. } => aot_element(ast, mut g, id)?,
+        .Unary { op, arg } => aot_unary(ast, mut g, op, arg)?,
+        .Update { is_inc, is_prefix, arg } => aot_update(ast, mut g, is_inc, is_prefix, arg)?,
+        .Binary { op, left, right } => aot_binary(ast, mut g, op, left, right)?,
+        .Assign { op, left, right } => aot_assign(ast, mut g, op, left, right)?,
+        .Cond { cond, cons, alt } => aot_cond(ast, mut g, cond, cons, alt)?,
+        .Comma { left, right } => {
+            let a: u32 = aot_discard(ast, mut g, left)?
+            let b: u32 = aot_expr(ast, mut g, right)?
+            g.mk_seq(a, b)?
+        },
+        .Call { callee, args } => {
+            let (n, is_arr) = aot_call(ast, mut g, callee, args)?
+            if is_arr { fail aot_err("the array returned by fill() cannot be used as a value here") }
+            n
+        },
+        _ => fail aot_err(aot_refused_expr(ast, id)),
+    }
+}
+
+/// Why an expression of this kind cannot be compiled.
+priv fn aot_refused_expr(ast: Ast, id: u32) -> str {
+    match ast.exprs[id.to_u64()] {
+        .Null => "null is not supported as a value",
+        .Str { .. } | .Template { .. } => "strings are not supported",
+        .Regex { .. } => "regular expressions are not supported",
+        .IterList { .. } => "array destructuring is only supported for array literals",
+        .OptCall { .. } => "optional calls are not supported",
+        .NewExpr { .. } => "'new' is only supported for typed arrays, as the whole initial value of a variable",
+        .ArrayLit { .. } => "array literals are only supported as the whole initial value of a variable",
+        .ObjectLit { .. } => "object literals are only supported as the whole initial value of a variable",
+        .FuncExpr { .. } => "functions created inside other code are not supported",
+        .Spread { .. } => "spread is not supported",
+        .ComputedProp { .. } => "computed properties are not supported",
+        .BigInt { .. } => "BigInt is not supported",
+        .StmtExpr { .. } | .Held { .. } => "class expressions and destructuring assignments with a value are not supported",
+        .NewTarget => "new.target is not supported",
+        .ImportMeta | .ImportCall { .. } => "ES module expressions are not supported",
+        .This => "'this' is not supported",
+        .Num { .. } | .Int { .. } | .Bool { .. } | .Undefined | .Ident { .. } | .Member { .. } | .Index { .. } | .Unary { .. } | .Update { .. } | .Binary { .. } | .Assign { .. } | .Cond { .. } | .Comma { .. } | .Call { .. } => "this expression is not supported",
+    }
+}
+
+// Expressions nest, so each kind has a function of its own: `aot_expr_inner` would need the native stack of all.
+
+@inline(never)
+priv fn aot_name(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    let .Ident { name } = ast.exprs[id.to_u64()] else { return NO_NODE }
+    let b: Bind = aot_resolve(ast, mut g, id)?
+    if b == .None {
+        if name == "NaN" { return g.mk_num(std.f64.NAN)? }
+        if name == "Infinity" { return g.mk_num(std.f64.INFINITY)? }
+        if name == "undefined" { return g.mk_undef()? }
+        if g.peek(name).is_some() { fail aot_err("'${name}' may be used before its declaration") }
+        fail aot_err("'${name}' is not defined in the module")
+    }
+    aot_bind_value(mut g, b, "'${name}'")?
+}
+
+@inline(never)
+priv fn aot_member(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    let .Member { obj, prop, .. } = ast.exprs[id.to_u64()] else { return NO_NODE }
+    let b: Bind = aot_resolve(ast, mut g, id)?
+    if b != .None { return aot_bind_value(mut g, b, aot_expr_name(ast, id))? }
+    let base: Bind = aot_resolve(ast, mut g, obj)?
+    if base is .Arr { a } {
+        if prop == "length" { return aot_len(mut g, a)? }
+        fail aot_err("'.${prop}' of an array is not supported")
+    }
+    fail aot_err("property '${prop}' of an ordinary value is not supported")
+}
+
+@inline(never)
+priv fn aot_element(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    let .Index { obj, idx, optional } = ast.exprs[id.to_u64()] else { return NO_NODE }
+    let b: Bind = aot_resolve(ast, mut g, id)?
+    if b != .None { return aot_bind_value(mut g, b, "this property")? }
+    let base: Bind = aot_resolve(ast, mut g, obj)?
+    let .Arr { a } = base else {
+        if base == .None { fail aot_err("indexing a value that is not a known array") }
+        fail aot_err("indexing ${aot_alias_what(base)} with a computed key is not supported")
+    }
+    if optional { fail aot_err("optional chaining is not supported") }
+    if ast.exprs[idx.to_u64()] is .Str { val } {
+        if val == "length" { return aot_len(mut g, a)? }
+        fail aot_err("string keys on arrays are not supported")
+    }
+    let i: u32 = aot_expr(ast, mut g, idx)?
+    g.mk_load(a, i)?
+}
+
+@inline(never)
+priv fn aot_unary(ast: Ast, mut g: Aot, op: UnaryOp, arg: u32) -> u32 fails { JsError } {
+    match op {
+        .Neg => {
+            let a: u32 = aot_expr(ast, mut g, arg)?
+            g.mk_neg(a)?
+        },
+        .Pos => {
+            let a: u32 = aot_expr(ast, mut g, arg)?
+            if g.node(a).op == .Num { a } else { g.mk1(.Pos, a)? }
+        },
+        .Not => {
+            if aot_is_alias(aot_resolve(ast, mut g, arg)?) { fail aot_err("the truth value of ${aot_expr_name(ast, arg)} is not supported") }
+            let a: u32 = aot_expr(ast, mut g, arg)?
+            if aot_lit_truth(g.node(a)) is .Some(t) { return g.mk_bool(!t)? }
+            g.mk1(.Not, a)?
+        },
+        .BitNot => {
+            let a: u32 = aot_expr(ast, mut g, arg)?
+            let n: INode = g.node(a)
+            if n.op == .Num { return g.mk_num((~aot_const_i32(n.num)).to_f64())? }
+            g.mk1(.BitNot, a)?
+        },
+        .Void => {
+            let a: u32 = aot_discard(ast, mut g, arg)?
+            let u: u32 = g.mk_undef()?
+            g.mk_seq(a, u)?
+        },
+        .Typeof => fail aot_err("typeof is not supported"),
+        .Delete => fail aot_err("delete is not supported"),
+        .Await => fail aot_err("await is not supported"),
+        .Yield | .YieldStar => fail aot_err("yield is not supported"),
+        .EnumKeys => fail aot_err("for-in is not supported"),
+        .NonNull | .ToKey => fail aot_err("this object pattern is not supported"),
+    }
+}
+
+@inline(never)
+priv fn aot_cond(ast: Ast, mut g: Aot, cond: u32, cons: u32, alt: u32) -> u32 fails { JsError } {
+    let c: u32 = aot_expr(ast, mut g, cond)?
+    if aot_lit_truth(g.node(c)) is .Some(t) { return aot_expr(ast, mut g, if t { cons } else { alt })? }
+    let a: u32 = aot_expr(ast, mut g, cons)?
+    let b: u32 = aot_expr(ast, mut g, alt)?
+    let n: INode = inode(.Cond)
+    n.a = c
+    n.b = a
+    n.c = b
+    n.eff = g.eff(c) || g.eff(a) || g.eff(b)
+    g.add_node(n)?
+}
+
+priv fn aot_len(mut g: Aot, a: u32) -> u32 fails { JsError } {
+    if !g.arrs[a.to_u64()].dynamic_len() { return g.mk_num(g.arrs[a.to_u64()].len.to_f64())? }
+    g.use_arr(a)
+    let n: INode = inode(.Len)
+    n.v = a
+    g.add_node(n)?
+}
+
+/// Lower an expression whose value is not used. May return NO_NODE when nothing happens.
+priv fn aot_discard(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    let below: u64 = g.enter(1_350u64)?
+    defer g.stack_used = below
+    aot_discard_inner(ast, mut g, id)?
+}
+
+priv fn aot_discard_inner(ast: Ast, mut g: Aot, id: u32) -> u32 fails { JsError } {
+    match ast.exprs[id.to_u64()] {
+        .Str { .. } | .Null | .FuncExpr { .. } => NO_NODE,
+        // `x++` and `++x` only differ in their value
+        .Update { is_inc, arg, .. } => aot_update(ast, mut g, is_inc, true, arg)?,
+        .Comma { left, right } => {
+            let a: u32 = aot_discard(ast, mut g, left)?
+            let b: u32 = aot_discard(ast, mut g, right)?
+            if b == NO_NODE { return a }
+            g.mk_seq(a, b)?
+        },
+        .Unary { op, arg } if op == .Void || op == .Not => aot_discard(ast, mut g, arg)?,
+        .Binary { op, left, right } if op == .And || op == .Or || op == .Nullish => {
+            let a: u32 = aot_expr(ast, mut g, left)?
+            if op != .Nullish && aot_lit_truth(g.node(a)) is .Some(t) {
+                return if t == (op == .And) { aot_discard(ast, mut g, right)? } else { NO_NODE }
+            }
+            let b: u32 = aot_discard(ast, mut g, right)?
+            if b == NO_NODE { return a }
+            g.mk2(if op == .And { .And } else if op == .Or { .Or } else { .Nullish }, a, b)?
+        },
+        .Cond { cond, cons, alt } => {
+            let c: u32 = aot_expr(ast, mut g, cond)?
+            if aot_lit_truth(g.node(c)) is .Some(t) { return aot_discard(ast, mut g, if t { cons } else { alt })? }
+            let a: u32 = aot_discard(ast, mut g, cons)?
+            if a == NO_NODE { a = g.mk_undef()? }
+            let b: u32 = aot_discard(ast, mut g, alt)?
+            if b == NO_NODE { b = g.mk_undef()? }
+            let n: INode = inode(.Cond)
+            n.a = c
+            n.b = a
+            n.c = b
+            n.eff = g.eff(c) || g.eff(a) || g.eff(b)
+            g.add_node(n)?
+        },
+        .Call { callee, args } => {
+            let (n, _) = aot_call(ast, mut g, callee, args)?
+            n
+        },
+        .Ident { .. } | .Member { .. } => {
+            let b: Bind = aot_resolve(ast, mut g, id)?
+            if aot_is_alias(b) { return NO_NODE }
+            aot_expr(ast, mut g, id)?
+        },
+        _ => aot_expr(ast, mut g, id)?,
+    }
+}
+
+priv fn aot_is_nullish_lit(ast: Ast, g: Aot, id: u32) -> Option<bool> {
+    // .Some(true) = null, .Some(false) = undefined
+    match ast.exprs[id.to_u64()] {
+        .Null => .Some(true),
+        .Undefined => .Some(false),
+        .Ident { name } => if name == "undefined" && g.peek(name).is_none() { .Some(false) } else { .None },
+        .Unary { op, arg } => {
+            if op == .Void && (ast.exprs[arg.to_u64()] is .Int { .. }) { .Some(false) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// A chain of operators, each of which has the one before on its left, is read in a loop: what comes first in it, and
+/// the operators with their right sides, the first one last. `op` is the same in all of it, or all are arithmetic.
+priv fn aot_same_left(ast: Ast, op: BinOp, left: u32, right: u32) -> (u32, Vec<(BinOp, u32)>) {
+    let chain: Vec<(BinOp, u32)> = [(op, right)]
+    let first: u32 = left
+    while ast.exprs[first.to_u64()] is .Binary { op: o, left: l, right: r } && (o == op || (aot_makes_number(o) && aot_makes_number(op))) {
+        chain.push((o, r))
+        first = l
+    }
+    (first, move chain)
+}
+
+/// Whether `mk_bin` is all that an operator needs.
+priv fn aot_makes_number(op: BinOp) -> bool {
+    !(op is .And | .Or | .Nullish | .In | .Instanceof | .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Le | .Gt | .Ge)
+}
+
+@inline(never)
+priv fn aot_binary(ast: Ast, mut g: Aot, op: BinOp, left: u32, right: u32) -> u32 fails { JsError } {
+    match op {
+        .And | .Or | .Nullish => {
+            let (first, chain) = aot_same_left(ast, op, left, right)
+            let a: u32 = aot_expr(ast, mut g, first)?
+            while chain.try_pop() is .Some(link) {
+                if op != .Nullish && aot_lit_truth(g.node(a)) is .Some(t) {
+                    if t == (op == .And) { a = aot_expr(ast, mut g, link.1)? }
+                    continue
+                }
+                let b: u32 = aot_expr(ast, mut g, link.1)?
+                a = g.mk2(if op == .And { .And } else if op == .Or { .Or } else { .Nullish }, a, b)?
+            }
+            a
+        },
+        .In => fail aot_err("the 'in' operator is not supported"),
+        .Instanceof => fail aot_err("instanceof is not supported"),
+        .Eq | .Ne | .StrictEq | .StrictNe => aot_equality(ast, mut g, op, left, right)?,
+        .Lt | .Le | .Gt | .Ge => {
+            let a: u32 = aot_expr(ast, mut g, left)?
+            let b: u32 = aot_expr(ast, mut g, right)?
+            g.mk_cmp(op, a, b)?
+        },
+        _ => {
+            let (first, chain) = aot_same_left(ast, op, left, right)
+            let a: u32 = aot_expr(ast, mut g, first)?
+            while chain.try_pop() is .Some(link) {
+                let b: u32 = aot_expr(ast, mut g, link.1)?
+                a = g.mk_bin(link.0, a, b)?
+            }
+            a
+        },
+    }
+}
+
+@inline(never)
+priv fn aot_equality(ast: Ast, mut g: Aot, op: BinOp, left: u32, right: u32) -> u32 fails { JsError } {
+    let strict: bool = op == .StrictEq || op == .StrictNe
+    let want: bool = op == .Eq || op == .StrictEq
+    let ln: Option<bool> = aot_is_nullish_lit(ast, g, left)
+    let rn: Option<bool> = aot_is_nullish_lit(ast, g, right)
+    if ln is .Some(l_null) && rn is .Some(r_null) { return g.mk_bool((l_null == r_null || !strict) == want)? }
+    if ln.is_some() || rn.is_some() {
+        let other: u32 = if ln.is_some() { right } else { left }
+        let is_null: bool = (ln ?? false) || (rn ?? false)
+        let b: Bind = aot_resolve(ast, mut g, other)?
+        if b == .Opaque { fail aot_err("comparing ${aot_expr_name(ast, other)} is not supported: it starts as ${aot_alias_what(b)}. Use a number such as -1, or leave the variable undefined") }
+        // Arrays, objects and functions are neither null nor undefined
+        if aot_is_alias(b) { return g.mk_bool(!want)? }
+        let e: u32 = aot_expr(ast, mut g, other)?
+        if is_null && strict {
+            let r: u32 = g.mk_bool(!want)?
+            return g.mk_seq(e, r)?
+        }
+        let u: u32 = g.mk_undef()?
+        return g.mk_cmp(if want { .StrictEq } else { .StrictNe }, e, u)?
+    }
+    let a: u32 = aot_expr(ast, mut g, left)?
+    let b: u32 = aot_expr(ast, mut g, right)?
+    g.mk_cmp(op, a, b)?
+}
+
+/// Where an assignment goes: a variable, or an array and the (already lowered) index.
+priv fn aot_target(ast: Ast, mut g: Aot, id: u32) -> (bool, u32, u32) fails { JsError } {
+    let b: Bind = aot_resolve(ast, mut g, id)?
+    match b {
+        .Var { v } => {
+            if g.vars[v.to_u64()].kind == .Host { fail aot_err("${g.vars[v.to_u64()].js} is read-only in compiled code") }
+            if ast.exprs[id.to_u64()] is .Ident { name } && g.peek(name) is .Some(info) && info.konst {
+                fail aot_err("assignment to constant '${name}'")
+            }
+            (true, v, NO_NODE)
+        },
+        .Lit { .. } => fail aot_err("assignment to constant ${aot_expr_name(ast, id)}"),
+        .None => {
+            match ast.exprs[id.to_u64()] {
+                .Index { obj, idx, .. } => {
+                    let base: Bind = aot_resolve(ast, mut g, obj)?
+                    let .Arr { a } = base else { fail aot_err("assignment to an element of something that is not a known array") }
+                    if ast.exprs[idx.to_u64()] is .Str { .. } { fail aot_err("string keys on arrays are not supported") }
+                    let i: u32 = aot_expr(ast, mut g, idx)?
+                    (false, a, i)
+                },
+                .Ident { name } => fail aot_err("assignment to '${name}', which is not defined in the module"),
+                .Member { prop, .. } => fail aot_err("assignment to property '${prop}' is not supported"),
+                _ => fail aot_err("this assignment target is not supported"),
+            }
+        },
+        _ => fail aot_err("${aot_expr_name(ast, id)} holds ${aot_alias_what(b)}; variables that hold one cannot be assigned again"),
+    }
+}
+
+/// Split an index that is used twice into (setup or NO_NODE, first use, second use).
+priv fn aot_dup_index(mut g: Aot, i: u32, rhs_eff: bool) -> (u32, u32, u32) fails { JsError } {
+    let n: INode = g.node(i)
+    if n.op == .Num || (n.op == .Var && !rhs_eff) { return (NO_NODE, i, g.add_node(n)?) }
+    let t: u32 = g.new_temp()
+    let set: u32 = g.mk_assign(t, i)?
+    (set, g.mk_var(t)?, g.mk_var(t)?)
+}
+
+priv fn aot_update(ast: Ast, mut g: Aot, is_inc: bool, is_prefix: bool, arg: u32) -> u32 fails { JsError } {
+    let below: u64 = g.enter(4_000u64)?
+    defer g.stack_used = below
+    let (is_var, v, i) = aot_target(ast, mut g, arg)?
+    let op: BinOp = if is_inc { .Add } else { .Sub }
+    if is_var {
+        if is_prefix {
+            let old: u32 = g.mk_var(v)?
+            let one: u32 = g.mk_num(1.0)?
+            let sum: u32 = g.mk_bin(op, old, one)?
+            return g.mk_assign(v, sum)?
+        }
+        let t: u32 = g.new_temp()
+        let old: u32 = g.mk_var(v)?
+        let num: u32 = g.mk1(.Pos, old)?
+        let save: u32 = g.mk_assign(t, num)?
+        let was: u32 = g.mk_var(t)?
+        let one: u32 = g.mk_num(1.0)?
+        let sum: u32 = g.mk_bin(op, was, one)?
+        let set: u32 = g.mk_assign(v, sum)?
+        let res: u32 = g.mk_var(t)?
+        let rest: u32 = g.mk_seq(set, res)?
+        return g.mk_seq(save, rest)?
+    }
+    let (pre, i1, i2) = aot_dup_index(mut g, i, false)?
+    let old: u32 = g.mk_load(v, i2)?
+    let one: u32 = g.mk_num(1.0)?
+    if is_prefix {
+        let sum: u32 = g.mk_bin(op, old, one)?
+        let st: u32 = g.mk_store(v, i1, sum)?
+        return g.mk_seq(pre, st)?
+    }
+    let t: u32 = g.new_temp()
+    let num: u32 = g.mk1(.Pos, old)?
+    let save: u32 = g.mk_assign(t, num)?
+    let was: u32 = g.mk_var(t)?
+    let sum: u32 = g.mk_bin(op, was, one)?
+    let st: u32 = g.mk_store(v, i1, sum)?
+    let res: u32 = g.mk_var(t)?
+    let r1: u32 = g.mk_seq(st, res)?
+    let r2: u32 = g.mk_seq(save, r1)?
+    g.mk_seq(pre, r2)?
+}
+
+priv fn aot_assign_bin(op: AssignOp) -> BinOp {
+    match op {
+        .AddAssign | .Assign | .Define => .Add,
+        .SubAssign => .Sub,
+        .MulAssign => .Mul,
+        .DivAssign => .Div,
+        .ModAssign => .Mod,
+        .BitAndAssign => .BitAnd,
+        .BitOrAssign => .BitOr,
+        .BitXorAssign => .BitXor,
+        .ShlAssign => .Shl,
+        .ShrAssign => .Shr,
+        .UShrAssign => .UShr,
+        .PowAssign => .Pow,
+        .AndAssign => .And,
+        .OrAssign => .Or,
+        .NullishAssign => .Nullish,
+    }
+}
+
+priv fn aot_assign(ast: Ast, mut g: Aot, op: AssignOp, left: u32, right: u32) -> u32 fails { JsError } {
+    let (is_var, v, i) = aot_target(ast, mut g, left)?
+    if op == .Assign {
+        let r: u32 = aot_expr(ast, mut g, right)?
+        return if is_var { g.mk_assign(v, r)? } else { g.mk_store(v, i, r)? }
+    }
+    let bop: BinOp = aot_assign_bin(op)
+    let logical: Option<IOp> = match op {
+        .AndAssign => .Some(.And),
+        .OrAssign => .Some(.Or),
+        .NullishAssign => .Some(.Nullish),
+        _ => .None,
+    }
+    if is_var {
+        let old: u32 = g.mk_var(v)?
+        let r: u32 = aot_expr(ast, mut g, right)?
+        if logical is .Some(lop) {
+            let set: u32 = g.mk_assign(v, r)?
+            return g.mk2(lop, old, set)?
+        }
+        let x: u32 = g.mk_bin(bop, old, r)?
+        return g.mk_assign(v, x)?
+    }
+    let r: u32 = aot_expr(ast, mut g, right)?
+    let (pre, i1, i2) = aot_dup_index(mut g, i, g.eff(r))?
+    let old: u32 = g.mk_load(v, i2)?
+    let res: u32 = if logical is .Some(lop) {
+        let st: u32 = g.mk_store(v, i1, r)?
+        g.mk2(lop, old, st)?
+    } else {
+        let x: u32 = g.mk_bin(bop, old, r)?
+        g.mk_store(v, i1, x)?
+    }
+    g.mk_seq(pre, res)?
+}
+
+/// Lower a call. The flag is true when the result is the array itself (`a.fill(0)`).
+priv fn aot_call(ast: Ast, mut g: Aot, callee: u32, args: Vec<u32>) -> (u32, bool) fails { JsError } {
+    let below: u64 = g.enter(2_100u64)?
+    defer g.stack_used = below
+    for a in args {
+        if ast.exprs[a.to_u64()] is .Spread { .. } { fail aot_err("spread arguments are not supported") }
+    }
+    let b: Bind = aot_resolve(ast, mut g, callee)?
+    match b {
+        .Fn { d } => (aot_call_fn(ast, mut g, d, args)?, false),
+        .MathFn { f } => (aot_call_math(ast, mut g, f, args)?, false),
+        .NumberObj => {
+            if args.is_empty() { return (g.mk_num(0.0)?, false) }
+            (aot_call_math(ast, mut g, .ToNum, args)?, false)
+        },
+        _ => (aot_call_other(ast, mut g, callee, args, b)?, true),
+    }
+}
+
+/// A call of `fill`, or the reason why another callee cannot be called. It is apart to keep the native stack frame of
+/// `aot_call`, which nests, small.
+@inline(never)
+priv fn aot_call_other(ast: Ast, mut g: Aot, callee: u32, args: Vec<u32>, b: Bind) -> u32 fails { JsError } {
+    let below: u64 = g.enter(1_200u64)?
+    defer g.stack_used = below
+    if b is .Var { .. } || b is .Lit { .. } { fail aot_err("${aot_expr_name(ast, callee)} is not a function") }
+    if !(b is .None) { fail aot_err("${aot_expr_name(ast, callee)} is ${aot_alias_what(b)}, not a function") }
+    match ast.exprs[callee.to_u64()] {
+        .Member { obj, prop, optional } => {
+            let base: Bind = aot_resolve(ast, mut g, obj)?
+            if optional { fail aot_err("optional chaining is not supported") }
+            // `a.fill(0).fill(1, 5)`
+            let .Arr { a } = base else { fail aot_err("calling method '${prop}' is not supported") }
+            if prop != "fill" { fail aot_err("array method '${prop}' is not supported (only fill is)") }
+            aot_fill(ast, mut g, a, args)?
+        },
+        .Ident { name } => fail aot_err("function '${name}' is not available to compiled code"),
+        .FuncExpr { .. } => fail aot_err("destructuring assignment is only supported as a statement like [a, b] = [b, a], and functions cannot be called where they are written"),
+        _ => fail aot_err("calling a computed function is not supported"),
+    }
+}
+
+priv fn aot_fill(ast: Ast, mut g: Aot, a: u32, args: Vec<u32>) -> u32 fails { JsError } {
+    g.use_arr(a)
+    g.fns[g.cur_fn.to_u64()].eff = true
+    let n: INode = inode(.Fill)
+    n.v = a
+    n.eff = true
+    n.a = if args.is_empty() { g.mk_undef()? } else { aot_expr(ast, mut g, args[0])? }
+    if args.len() > 1u64 { n.b = aot_expr(ast, mut g, args[1])? }
+    if args.len() > 2u64 { n.c = aot_expr(ast, mut g, args[2])? }
+    for i in 3u64..args.len() {
+        if g.eff(aot_expr(ast, mut g, args[i])?) { fail aot_err("extra arguments with side effects are not supported") }
+    }
+    g.add_node(n)?
+}
+
+priv fn aot_call_math(ast: Ast, mut g: Aot, f: MathFn, args: Vec<u32>) -> u32 fails { JsError } {
+    let xs: Vec<u32> = []
+    for a in args { xs.push(aot_expr(ast, mut g, a)?) }
+    let arity: u64 = match f {
+        .Min | .Max | .Hypot => {
+            if xs.is_empty() {
+                return g.mk_num(if f == .Min { std.f64.INFINITY } else if f == .Max { std.f64.NEG_INFINITY } else { 0.0 })?
+            }
+            xs.len()
+        },
+        .Atan2 | .Pow | .Imul => 2u64,
+        _ => 1u64,
+    }
+    while xs.len() < arity { xs.push(g.mk_undef()?) }
+    while xs.len() > arity {
+        if g.eff(xs[xs.len() - 1]) { fail aot_err("extra arguments with side effects are not supported") }
+        xs.truncate(xs.len() - 1)
+    }
+    g.mk_math(f, xs)?
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+// ---------------------------------------------------------------------------
+
+/// Move the properties of a function's own object into the module's state, so that another function can
+/// reach them. There is no recursion, so one copy is enough.
+priv fn aot_share(mut g: Aot, b: Bind) {
+    let ents: Vec<ObjEnt> = match b {
+        .Obj { o } | .Tuple { o } => g.objs[o.to_u64()].clone(),
+        _ => return,
+    }
+    for x in ents {
+        if x.b is .Var { v } {
+            let k: VK = g.vars[v.to_u64()].kind
+            if k == .Module || k == .Host { continue }
+            g.vars[v.to_u64()].kind = .Module
+            // This function has assigned it already, as a variable of its own
+            if !g.fns[g.cur_fn.to_u64()].mods.contains(v) { g.fns[g.cur_fn.to_u64()].mods.push(v) }
+            g.fns[g.cur_fn.to_u64()].uses_scalars = true
+            g.fns[g.cur_fn.to_u64()].eff = true
+        } else {
+            aot_share(mut g, x.b)
+        }
+    }
+}
+
+/// Calls are specialised by which arrays and objects are passed: those never exist at run time.
+priv fn aot_call_fn(ast: Ast, mut g: Aot, d: u32, args: Vec<u32>) -> u32 fails { JsError } {
+    let np: u64 = g.decls[d.to_u64()].params.len()
+    let key: str = "f${d}"
+    let binds: Vec<Bind> = []   // .None = passed as a value, .Lit = missing or undefined
+    let vals: Vec<u32> = []
+    for i in 0u64..np {
+        if i >= args.len() {
+            key.push("|u")
+            binds.push(.Opaque)
+            continue
+        }
+        let b: Bind = aot_resolve(ast, mut g, args[i])?
+        if aot_is_alias(b) {
+            match b {
+                .Arr { a } => key.push("|a${a}"),
+                .Obj { o } => key.push("|o${o}"),
+                .Tuple { o } => key.push("|t${o}"),
+                .Fn { d: fd } => key.push("|f${fd}"),
+                .Ctx => key.push("|c"),
+                .Hud => key.push("|h"),
+                .MathObj => key.push("|m"),
+                .NumberObj => key.push("|n"),
+                .MathFn { .. } => fail aot_err("passing a built-in function as an argument is not supported"),
+                _ => fail aot_err("passing ${aot_expr_name(ast, args[i])} as an argument is not supported: it is ${aot_alias_what(b)}"),
+            }
+            aot_share(mut g, b)
+            binds.push(b)
+            continue
+        }
+        let v: u32 = aot_expr(ast, mut g, args[i])?
+        if g.node(v).op == .Undef {
+            key.push("|u")
+            binds.push(.Opaque)
+        } else {
+            key.push("|v")
+            binds.push(.None)
+            vals.push(v)
+        }
+    }
+    for i in np..args.len() {
+        let e: u32 = aot_discard(ast, mut g, args[i])?
+        if g.eff(e) { fail aot_err("extra arguments with side effects are not supported") }
+    }
+    let f: u32 = aot_instance(ast, mut g, d, binds, key, .User)?
+    let n: INode = inode(.Call)
+    n.v = f
+    n.a = g.kids.len().to_u32()
+    n.b = vals.len().to_u32()
+    for v in vals {
+        g.kids.push(v)
+        if g.eff(v) { n.eff = true }
+    }
+    // What the callee touches, the caller touches
+    let fi: u64 = f.to_u64()
+    let ci: u64 = g.cur_fn.to_u64()
+    if g.fns[fi].eff {
+        n.eff = true
+        g.fns[ci].eff = true
+    }
+    if g.fns[fi].uses_scalars { g.fns[ci].uses_scalars = true }
+    if !g.fns[ci].calls.contains(f) { g.fns[ci].calls.push(f) }
+    for m in g.fns[fi].mods.clone() { g.note_assign(m) }
+    for a in g.fns[fi].arrs.clone() { g.use_arr(a) }
+    for h in g.fns[fi].hosts.clone() { if !g.fns[ci].hosts.contains(h) { g.fns[ci].hosts.push(h) } }
+    for nm in g.fns[fi].needs.clone() {
+        if ci == 0u64 {
+            if g.mod_scope.get_cloned(nm) is .Some(info) && !info.live {
+                fail aot_err("'${g.fns[fi].js}' is called before '${nm}', which it uses, is initialised")
+            }
+        } else if !g.fns[ci].needs.contains(nm) {
+            g.fns[ci].needs.push(nm.clone())
+        }
+    }
+    g.add_node(n)?
+}
+
+priv fn aot_instance(ast: Ast, mut g: Aot, d: u32, binds: Vec<Bind>, key: str, kind: FK) -> u32 fails { JsError } {
+    let below: u64 = g.enter(2_400u64)?
+    defer g.stack_used = below
+    let js: str = g.decls[d.to_u64()].name.clone()
+    if g.stack.contains(key) { fail aot_err("recursion is not supported ('${js}')") }
+    if g.fn_index.get_cloned(key) is .Some(f) { return f }
+    if g.stack.len() >= AOT_MAX_CALL_DEPTH { fail aot_err("function calls are nested too deeply ('${js}')") }
+    if g.decls[d.to_u64()].is_gen { fail aot_err("generators are not supported ('${js}')") }
+    if g.decls[d.to_u64()].is_async { fail aot_err("async functions are not supported ('${js}')") }
+    if g.decls[d.to_u64()].has_rest { fail aot_err("rest parameters are not supported ('${js}')") }
+
+    let saved_scopes: Vec<Map<str, BindInfo>> = std.mem.take(mut g.scopes)
+    let saved_sets: Vec<u32> = std.mem.take(mut g.open_sets)
+    let saved_targets: Vec<Target> = std.mem.take(mut g.targets)
+    let saved_fn: u32 = g.cur_fn
+    let saved_nest: u32 = g.nest
+
+    let id: u32 = g.fns.len().to_u32()
+    let name: str = g.fresh_name(if js.is_empty() { "fn" } else { js })
+    g.fns.push(aot_new_fn(name, js, kind))
+    g.cur_fn = id
+    g.nest = 0u32
+    g.stack.push(key.clone())
+
+    // A named function expression sees its own name
+    let scope: Map<str, BindInfo> = Map.new()
+    let self_name: str = g.decls[d.to_u64()].self_name.clone()
+    if !self_name.is_empty() {
+        scope.insert(self_name, BindInfo { b: .Fn { d }, live: true, konst: true, used: false })
+    }
+    g.scopes.push(move scope)
+    let params: Vec<str> = g.decls[d.to_u64()].params.clone()
+    let body: Vec<u32> = []
+    for i in 0u64..params.len() {
+        match binds[i] {
+            .None => {
+                let v: u32 = g.new_js_var(params[i], .Param)
+                g.fns[id.to_u64()].params.push(v)
+                g.bind(params[i], .Var { v }, false)
+            },
+            // Not passed: an ordinary variable that starts out undefined
+            .Opaque => {
+                let v: u32 = g.new_js_var(params[i], .Local)
+                let u: u32 = g.mk_undef()?
+                g.push_decl(mut body, v, u)?
+                g.bind(params[i], .Var { v }, false)
+            },
+            _ => g.bind(params[i], binds[i], false),
+        }
+    }
+    let ast_body: u32 = g.decls[d.to_u64()].body
+    aot_fn_body(ast, mut g, ast_body, params, mut body)?
+    g.fns[id.to_u64()].body = g.add_list(move body)
+
+    let depth: u64 = g.stack.len()
+    g.stack.truncate(depth - 1u64)
+    g.scopes = saved_scopes
+    g.open_sets = saved_sets
+    g.targets = saved_targets
+    g.cur_fn = saved_fn
+    g.nest = saved_nest
+    g.fn_index.insert(key.clone(), id)
+    id
+}
+
+priv fn aot_new_fn(name: str, js: str, kind: FK) -> IFn {
+    IFn {
+        name: name.clone(),
+        js: js.clone(),
+        kind,
+        params: [],
+        vars: [],
+        body: NO_NODE,
+        ret: av_bottom(),
+        next: av_bottom(),
+        grow: 0u32,
+        mods: [],
+        arrs: [],
+        hosts: [],
+        calls: [],
+        needs: [],
+        uses_scalars: false,
+        eff: false,
+        reached: kind != .User,
+        dual: false,
+    }
+}
+
+priv fn aot_fn_body(ast: Ast, mut g: Aot, body: u32, params: Vec<str>, mut out: Vec<u32>) fails { JsError } {
+    let stmts: Vec<u32> = []
+    if ast.stmts[body.to_u64()] is .Block { stmts: ss } { stmts = ss.clone() } else { stmts.push(body) }
+    aot_hoist(ast, mut g, stmts, params)?
+    aot_predeclare(ast, mut g, stmts)?
+    aot_list(ast, mut g, stmts, mut out)?
+}
+
+/// Bind every `var` of a function, wherever it is declared.
+priv fn aot_hoist(ast: Ast, mut g: Aot, stmts: Vec<u32>, params: Vec<str>) fails { JsError } {
+    let names: Vec<str> = []
+    for s in stmts { collect_var_names(ast, s, mut names) }
+    let known: Vec<str> = params.clone()
+    for n in names {
+        if known.contains(n) { continue }
+        known.push(n.clone())
+        let at_module: bool = g.at_module()
+        let v: u32 = g.new_js_var(n, if at_module { .Module } else { .Hoisted })
+        if g.peek(n) is .Some(info) && at_module && info.b is .Fn { .. } { fail aot_err("'${n}' is both a variable and a function") }
+        g.bind_fn_level(n, .Var { v })
+        g.fns[g.cur_fn.to_u64()].vars.push(v)
+        g.note_assign(v)
+    }
+}
+
+/// Bind the let/const names of a block before lowering it, so that uses before the declaration are seen.
+priv fn aot_predeclare(ast: Ast, mut g: Aot, stmts: Vec<u32>) fails { JsError } {
+    for s in stmts {
+        match ast.stmts[s.to_u64()] {
+            .VarDecl { kind, items, .. } if kind != .Var => for it in items { g.bind_info(it.name, BindInfo { b: .None, live: false, konst: kind == .Const, used: false }) },
+            .ClassDecl { name, .. } => fail aot_err("classes are not supported ('${name}')"),
+            // Callable from the start of its block, so also when it stands after a `return`
+            .FuncDecl { name, .. } if !g.at_module() => fail aot_err("functions declared inside other code are not supported ('${name}')"),
+            _ => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn aot_list(ast: Ast, mut g: Aot, stmts: Vec<u32>, mut out: Vec<u32>) fails { JsError } {
+    for s in stmts {
+        aot_stmt(ast, mut g, s, mut out)?
+        // Nothing after a jump runs
+        match ast.stmts[s.to_u64()] {
+            .Break | .Continue | .Return { .. } => return,
+            _ => {},
+        }
+    }
+}
+
+/// Add the statements of a block, in a scope of their own when they declare variables.
+priv fn aot_add_scope(mut g: Aot, inner: Vec<u32>, mut out: Vec<u32>) fails { JsError } {
+    let declares: bool = for s in inner { if g.stmts[s.to_u64()].k == .Decl { break true } } else { false }
+    if !declares {
+        for s in inner { out.push(s) }
+        return
+    }
+    let s: IStmt = istmt(.Scope)
+    s.b = g.add_list(inner.clone())
+    out.push(g.add_stmt(s)?)
+}
+
+/// Lower the body of an `if` or a loop into its own list.
+priv fn aot_sub(ast: Ast, mut g: Aot, sid: u32) -> u32 fails { JsError } {
+    let out: Vec<u32> = []
+    g.nest += 1u32
+    aot_stmt(ast, mut g, sid, mut out)?
+    g.nest -= 1u32
+    g.add_list(move out)
+}
+
+priv fn aot_push_scope(mut g: Aot) { g.scopes.push(Map.new()) }
+
+priv fn aot_pop_scope(mut g: Aot) {
+    let n: u64 = g.scopes.len()
+    g.scopes.truncate(n - 1u64)
+}
+
+priv fn aot_stmt(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let below: u64 = g.enter(2_550u64)?
+    defer g.stack_used = below
+    let outer: u32 = g.line
+    if ast.stmt_lines[sid.to_u64()] != 0u32 { g.line = ast.stmt_lines[sid.to_u64()] }
+    aot_stmt_inner(ast, mut g, sid, mut out)?
+    g.line = outer
+}
+
+priv fn aot_stmt_inner(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    match ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .ExprStmt { expr } => {
+            let e: u32 = aot_discard(ast, mut g, expr)?
+            g.push_expr(mut out, e)?
+        },
+        .Block { .. } => aot_block(ast, mut g, sid, mut out)?,
+        .VarDecl { kind, items, exported } => {
+            for it in items { aot_var_item(ast, mut g, kind, it.name, it.init, exported, mut out)? }
+        },
+        .FuncDecl { name, .. } => fail aot_err("functions declared inside other code are not supported ('${name}')"),
+        .ClassDecl { name, .. } => fail aot_err("classes are not supported ('${name}')"),
+        .ExportDefault { expr } => {
+            if !aot_is_alias(aot_resolve(ast, mut g, expr)?) { fail aot_err("'export default' is only supported for a name the module already declares") }
+        },
+        .Return { .. } => aot_return(ast, mut g, sid, mut out)?,
+        .If { .. } => aot_if(ast, mut g, sid, mut out)?,
+        .While { .. } => aot_while(ast, mut g, sid, mut out)?,
+        .DoWhile { .. } => aot_do_while(ast, mut g, sid, mut out)?,
+        .For { .. } => aot_for(ast, mut g, sid, mut out)?,
+        .ForOf { is_await: true, .. } => fail aot_err("for await is not supported"),
+        .ForOf { .. } => aot_for_of(ast, mut g, sid, mut out)?,
+        .Break => {
+            let n: u64 = g.targets.len()
+            if n == 0u64 { fail aot_err("break outside a loop") }
+            g.breaks[g.targets[n - 1].set.to_u64()] = true
+            out.push(g.add_stmt(istmt(.Break))?)
+        },
+        .Continue => {
+            let n: u64 = g.targets.len()
+            while n > 0u64 && g.targets[n - 1].is_switch {
+                g.conts[g.targets[n - 1].set.to_u64()] = true
+                n -= 1u64
+            }
+            if n == 0u64 { fail aot_err("continue outside a loop") }
+            g.conts[g.targets[n - 1].set.to_u64()] = true
+            out.push(g.add_stmt(istmt(.Continue))?)
+        },
+        .Switch { .. } => aot_switch(ast, mut g, sid, mut out)?,
+        .Try { .. } => fail aot_err("try/catch is not supported"),
+        .Throw { .. } => fail aot_err("throw is not supported"),
+        .Jump { label, .. } | .Labeled { label, .. } => fail aot_err("labels are not supported ('${label}')"),
+        // The lowering starts from the module's own names, and this only repeats them
+        .ExportList { .. } => fail aot_err("export lists are not supported here"),
+    }
+}
+
+// Statements nest as well.
+
+@inline(never)
+priv fn aot_block(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let .Block { stmts } = ast.stmts[sid.to_u64()] else { return }
+    aot_push_scope(mut g)
+    aot_predeclare(ast, mut g, stmts)?
+    g.nest += 1u32
+    let inner: Vec<u32> = []
+    aot_list(ast, mut g, stmts, mut inner)?
+    g.nest -= 1u32
+    aot_pop_scope(mut g)
+    aot_add_scope(mut g, inner, mut out)?
+}
+
+@inline(never)
+priv fn aot_return(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let .Return { arg } = ast.stmts[sid.to_u64()] else { return }
+    let kind: FK = g.fns[g.cur_fn.to_u64()].kind
+    if kind == .Init { fail aot_err("return outside a function") }
+    let s: IStmt = istmt(.Return)
+    if kind == .User {
+        if arg == NO_NODE {
+            s.a = g.mk_undef()?
+        } else {
+            let b: Bind = aot_resolve(ast, mut g, arg)?
+            if aot_is_alias(b) { fail aot_err("returning ${aot_expr_name(ast, arg)} is not supported: it is ${aot_alias_what(b)}") }
+            s.a = aot_expr(ast, mut g, arg)?
+        }
+    } else if arg != NO_NODE {
+        // The host ignores what a system returns
+        let e: u32 = aot_discard(ast, mut g, arg)?
+        g.push_expr(mut out, e)?
+    }
+    out.push(g.add_stmt(s)?)
+}
+
+@inline(never)
+priv fn aot_if(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    // A loop over the `else if`s, so that a long ladder takes no native stack: the condition, body and line of each
+    let arms: Vec<(u32, u32, u32)> = []
+    let nest: u32 = g.nest
+    let at: u32 = sid
+    let last: Vec<u32> = []
+    while at != NO_NODE {
+        if ast.stmt_lines[at.to_u64()] != 0u32 { g.line = ast.stmt_lines[at.to_u64()] }
+        let .If { cond, cons, alt } = ast.stmts[at.to_u64()] else {
+            aot_stmt(ast, mut g, at, mut last)?
+            break
+        }
+        if aot_is_alias(aot_resolve(ast, mut g, cond)?) { fail aot_err("the truth value of ${aot_expr_name(ast, cond)} is not supported") }
+        let c: u32 = aot_expr(ast, mut g, cond)?
+        at = alt
+        if aot_lit_truth(g.node(c)) is .Some(t) {
+            if t { at = cons }
+        } else {
+            arms.push((c, aot_sub(ast, mut g, cons)?, if alt == NO_NODE { NO_NODE } else { g.line }))
+        }
+        g.nest += 1u32
+    }
+    g.nest = nest
+    while arms.try_pop() is .Some(arm) {
+        let s: IStmt = istmt(.If)
+        s.a = arm.0
+        s.b = arm.1
+        if arm.2 != NO_NODE { s.c = g.add_list(move last) }
+        last = [g.add_stmt(s)?]
+    }
+    out.append_move(move last)
+}
+
+@inline(never)
+priv fn aot_while(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let .While { cond, body } = ast.stmts[sid.to_u64()] else { return }
+    let s: IStmt = aot_open_loop(mut g)
+    s.a = aot_loop_cond(ast, mut g, cond)?
+    if s.a != NO_NODE && aot_lit_truth(g.node(s.a)) == .Some(false) {
+        g.close_loop()
+        return
+    }
+    s.b = aot_sub(ast, mut g, body)?
+    g.close_loop()
+    aot_note_loop(mut g, s)
+    out.push(g.add_stmt(s)?)
+}
+
+@inline(never)
+priv fn aot_do_while(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let .DoWhile { body, cond } = ast.stmts[sid.to_u64()] else { return }
+    let s: IStmt = aot_open_loop(mut g)
+    s.flag = true
+    s.b = aot_sub(ast, mut g, body)?
+    s.a = aot_loop_cond(ast, mut g, cond)?
+    g.close_loop()
+    aot_note_loop(mut g, s)
+    out.push(g.add_stmt(s)?)
+}
+
+@inline(never)
+priv fn aot_for(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let .For { init_stmt, cond, update, body } = ast.stmts[sid.to_u64()] else { return }
+    aot_push_scope(mut g)
+    let outer: Vec<u32> = []
+    g.nest += 1u32
+    if init_stmt != NO_NODE {
+        aot_predeclare(ast, mut g, [init_stmt])?
+        aot_stmt(ast, mut g, init_stmt, mut outer)?
+    }
+    let s: IStmt = aot_open_loop(mut g)
+    if cond != NO_NODE { s.a = aot_loop_cond(ast, mut g, cond)? }
+    if s.a == NO_NODE || aot_lit_truth(g.node(s.a)) != .Some(false) {
+        s.b = aot_sub(ast, mut g, body)?
+        if update != NO_NODE {
+            // Only the loop's own set sees what the update assigns
+            let bset: u32 = g.open_sets.pop() catch { std.NotFound { .. } => NO_NODE }
+            let u: Vec<u32> = []
+            let e: u32 = aot_discard(ast, mut g, update)?
+            g.push_expr(mut u, e)?
+            s.c = g.add_list(move u)
+            g.open_sets.push(bset)
+        }
+        g.close_loop()
+        aot_note_loop(mut g, s)
+        outer.push(g.add_stmt(s)?)
+    } else {
+        g.close_loop()
+    }
+    g.nest -= 1u32
+    aot_pop_scope(mut g)
+    aot_add_scope(mut g, outer, mut out)?
+}
+
+@inline(never)
+priv fn aot_for_of(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let below: u64 = g.enter(2_350u64)?
+    defer g.stack_used = below
+    let .ForOf { kind, name, iter, body, .. } = ast.stmts[sid.to_u64()] else { return }
+    // The new variable already hides an outer one of the same name in what is looped over
+    aot_push_scope(mut g)
+    if kind != .Var { g.bind_info(name, BindInfo { b: .None, live: false, konst: kind == .Const, used: false }) }
+    let b: Bind = aot_resolve(ast, mut g, iter)?
+    aot_pop_scope(mut g)
+    let .Arr { a } = b else { fail aot_err("for-of is only supported over typed arrays and number arrays; for-in is not supported") }
+    let t: u32 = g.new_js_var("of", .Local)
+    let zero: u32 = g.mk_num(0.0)?
+    let outer: Vec<u32> = []
+    g.push_decl(mut outer, t, zero)?
+    let s: IStmt = aot_open_loop(mut g)
+    let i: u32 = g.mk_var(t)?
+    let n: u32 = aot_len(mut g, a)?
+    s.a = g.mk_cmp(.Lt, i, n)?
+    aot_push_scope(mut g)
+    g.nest += 1u32
+    let inner: Vec<u32> = []
+    let i2: u32 = g.mk_var(t)?
+    let x: u32 = g.mk_load(a, i2)?
+    if kind == .Var {
+        let .Some(info) = g.lookup(name)? else { fail aot_err("'${name}' is not declared") }
+        let .Var { v } = info.b else { fail aot_err("'${name}' cannot be a loop variable") }
+        let set: u32 = g.mk_assign(v, x)?
+        g.push_expr(mut inner, set)?
+    } else {
+        let v: u32 = g.new_js_var(name, .Local)
+        g.push_decl(mut inner, v, x)?
+        g.bind(name, .Var { v }, kind == .Const)
+    }
+    aot_stmt(ast, mut g, body, mut inner)?
+    g.nest -= 1u32
+    aot_pop_scope(mut g)
+    s.b = g.add_list(move inner)
+    let bset: u32 = g.open_sets.pop() catch { std.NotFound { .. } => NO_NODE }
+    let i3: u32 = g.mk_var(t)?
+    let one: u32 = g.mk_num(1.0)?
+    let next: u32 = g.mk_bin(.Add, i3, one)?
+    let set: u32 = g.mk_assign(t, next)?
+    let u: Vec<u32> = []
+    g.push_expr(mut u, set)?
+    s.c = g.add_list(move u)
+    g.open_sets.push(bset)
+    g.close_loop()
+    outer.push(g.add_stmt(s)?)
+    aot_add_scope(mut g, outer, mut out)?
+}
+
+/// Every variable assigned in the loop goes into set `v`; those assigned by its condition or body also into `w`.
+priv fn aot_open_loop(mut g: Aot) -> IStmt {
+    let s: IStmt = istmt(.Loop)
+    s.v = g.new_set()
+    s.w = g.new_set()
+    g.open_sets.push(s.v)
+    g.open_sets.push(s.w)
+    g.targets.push(Target { is_switch: false, set: s.v })
+    s
+}
+
+pub fn Aot.close_loop(mut g: Aot) {
+    let n: u64 = g.open_sets.len()
+    g.open_sets.truncate(n - 2u64)
+    let m: u64 = g.targets.len()
+    g.targets.truncate(m - 1u64)
+}
+
+/// Never finishing is an effect too: a call that may do that is made even when nobody uses its result.
+priv fn aot_note_loop(mut g: Aot, s: IStmt) {
+    if !aot_counts(g, s, s.a) { g.fns[g.cur_fn.to_u64()].eff = true }
+}
+
+/// Whether a loop with (also) this condition counts towards a bound that stays where it is.
+priv fn aot_counts(g: Aot, s: IStmt, cond: u32) -> bool {
+    if cond == NO_NODE || s.c == NO_NODE { return false }
+    let c: INode = g.node(cond)
+    if c.op == .And { return aot_counts(g, s, c.a) || aot_counts(g, s, c.b) }
+    if c.op != .Cmp { return false }
+    aot_counts_to(g, s, c.a, c.bop, c.b) || aot_counts_to(g, s, c.b, aot_flip(c.bop), c.a)
+}
+
+priv fn aot_counts_to(g: Aot, s: IStmt, x: u32, op: BinOp, bound: u32) -> bool {
+    let i: INode = g.node(x)
+    if i.op != .Var || g.sets[s.w.to_u64()].contains(i.v) { return false }
+    let b: INode = g.node(bound)
+    if b.op == .Num && b.num.abs() == std.f64.INFINITY { return false }
+    if g.eff(bound) || aot_mentions(g, bound, g.sets[s.v.to_u64()]) { return false }
+    let step: f64 = 0.0
+    for sid in g.lists[s.c.to_u64()] {
+        let u: IStmt = g.stmts[sid.to_u64()]
+        if u.k != .Expr { return false }
+        let e: u32 = u.a
+        // `i++, j--`
+        while e != NO_NODE {
+            let n: INode = g.node(e)
+            let one: u32 = if n.op == .Seq { n.b } else { e }
+            e = if n.op == .Seq { n.a } else { NO_NODE }
+            if !aot_mentions(g, one, [i.v]) { continue }
+            let set: INode = g.node(one)
+            if step != 0.0 || set.op != .Assign || set.v != i.v { return false }
+            let sum: INode = g.node(set.a)
+            if sum.op != .Bin || !(sum.bop is .Add | .Sub) { return false }
+            let l: INode = g.node(sum.a)
+            let r: INode = g.node(sum.b)
+            if l.op != .Var || l.v != i.v || r.op != .Num || !(r.num.abs() >= 1.0) { return false }
+            step = if sum.bop == .Add { r.num } else { -r.num }
+        }
+    }
+    if step > 0.0 { op is .Lt | .Le } else { step < 0.0 && op is .Gt | .Ge }
+}
+
+/// A loop condition; NO_NODE when it is always true.
+priv fn aot_loop_cond(ast: Ast, mut g: Aot, cond: u32) -> u32 fails { JsError } {
+    if aot_is_alias(aot_resolve(ast, mut g, cond)?) { fail aot_err("the truth value of ${aot_expr_name(ast, cond)} is not supported") }
+    let c: u32 = aot_expr(ast, mut g, cond)?
+    if aot_lit_truth(g.node(c)) == .Some(true) { return NO_NODE }
+    c
+}
+
+/// `switch` picks a case number first, then runs the bodies from there on.
+priv fn aot_switch(ast: Ast, mut g: Aot, sid: u32, mut out: Vec<u32>) fails { JsError } {
+    let below: u64 = g.enter(5_200u64)?
+    defer g.stack_used = below
+    let .Switch { disc, cases } = ast.stmts[sid.to_u64()] else { return }
+    let dn: u32 = aot_expr(ast, mut g, disc)?
+    let d: u32 = g.new_js_var("switch_on", .Local)
+    g.push_decl(mut out, d, dn)?
+    let sel: u32 = g.new_js_var("switch_case", .Local)
+    let none: u32 = g.mk_num(-1.0)?
+    g.push_decl(mut out, sel, none)?
+
+    aot_push_scope(mut g)
+    g.nest += 1u32
+    let names: Vec<str> = []
+    for c in cases {
+        aot_predeclare(ast, mut g, c.body)?
+        for s in c.body {
+            if ast.stmts[s.to_u64()] is .VarDecl { kind, items, .. } && kind != .Var {
+                for it in items { names.push(it.name.clone()) }
+            }
+        }
+    }
+    let dflt: u64 = cases.len()
+    for k in 0u64..cases.len() {
+        if cases[k].cond == NO_NODE {
+            dflt = k
+            continue
+        }
+        let x: u32 = g.mk_var(d)?
+        let y: u32 = aot_expr(ast, mut g, cases[k].cond)?
+        let eq: u32 = g.mk_cmp(.StrictEq, x, y)?
+        let sv: u32 = g.mk_var(sel)?
+        let m1: u32 = g.mk_num(-1.0)?
+        let open: u32 = g.mk_cmp(.StrictEq, sv, m1)?
+        let kn: u32 = g.mk_num(k.to_f64())?
+        let set: u32 = g.mk_assign(sel, kn)?
+        let body: Vec<u32> = []
+        g.push_expr(mut body, set)?
+        let s: IStmt = istmt(.If)
+        s.a = g.mk2(.And, open, eq)?
+        s.b = g.add_list(move body)
+        out.push(g.add_stmt(s)?)
+    }
+    let sv: u32 = g.mk_var(sel)?
+    let m1: u32 = g.mk_num(-1.0)?
+    let s: IStmt = istmt(.If)
+    s.a = g.mk_cmp(.StrictEq, sv, m1)?
+    let kn: u32 = g.mk_num(dflt.to_f64())?
+    let set: u32 = g.mk_assign(sel, kn)?
+    let dbody: Vec<u32> = []
+    g.push_expr(mut dbody, set)?
+    s.b = g.add_list(move dbody)
+    out.push(g.add_stmt(s)?)
+
+    let sw: IStmt = istmt(.Switch)
+    sw.v = g.new_set()
+    sw.flag = dflt < cases.len()
+    // Read once so that the selector counts as used
+    sw.a = g.mk_var(sel)?
+    g.open_sets.push(sw.v)
+    g.targets.push(Target { is_switch: true, set: sw.v })
+    let bodies: Vec<u32> = []
+    for c in cases {
+        let l: Vec<u32> = []
+        aot_list(ast, mut g, c.body, mut l)?
+        bodies.push(g.add_list(move l))
+        // A later case may be entered without running these declarations
+        let top: u64 = g.scopes.len() - 1u64
+        for nm in names {
+            if g.scopes[top].get_cloned(nm) is .Some(info) {
+                let dead: BindInfo = info
+                dead.live = false
+                g.scopes[top].insert(nm.clone(), dead)
+            }
+        }
+    }
+    let nt: u64 = g.targets.len()
+    g.targets.truncate(nt - 1u64)
+    let no: u64 = g.open_sets.len()
+    g.open_sets.truncate(no - 1u64)
+    g.nest -= 1u32
+    aot_pop_scope(mut g)
+    sw.b = g.cases.len().to_u32()
+    g.cases.push(move bodies)
+    out.push(g.add_stmt(sw)?)
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+priv fn aot_ta_kind(name: str) -> Option<TaKind> {
+    match name {
+        "Float32Array" => .Some(.F32),
+        "Float64Array" => .Some(.F64),
+        "Int32Array" => .Some(.I32),
+        "Uint32Array" => .Some(.U32),
+        "Uint16Array" => .Some(.U16),
+        "Uint8Array" => .Some(.U8),
+        _ => .None,
+    }
+}
+
+priv fn aot_ta_size(ty: TaKind) -> u64 {
+    match ty {
+        .F32 | .I32 | .U32 => 4u64,
+        .F64 | .Js => 8u64,
+        .U16 => 2u64,
+        .U8 => 1u64,
+    }
+}
+
+pub fn Aot.add_arr(mut g: Aot, js: str, ty: TaKind, len: f64) -> u32 fails { JsError } {
+    if !(len >= 0.0 && len <= 268435456.0 && len.trunc() == len) { fail aot_err("the length of array '${js}' is out of range") }
+    let n: u64 = len.to_u64()
+    g.state_bytes += n * aot_ta_size(ty)
+    if g.state_bytes > AOT_MAX_STATE_BYTES { fail aot_err("the module's arrays need more than ${AOT_MAX_STATE_BYTES / 1048576u64} MB") }
+    let id: u32 = g.arrs.len().to_u32()
+    let name: str = g.fresh_name(js)
+    g.arrs.push(IArr { name, js: js.clone(), ty, len: n, host: false, host_slot: 0u32, lin_base: 0i64, lin_step: 0i64, sum: if ty == .Js { av_bottom() } else { av_int(0.0, 0.0) }, next: av_bottom(), grow: 0u32 })
+    id
+}
+
+/// The value of an initialiser that is an array, object, function or other thing that is not a number.
+/// `.None` when it is an ordinary expression.
+priv fn aot_alias_init(ast: Ast, mut g: Aot, init: u32, name: str, mut out: Vec<u32>) -> Bind fails { JsError } {
+    let below: u64 = g.enter(4_050u64)?
+    defer g.stack_used = below
+    match ast.exprs[init.to_u64()] {
+        .Str { .. } | .Null | .Regex { .. } => .Opaque,
+        .Template { exprs, .. } => if exprs.is_empty() { .Opaque } else { .None },
+        .FuncExpr { params, body, is_async, is_gen, has_rest, name: self_name, binds_name, .. } => {
+            if !g.at_module() { fail aot_err("functions created inside other code are not supported ('${name}')") }
+            let d: u32 = g.decls.len().to_u32()
+            g.decls.push(FnDecl { name: name.clone(), params: params.clone(), body, has_rest, is_async, is_gen, self_name: if binds_name { self_name.clone() } else { "" } })
+            .Fn { d }
+        },
+        .ObjectLit { props } => {
+            let ents: Vec<ObjEnt> = []
+            for p in props {
+                if p.key == "..." { fail aot_err("spread in object literals is not supported ('${name}')") }
+                if p.key.is_empty() { fail aot_err("computed or empty property names are not supported ('${name}')") }
+                if p.key == "__proto__" || p.key.starts_with(ACC_GET) || p.key.starts_with(ACC_SET) {
+                    fail aot_err("accessors and __proto__ in object literals are not supported ('${name}')")
+                }
+                for e in ents { if e.key == p.key { fail aot_err("duplicate property '${p.key}' in '${name}'") } }
+                let full: str = "${name}_${p.key}"
+                let b: Bind = aot_alias_init(ast, mut g, p.val, full, mut out)?
+                if b == .None {
+                    let e: u32 = aot_expr(ast, mut g, p.val)?
+                    let op: IOp = g.node(e).op
+                    if (op == .Num || op == .Bool) && !g.written.contains(p.key) {
+                        b = .Lit { n: e }
+                    } else {
+                        let v: u32 = g.new_js_var(full, if g.at_module() { .Module } else { .Local })
+                        g.push_decl(mut out, v, e)?
+                        b = .Var { v }
+                    }
+                }
+                ents.push(ObjEnt { key: p.key.clone(), b })
+            }
+            let o: u32 = g.objs.len().to_u32()
+            g.objs.push(move ents)
+            .Obj { o }
+        },
+        .IterList { arg, .. } => {
+            let .ArrayLit { elems } = ast.exprs[arg.to_u64()] else { fail aot_err("array destructuring is only supported for array literals") }
+            let ents: Vec<ObjEnt> = []
+            for e in elems {
+                if e == NO_NODE || (ast.exprs[e.to_u64()] is .Spread { .. }) { fail aot_err("holes and spread in array literals are not supported") }
+                let b: Bind = aot_resolve(ast, mut g, e)?
+                if !aot_is_alias(b) {
+                    let x: u32 = aot_expr(ast, mut g, e)?
+                    let v: u32 = g.new_js_var("item", .Local)
+                    g.push_decl(mut out, v, x)?
+                    b = .Var { v }
+                }
+                ents.push(ObjEnt { key: "", b })
+            }
+            let o: u32 = g.objs.len().to_u32()
+            g.objs.push(move ents)
+            .Tuple { o }
+        },
+        .ArrayLit { elems } => {
+            let a: u32 = g.add_arr(name, .Js, elems.len().to_f64())?
+            aot_init_elems(ast, mut g, a, elems, mut out)?
+            .Arr { a }
+        },
+        .NewExpr { callee, args } => {
+            let .Ident { name: cls } = ast.exprs[callee.to_u64()] else { fail aot_err("'new' is only supported for typed arrays") }
+            let .Some(ty) = aot_ta_kind(cls) else { fail aot_err("'new ${cls}' is not supported (typed arrays supported: Float32Array, Float64Array, Int32Array, Uint32Array, Uint16Array, Uint8Array)") }
+            if g.peek(cls).is_some() { fail aot_err("'${cls}' is redefined by the module") }
+            if args.is_empty() { return .Arr { a: g.add_arr(name, ty, 0.0)? } }
+            if args.len() > 1u64 { fail aot_err("'new ${cls}' with more than one argument is not supported") }
+            if ast.exprs[args[0].to_u64()] is .ArrayLit { elems } {
+                let a: u32 = g.add_arr(name, ty, elems.len().to_f64())?
+                aot_init_elems(ast, mut g, a, elems, mut out)?
+                return .Arr { a }
+            }
+            if aot_is_alias(aot_resolve(ast, mut g, args[0])?) { fail aot_err("copying an array into a new one is not supported ('${name}')") }
+            let n: INode = g.node(aot_expr(ast, mut g, args[0])?)
+            if n.op != .Num { fail aot_err("the length of array '${name}' must be a number the compiler can see: a literal, a top-level const, or a property of a const object that is never assigned") }
+            let a: u32 = g.add_arr(name, ty, n.num)?
+            // An array created inside a function is a new, zeroed one each time
+            if !g.at_module() {
+                g.use_arr(a)
+                g.fns[g.cur_fn.to_u64()].eff = true
+                let f: INode = inode(.Fill)
+                f.v = a
+                f.a = g.mk_num(0.0)?
+                f.eff = true
+                let e: u32 = g.add_node(f)?
+                g.push_expr(mut out, e)?
+            }
+            .Arr { a }
+        },
+        .Call { callee, args } => {
+            if aot_try_query_columns(ast, mut g, callee, args)? is .Some(b) { return b }
+            if aot_unwrap_define_system(ast, mut g, init)? is .Some(inner) {
+                return aot_alias_init(ast, mut g, inner, name, mut out)?
+            }
+            // `new Float32Array(N).fill(1)`
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop, optional } && !optional {
+                if prop == "fill" {
+                    let b: Bind = aot_alias_init(ast, mut g, obj, name, mut out)?
+                    if b is .Arr { a } {
+                        for x in args { if ast.exprs[x.to_u64()] is .Spread { .. } { fail aot_err("spread arguments are not supported") } }
+                        let e: u32 = aot_fill(ast, mut g, a, args)?
+                        g.push_expr(mut out, e)?
+                        return b
+                    }
+                } else if prop == "from" {
+                    if ast.exprs[obj.to_u64()] is .Ident { name: cls } && aot_ta_kind(cls) is .Some(ty) && g.peek(cls).is_none() {
+                        return aot_ta_from(ast, mut g, ty, name, args, mut out)?
+                    }
+                }
+            }
+            .None
+        },
+        .Unary { op: .NonNull, arg } => {
+            let b: Bind = aot_resolve(ast, mut g, arg)?
+            if aot_is_alias(b) && b != .Opaque { b } else { .None }
+        },
+        .Ident { .. } | .Member { .. } | .Index { .. } => {
+            let b: Bind = aot_resolve(ast, mut g, init)?
+            if aot_is_alias(b) { b } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// `Float32Array.from({ length: N }, (_, i) => ...)` or `Float32Array.from([a, b], fn)` or `Float32Array.from(other, fn)`.
+priv fn aot_ta_from(ast: Ast, mut g: Aot, ty: TaKind, name: str, args: Vec<u32>, mut out: Vec<u32>) -> Bind fails { JsError } {
+    for x in args { if ast.exprs[x.to_u64()] is .Spread { .. } { fail aot_err("spread arguments are not supported") } }
+    if args.is_empty() || args.len() > 2u64 { fail aot_err("TypedArray.from requires 1 or 2 arguments") }
+    let map_fn: Option<u32> = .None
+    if args.len() == 2u64 {
+        let f_id: u32 = args[1]
+        if ast.exprs[f_id.to_u64()] is .FuncExpr { params, body, is_async, is_gen, has_rest, name: sn, binds_name, .. } {
+            let d: u32 = g.decls.len().to_u32()
+            g.decls.push(FnDecl { name: "${name}_from", params: params.clone(), body, has_rest, is_async, is_gen, self_name: if binds_name { sn.clone() } else { "" } })
+            map_fn = .Some(d)
+        } else if aot_resolve(ast, mut g, f_id)? is .Fn { d } {
+            map_fn = .Some(d)
+        } else {
+            fail aot_err("TypedArray.from mapFn must be a function")
+        }
+    }
+    let src: u32 = args[0]
+    match ast.exprs[src.to_u64()] {
+        .ObjectLit { props } => {
+            if props.len() != 1u64 || props[0].key != "length" { fail aot_err("TypedArray.from object source must be { length: N }") }
+            let n: INode = g.node(aot_expr(ast, mut g, props[0].val)?)
+            if n.op != .Num { fail aot_err("the length of array '${name}' must be a number the compiler can see") }
+            let a: u32 = g.add_arr(name, ty, n.num)?
+            if map_fn is .Some(d) {
+                aot_ta_from_loop(ast, mut g, a, n.num, .None, .Some(d), mut out)?
+            } else if !g.at_module() {
+                g.use_arr(a)
+                g.fns[g.cur_fn.to_u64()].eff = true
+                let f: INode = inode(.Fill)
+                f.v = a
+                f.a = g.mk_num(0.0)?
+                f.eff = true
+                let fn_id: u32 = g.add_node(f)?
+                g.push_expr(mut out, fn_id)?
+            }
+            .Arr { a }
+        },
+        .ArrayLit { elems } => {
+            let a: u32 = g.add_arr(name, ty, elems.len().to_f64())?
+            if map_fn is .Some(d) {
+                for i in 0u64..elems.len() {
+                    if elems[i] == NO_NODE || (ast.exprs[elems[i].to_u64()] is .Spread { .. }) { fail aot_err("holes and spread in array literals are not supported") }
+                    let val: u32 = aot_expr(ast, mut g, elems[i])?
+                    let idx: u32 = g.mk_num(i.to_f64())?
+                    let mapped: u32 = aot_call_from_fn(ast, mut g, d, .Some(val), idx)?
+                    let st: u32 = g.mk_store(a, g.mk_num(i.to_f64())?, mapped)?
+                    g.push_expr(mut out, st)?
+                }
+            } else {
+                aot_init_elems(ast, mut g, a, elems, mut out)?
+            }
+            .Arr { a }
+        },
+        _ => {
+            let b: Bind = aot_resolve(ast, mut g, src)?
+            let .Arr { a: src_a } = b else { fail aot_err("TypedArray.from source must be { length: N }, an array literal, or a known array") }
+            if g.arrs[src_a.to_u64()].host { fail aot_err("TypedArray.from of ctx.transforms is not supported") }
+            let len: f64 = g.arrs[src_a.to_u64()].len.to_f64()
+            let a: u32 = g.add_arr(name, ty, len)?
+            aot_ta_from_loop(ast, mut g, a, len, .Some(src_a), map_fn, mut out)?
+            .Arr { a }
+        },
+    }
+}
+
+/// Emit `for (let from_i = 0; from_i < len; from_i++) { dst[from_i] = ... }` for TypedArray.from.
+priv fn aot_ta_from_loop(ast: Ast, mut g: Aot, dst: u32, len: f64, src: Option<u32>, map_fn: Option<u32>, mut out: Vec<u32>) fails { JsError } {
+    let iv: u32 = g.new_js_var("from_i", .Local)
+    let outer: Vec<u32> = []
+    g.push_decl(mut outer, iv, g.mk_num(0.0)?)?
+    let s: IStmt = aot_open_loop(mut g)
+    let i_cond: u32 = g.mk_var(iv)?
+    let n_node: u32 = g.mk_num(len)?
+    s.a = g.mk_cmp(.Lt, i_cond, n_node)?
+    let inner: Vec<u32> = []
+    let elem_val: Option<u32> = if src is .Some(sa) {
+        let iv_ld: u32 = g.mk_var(iv)?
+        .Some(g.mk_load(sa, iv_ld)?)
+    } else {
+        .None
+    }
+    let rhs: u32 = if map_fn is .Some(d) {
+        let iv_arg: u32 = g.mk_var(iv)?
+        aot_call_from_fn(ast, mut g, d, elem_val, iv_arg)?
+    } else if elem_val is .Some(v) {
+        v
+    } else {
+        g.mk_num(0.0)?
+    }
+    let iv_st: u32 = g.mk_var(iv)?
+    let st: u32 = g.mk_store(dst, iv_st, rhs)?
+    g.push_expr(mut inner, st)?
+    s.b = g.add_list(move inner)
+    let bset: u32 = g.open_sets.pop() catch { std.NotFound { .. } => NO_NODE }
+    let next: u32 = g.mk_bin(.Add, g.mk_var(iv)?, g.mk_num(1.0)?)?
+    let u: Vec<u32> = []
+    g.push_expr(mut u, g.mk_assign(iv, next)?)?
+    s.c = g.add_list(move u)
+    g.open_sets.push(bset)
+    g.close_loop()
+    outer.push(g.add_stmt(s)?)
+    aot_add_scope(mut g, outer, mut out)?
+}
+
+/// Instantiate and call a TypedArray.from map function `fn(elem_or_undef, idx)`.
+priv fn aot_call_from_fn(ast: Ast, mut g: Aot, d: u32, elem: Option<u32>, idx: u32) -> u32 fails { JsError } {
+    let np: u64 = g.decls[d.to_u64()].params.len()
+    let key: str = "f${d}"
+    let binds: Vec<Bind> = []
+    let vals: Vec<u32> = []
+    for i in 0u64..np {
+        if i == 0u64 {
+            if elem is .Some(v) {
+                key.push("|v")
+                binds.push(.None)
+                vals.push(v)
+            } else {
+                key.push("|u")
+                binds.push(.Opaque)
+            }
+        } else if i == 1u64 {
+            key.push("|v")
+            binds.push(.None)
+            vals.push(idx)
+        } else {
+            key.push("|u")
+            binds.push(.Opaque)
+        }
+    }
+    let f: u32 = aot_instance(ast, mut g, d, binds, key, .User)?
+    let n: INode = inode(.Call)
+    n.v = f
+    n.a = g.kids.len().to_u32()
+    n.b = vals.len().to_u32()
+    for v in vals {
+        g.kids.push(v)
+        if g.eff(v) { n.eff = true }
+    }
+    let fi: u64 = f.to_u64()
+    let ci: u64 = g.cur_fn.to_u64()
+    if g.fns[fi].eff {
+        n.eff = true
+        g.fns[ci].eff = true
+    }
+    if g.fns[fi].uses_scalars { g.fns[ci].uses_scalars = true }
+    if !g.fns[ci].calls.contains(f) { g.fns[ci].calls.push(f) }
+    for m in g.fns[fi].mods.clone() { g.note_assign(m) }
+    for a in g.fns[fi].arrs.clone() { g.use_arr(a) }
+    for h in g.fns[fi].hosts.clone() { if !g.fns[ci].hosts.contains(h) { g.fns[ci].hosts.push(h) } }
+    for nm in g.fns[fi].needs.clone() {
+        if ci == 0u64 {
+            if g.mod_scope.get_cloned(nm) is .Some(info) && !info.live {
+                fail aot_err("'${g.fns[fi].js}' is called before '${nm}', which it uses, is initialised")
+            }
+        } else if !g.fns[ci].needs.contains(nm) {
+            g.fns[ci].needs.push(nm.clone())
+        }
+    }
+    g.add_node(n)?
+}
+
+priv fn aot_init_elems(ast: Ast, mut g: Aot, a: u32, elems: Vec<u32>, mut out: Vec<u32>) fails { JsError } {
+    for i in 0u64..elems.len() {
+        if elems[i] == NO_NODE || (ast.exprs[elems[i].to_u64()] is .Spread { .. }) { fail aot_err("holes and spread in array literals are not supported") }
+        let x: u32 = aot_expr(ast, mut g, elems[i])?
+        let k: u32 = g.mk_num(i.to_f64())?
+        let st: u32 = g.mk_store(a, k, x)?
+        g.push_expr(mut out, st)?
+    }
+}
+
+priv fn aot_var_item(ast: Ast, mut g: Aot, kind: VarKind, name: str, init: u32, exported: bool, mut out: Vec<u32>) fails { JsError } {
+    let below: u64 = g.enter(1_850u64)?
+    defer g.stack_used = below
+    if name == "systems" && g.at_module() && !exported && init != NO_NODE && (ast.exprs[init.to_u64()] is .ArrayLit { .. }) {
+        fail aot_err("'systems' must be exported: write export const systems = [...]")
+    }
+    if exported && name == "systems" && g.at_module() {
+        aot_systems(ast, mut g, init, mut out)?
+        g.bind(name, .Opaque, kind == .Const)
+        return
+    }
+    if init == NO_NODE {
+        if kind == .Var { return }
+        let v: u32 = g.new_js_var(name, if g.at_module() { .Module } else { .Local })
+        let u: u32 = g.mk_undef()?
+        g.push_decl(mut out, v, u)?
+        g.bind(name, .Var { v }, false)
+        return
+    }
+    let b: Bind = aot_alias_init(ast, mut g, init, name, mut out)?
+    if b != .None {
+        if kind == .Var {
+            // The variable is undefined until here, so nothing may have looked at it
+            let .Some(info) = g.peek(name) else { fail aot_err("'${name}' is not declared") }
+            if info.used || g.nest > 0u32 || !(info.b is .Var { .. }) {
+                fail aot_err("'var ${name}' holds ${aot_alias_what(b)}; declare it once, with const, before its first use")
+            }
+            g.bind_fn_level(name, b)
+        } else {
+            g.bind(name, b, kind == .Const)
+        }
+        return
+    }
+    let e: u32 = aot_expr(ast, mut g, init)?
+    if kind == .Var {
+        let seen: bool = if g.peek(name) is .Some(i) { i.used } else { true }
+        let .Some(info) = g.lookup(name)? else { fail aot_err("'${name}' is not declared") }
+        let .Var { v } = info.b else { fail aot_err("'${name}' holds ${aot_alias_what(info.b)} and cannot be assigned") }
+        if !seen && g.nest == 0u32 && g.vars[v.to_u64()].kind != .Param {
+            // Nothing saw it while it was undefined, so it behaves like `let` from here on
+            let w: u32 = g.new_js_var(name, if g.at_module() { .Module } else { .Local })
+            g.push_decl(mut out, w, e)?
+            g.bind_fn_level(name, .Var { v: w })
+            return
+        }
+        let set: u32 = g.mk_assign(v, e)?
+        g.push_expr(mut out, set)?
+        return
+    }
+    let op: IOp = g.node(e).op
+    if kind == .Const && (op == .Num || op == .Bool || op == .Undef) {
+        g.bind(name, .Lit { n: e }, true)
+        return
+    }
+    let v: u32 = g.new_js_var(name, if g.at_module() { .Module } else { .Local })
+    g.push_decl(mut out, v, e)?
+    g.bind(name, .Var { v }, kind == .Const)
+}
+
+/// `export const systems = [{ name, run(ctx) { ... } }, ...]`
+priv fn aot_systems(ast: Ast, mut g: Aot, init: u32, mut out: Vec<u32>) fails { JsError } {
+    if init == NO_NODE { fail aot_err("'systems' has no value") }
+    let .ArrayLit { elems } = ast.exprs[init.to_u64()] else { fail aot_err("'systems' must be an array literal") }
+    for e in elems {
+        if e == NO_NODE { fail aot_err("holes in 'systems' are not supported") }
+        let sys_e: u32 = aot_unwrap_define_system(ast, mut g, e)? ?? e
+        let run: Bind = .None
+        match ast.exprs[sys_e.to_u64()] {
+            .ObjectLit { props } => {
+                for p in props {
+                    let b: Bind = if p.key.is_empty() || p.key == "..." || p.key == "__proto__" || p.key.starts_with(ACC_GET) || p.key.starts_with(ACC_SET) {
+                        fail aot_err("a system must be a plain object with a name and a run function")
+                    } else {
+                        aot_alias_init(ast, mut g, p.val, if p.key == "run" { "run" } else { p.key }, mut out)?
+                    }
+                    if p.key == "run" {
+                        run = b
+                    } else if b == .None {
+                        // Nothing can read it; it only has to be evaluated
+                        let x: u32 = aot_expr(ast, mut g, p.val)?
+                        g.push_expr(mut out, x)?
+                    }
+                }
+            },
+            .Ident { name } => {
+                let b: Bind = aot_resolve(ast, mut g, sys_e)?
+                let .Obj { o } = b else { fail aot_err("'${name}' in 'systems' is not an object literal with a run function") }
+                for x in g.objs[o.to_u64()] { if x.key == "run" { run = x.b } }
+            },
+            _ => fail aot_err("the elements of 'systems' must be object literals"),
+        }
+        let .Fn { d } = run else { fail aot_err("a system has no run function") }
+        g.sys_decls.push(d)
+    }
+    if g.sys_decls.is_empty() { fail aot_err("'systems' is empty") }
+    g.has_systems = true
+}
+
+// ---------------------------------------------------------------------------
+// Module
+// ---------------------------------------------------------------------------
+
+priv fn aot_collect_written(ast: Ast, mut g: Aot) {
+    for e in ast.exprs {
+        let target: u32 = match e {
+            .Assign { left, .. } => left,
+            .Update { arg, .. } => arg,
+            _ => continue,
+        }
+        match ast.exprs[target.to_u64()] {
+            .Member { prop, .. } => { let _ = g.written.insert(prop.clone()) },
+            .Index { idx, .. } => if ast.exprs[idx.to_u64()] is .Str { val } { let _ = g.written.insert(val.clone()) },
+            _ => {},
+        }
+    }
+}
+
+priv fn aot_module(ast: Ast, mut g: Aot) fails { JsError } {
+    g.fns.push(aot_new_fn("init", "<module>", .Init))
+    aot_collect_written(ast, mut g)
+    for s in ast.root_stmts {
+        if ast.stmts[s.to_u64()] is .FuncDecl { name, params, body, is_async, is_gen, has_rest, .. } {
+            let d: u32 = g.decls.len().to_u32()
+            if g.mod_scope.contains(name) { fail aot_err("function '${name}' is declared twice") }
+            g.decls.push(FnDecl { name: name.clone(), params: params.clone(), body, has_rest, is_async, is_gen, self_name: "" })
+            g.bind(name, .Fn { d }, false)
+        }
+    }
+    aot_hoist(ast, mut g, ast.root_stmts, [])?
+    aot_predeclare(ast, mut g, ast.root_stmts)?
+    let out: Vec<u32> = []
+    for s in ast.root_stmts {
+        if ast.stmts[s.to_u64()] is .FuncDecl { .. } { continue }
+        aot_stmt(ast, mut g, s, mut out)?
+    }
+    g.fns[0].body = g.add_list(move out)
+    if !g.has_systems { fail aot_err("no exported 'systems' array") }
+    for i in 0u64..g.sys_decls.len() {
+        let d: u32 = g.sys_decls[i]
+        let np: u64 = g.decls[d.to_u64()].params.len()
+        let binds: Vec<Bind> = []
+        for k in 0u64..np { binds.push(if k == 0u64 { .Ctx } else { .Opaque }) }
+        let f: u32 = aot_instance(ast, mut g, d, binds, "s${i}", .System)?
+        g.systems.push(f)
+    }
+}
+
+/// The analysed form of a game module, which the AOT compiler and the JIT both generate code from.
+/// Fails when the module uses anything whose meaning such code would not reproduce exactly.
+pub fn aot_analyzed(mod_name: str, src: str, score: f64, columns: Vec<HostColumnSpec> = []) -> Aot fails { JsError } {
+    // Whatever the interpreter refuses as an early error, this refuses too; skip VM bytecode gen
+    let _ = mod_name
+    let ast: Ast = parse_and_validate_early_errors(src)?
+    aot_typed(ast, score, false, columns)?
+}
+
+priv fn aot_typed(ast: Ast, score: f64, best: bool, columns: Vec<HostColumnSpec>) -> Aot fails { JsError } {
+    if ast.tagged_templates > 0u32 { fail aot_err("tagged templates are not supported") }
+    let g: Aot = Aot.new()
+    g.best = best
+    g.host_cols = columns.clone()
+    g.score0 = av_num(score)
+    g.vars[HV_SCORE.to_u64()].sum = g.score0
+    aot_module(ast, mut g) catch {
+        JsError.Compile { msg } => fail aot_err_at(msg, g.line)
+        e => fail e
+    }
+    // Any store/fill to a linear host index column invalidates its read-only linear-stride assumption
+    for n in g.nodes {
+        if n.op is .Store | .Fill {
+            let ai: u64 = n.v.to_u64()
+            if ai < g.arrs.len() && g.arrs[ai].lin_step != 0i64 { g.arrs[ai].lin_step = 0i64 }
+        }
+    }
+    aot_analyze(mut g)?
+    g
+}
+
+/// Compile a game module to Blood source. Fails when the module uses anything whose meaning the
+/// generated code would not reproduce exactly.
+pub fn compile_aot_blood(src: str, opts: AotCompileOptions) -> str fails { JsError } { compile_aot_wide(src, opts, false)? }
+
+/// The same, and with `wide` every loop that can become a vector loop does, whether that is faster or not:
+/// the tests use it to reach that code from any program.
+pub fn compile_aot_wide(src: str, opts: AotCompileOptions, wide: bool) -> str fails { JsError } {
+    if !opts.ns_name.is_empty() && !aot_is_valid_ns(opts.ns_name) { fail aot_err("invalid namespace name") }
+    if !opts.prefix.is_empty() && !aot_is_valid_ident(opts.prefix) { fail aot_err("invalid symbol prefix") }
+    // Whatever the interpreter refuses as an early error, this refuses too; skip VM bytecode gen
+    let ast: Ast = parse_and_validate_early_errors(src)?
+    // The first attempt decides what is refused; the second only makes the code faster, or does nothing
+    let plain: str = aot_compile(ast, opts, false, false)?
+    aot_compile(ast, opts, true, wide) catch {
+        JsError.Compile { .. } => plain
+        e => fail e
+    }
+}
+
+priv fn aot_compile(ast: Ast, opts: AotCompileOptions, best: bool, wide: bool) -> str fails { JsError } {
+    let g: Aot = aot_typed(ast, 0.0, best, [])?
+    g.wide = wide
+    aot_emit(mut g, opts)?
+}
+
+priv fn aot_is_valid_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let alpha: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !(alpha || (i > 0u64 && c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn aot_is_valid_ns(s: str) -> bool {
+    for part in s.split(".") {
+        if !aot_is_valid_ident(part) { return false }
+    }
+    true
+}
+
+priv fn aot_sanitize_comment(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        b.push_byte(if c >= 32u8 && c < 127u8 && c != '`' { c } else { ' ' })
+        if i > 200u64 { break }
+    }
+    b.to_str() ?? "module"
+}

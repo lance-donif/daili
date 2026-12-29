@@ -13,12 +13,13 @@ Package {
         Dep { name: "daili_core_lifecycle", source: .Path { path: "../core-lifecycle" }, caps: [.Process, .Clock] }
         Dep { name: "daili_runtime_bundle", source: .Path { path: "../runtime-bundle" }, caps: [] }
         Dep { name: "daili_proxy_view", source: .Path { path: "../proxy-view" }, caps: [.Net] }
-        Dep { name: "daili_media_unlock", source: .Path { path: "../media-unlock" }, caps: [.Net] }
+        Dep { name: "daili_media_unlock", source: .Path { path: "../media-unlock" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "daili_backup", source: .Path { path: "../backup" }, caps: [] }
-        Dep { name: "daili_webdav_backup", source: .Path { path: "../webdav-backup" }, caps: [.Net] }
+        Dep { name: "daili_webdav_backup", source: .Path { path: "../webdav-backup" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "daili_logging", source: .Path { path: "../logging" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "daili_observability", source: .Path { path: "../observability" }, caps: [.Fs] }
         Dep { name: "yaml", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood },

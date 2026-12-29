@@ -1,0 +1,1130 @@
+namespace bloodjs
+
+// Generic non-ECS sandbox embedder API (`SandboxHost`) with:
+// - Zero-FFI suspend-to-host async function bindings & concurrent `Promise.all` batching
+// - Step budget, memory limit, call-depth limit, and wall-clock deadline (`deadline_ms`)
+// - Clean JSON/value conversion helpers for embedding in agent runtimes (e.g. codemode, workers)
+
+@derive(Copy, Eq)
+pub struct SandboxOptions {
+    pub step_budget: u64
+    pub memory_limit: u64
+    pub deadline_ms: u64
+    pub max_call_depth: u64
+}
+
+pub fn SandboxOptions.default() -> SandboxOptions {
+    SandboxOptions {
+        step_budget: 50_000_000u64,
+        memory_limit: 64u64 * 1024u64 * 1024u64,
+        deadline_ms: 0u64,
+        max_call_depth: DEFAULT_CALL_DEPTH,
+    }
+}
+
+pub struct SandboxHost {
+    pub vm: Vm
+    pub root_promise_id: u32
+}
+
+pub fn SandboxHost.new(opts: SandboxOptions) -> SandboxHost {
+    let vm: Vm = Vm.new()
+    vm.step_budget = opts.step_budget
+    vm.memory_limit = opts.memory_limit
+    vm.deadline_ms = opts.deadline_ms
+    vm.max_call_depth = opts.max_call_depth
+    vm.max_console_lines = std.u64.MAX // log text counts towards the memory limit instead
+    SandboxHost {
+        vm,
+        root_promise_id: NO_PID,
+    }
+}
+
+pub fn SandboxHost.new_random(opts: SandboxOptions) -> SandboxHost needs { std.sys.Random } fails { JsError } {
+    let vm: Vm = Vm.new_random()?
+    vm.step_budget = opts.step_budget
+    vm.memory_limit = opts.memory_limit
+    vm.deadline_ms = opts.deadline_ms
+    vm.max_call_depth = opts.max_call_depth
+    vm.max_console_lines = std.u64.MAX // log text counts towards the memory limit instead
+    SandboxHost {
+        vm,
+        root_promise_id: NO_PID,
+    }
+}
+
+pub fn SandboxHost.new_default() -> SandboxHost {
+    SandboxHost.new(SandboxOptions.default())
+}
+
+priv fn echo_dispatch(mut vm: Vm, move call: SyncCall) -> Result<u64, JsError> {
+    let value: u64 = call.arg(vm, 0u64)
+    if call.fn_id == 2u32 { return try vm.eval_indirect(value) }
+    if call.fn_id == 3u32 {
+        return try {
+            let bytes: Vec<u8> = vm.copy_view_bytes(value)?
+            vm.make_uint8_array(move bytes)?
+        }
+    }
+    .Ok(value)
+}
+
+/// Measure just the call boundary, keeping parsing, linking and warmup out
+/// of the timed samples. A queued Promise would fail the checksum.
+priv fn bench_sync_dispatch(iters: u64) -> BenchRow fails { JsError } {
+    let host: SandboxHost = SandboxHost.new_default()
+    host.register_global_sync_fn("echo", 1u32)?
+    host.register_global_sync_fn("runGlobal", 2u32)?
+    host.set_sync_dispatch(echo_dispatch)
+    let batch: u64 = host.vm.compile_function("batch.js", [], """
+        let sum = 0;
+        for (let i = 0; i < 1000; i++) sum += echo(i);
+        return sum;
+    """)?
+    host.set_global("batch", batch)?
+    let _ = host.eval_deferred("warmup.js", "runGlobal('Promise.resolve().then(batch)')")?
+    let _ = host.pump()?
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        let result: u64 = host.vm.call_val(batch, VAL_UNDEFINED, [])?
+        samples.push(std.perf.now_ns() - t0)
+        if val_to_f64(result) != 499500.0 { fail js_runtime_err("wrong host callback result") }
+    }
+    BenchRow { suite: "sandbox", name: "SandboxHost sync calls", stats: compute_stats(samples), extra: "1000 calls per batch" }
+}
+
+priv fn count_dispatch(mut vm: Vm, move call: SyncCall) -> Result<u64, JsError> {
+    let n: u64 = val_to_f64(call.arg(vm, 0u64)).to_u64()
+    let total: Option<u64> = vm.with_sync_state<u64, u64> { sum => sum += n; sum }
+    let .Some(value) = total else { return .Err(js_runtime_err("unbound counter")) }
+    .Ok(val_f64(value.to_f64()))
+}
+
+/// Include attaching and recovering the counter once per 1,000 calls.
+priv fn bench_sync_state(iters: u64) -> BenchRow fails { JsError } {
+    let host: SandboxHost = SandboxHost.new_default()
+    host.register_global_sync_fn("add", 1u32)?
+    host.set_sync_dispatch(count_dispatch)
+    let batch: u64 = host.vm.compile_function("sum.js", [], """
+        let total = 0;
+        for (let i = 0; i < 1000; i++) total = add(i);
+        return total;
+    """)?
+    host.set_global("batch", batch)?
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    for i in 0u64..iters + 1u64 {
+        let t0: u64 = std.perf.now_ns()
+        let (sum, result) = host.run_with_sync_state(i) { h => try h.vm.call_val(batch, VAL_UNDEFINED, []) }
+        if i > 0u64 { samples.push(std.perf.now_ns() - t0) }
+        let .Some(r) = result else { fail js_runtime_err("could not attach counter") }
+        if val_to_f64(r?) != sum.to_f64() || sum != i + 499500u64 { fail js_runtime_err("wrong counter result") }
+    }
+    BenchRow { suite: "sandbox", name: "SandboxHost stateful calls", stats: compute_stats(samples), extra: "1000 calls per batch" }
+}
+
+/// One 64 KiB subarray through both sides of a synchronous binary call.
+priv fn bench_sync_bytes(iters: u64) -> BenchRow fails { JsError } {
+    let host: SandboxHost = SandboxHost.new_default()
+    host.register_global_sync_fn("echoBytes", 3u32)?
+    host.set_sync_dispatch(echo_dispatch)
+    let batch: u64 = host.eval_sync("binary.js", """
+        const a = new Uint8Array(65538);
+        a[1] = 11; a[65536] = 31;
+        const view = a.subarray(1, 65537);
+        () => { const b = echoBytes(view); return b.length + b[0] + b[65535]; };
+    """)?
+    host.set_global("batch", batch)?
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        let result: u64 = host.vm.call_val(batch, VAL_UNDEFINED, [])?
+        samples.push(std.perf.now_ns() - t0)
+        if val_to_f64(result) != 65578.0 { fail js_runtime_err("wrong binary callback result") }
+    }
+    BenchRow { suite: "sandbox", name: "SandboxHost binary round trip", stats: compute_stats(samples), extra: "65536 bytes" }
+}
+
+/// 1: encode(view). 2: decode(view, text). 3: fill(view). 4: same(view, other).
+priv fn lend_dispatch(mut vm: Vm, move call: SyncCall) -> Result<u64, JsError> {
+    let view: u64 = call.arg(vm, 0u64)
+    let n: u64 = vm.view_byte_len(view) ?? 0u64
+    try {
+        if call.fn_id == 1u32 {
+            let text: str = vm.with_view_bytes(view, 0u64, n) { b => std.enc.base64_str(b, .Standard) }?
+            let units: u64 = text.len()
+            return .Ok(val_str(vm.alloc_dyn_str_units(move text, units)?))
+        }
+        if call.fn_id == 4u32 {
+            let other: ViewRange = ViewRange { view: call.arg(vm, 1u64), from: 0u64, to: n }
+            return .Ok(val_bool(vm.with_two_views(ViewRange { view, from: 0u64, to: n }, other) { a, b => a == b }?))
+        }
+        let wrote: u64 = if call.fn_id == 2u32 {
+            vm.with_text_into_view(call.arg(vm, 1u64), view, 0u64, n) { s, out =>
+                std.enc.base64_decode_into(s, .Standard, mut out) catch { std.Malformed { .. } => 0u64 }
+            }?
+        } else {
+            vm.with_view_bytes_mut(view, 0u64, n) { out =>
+                for i in 0u64..out.len() { out[i] = (i * 31u64 & 255u64).to_u8() }
+                out.len()
+            }?
+        }
+        val_f64(wrote.to_f64())
+    }
+}
+
+/// Base64 of 48 KiB of a larger buffer, back into bytes of another, and a comparison, without a copy on the way.
+priv fn bench_sync_lend(iters: u64) -> BenchRow fails { JsError } {
+    let host: SandboxHost = SandboxHost.new_default()
+    for (name, id) in [("encode", 1u32), ("decode", 2u32), ("fill", 3u32), ("same", 4u32)] { host.register_global_sync_fn(name, id)? }
+    host.set_sync_dispatch(lend_dispatch)
+    let batch: u64 = host.eval_sync("base64.js", """
+        const view = new Uint8Array(65536).subarray(5, 49157), back = new Uint8Array(65536).subarray(9, 49161);
+        fill(view);
+        () => { const text = encode(view); return decode(back, text) + text.length + same(view, back) * view[1]; };
+    """)?
+    host.set_global("batch", batch)?
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        let result: u64 = host.vm.call_val(batch, VAL_UNDEFINED, [])?
+        samples.push(std.perf.now_ns() - t0)
+        if val_to_f64(result) != 114719.0 { fail js_runtime_err("wrong Base64 round trip") }
+    }
+    BenchRow { suite: "sandbox", name: "SandboxHost Base64 in place", stats: compute_stats(samples), extra: "49152 bytes each way" }
+}
+
+/// Production-wired async sandbox benchmark (`--suite sandbox`): measures suspend-to-host Promise.all fan-out!
+pub fn run_sandbox_suite(quick: bool) -> Vec<BenchRow> fails { JsError } {
+    let iters: u64 = if quick { 200u64 } else { 1000u64 }
+    let h: SandboxHost = SandboxHost.new_default()
+    h.set_global_json("cfg", "{\"ok\":true}")?
+    let _ = h.make_error("Error", "bench")?
+    h.vm.install_library()?
+    let ns: u32 = h.make_namespace("tools")?
+    h.register_ns_async_fn(ns, "read", 1u32)?
+    h.register_ns_async_fn(ns, "fail_op", 2u32)?
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    let sink: u64 = 0u64
+    for _ in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        let _ = h.start_async("codemode.js", """
+            const [a, b, c] = await Promise.all([
+                tools.read("a"),
+                tools.read("b"),
+                tools.fail_op("c").catch((e) => e.message),
+            ]);
+            return a + b + c;
+        """)?
+        let calls: Vec<PendingHostCall> = h.take_pending_calls()
+        for c in calls {
+            if c.fn_id == 1u32 {
+                h.resolve_call_json(c.promise_id, "\"ok\"")?
+            } else {
+                h.reject_call(c.promise_id, "err")?
+            }
+        }
+        if h.pump()? is .Some(.Ok(v)) {
+            sink += h.val_to_str(v).len()
+        }
+        samples.push(std.perf.now_ns() - t0)
+    }
+    let _ = h.eval_sync("noop.js", "1")?
+
+    // Benchmark full fresh SandboxHost: new -> start_async -> suspend -> to_bytes() -> from_bytes() -> resume!
+    let snap_samples: Vec<u64> = Vec.with_capacity(iters)
+    let snap_bytes_len: u64 = 0u64
+    for _ in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        let h_snap: SandboxHost = SandboxHost.new_default()
+        let sns: u32 = h_snap.make_namespace("tools")?
+        h_snap.register_ns_async_fn(sns, "fetch", 1u32)?
+        let _ = h_snap.start_async("snap.js", """
+            let total = 0;
+            for (const n of [1, 2, 3]) total += await tools.fetch(n);
+            return total;
+        """)?
+        let c1: Vec<PendingHostCall> = h_snap.take_pending_calls()
+        let bytes: Vec<u8> = h_snap.to_bytes()?
+        snap_bytes_len = bytes.len()
+        let h_res: SandboxHost = SandboxHost.from_bytes(bytes.view_of())?
+        let _ = h_res.make_str("ok")?
+        let cur_calls: Vec<PendingHostCall> = c1
+        loop {
+            for call in cur_calls {
+                let n: f64 = if call.args.len() > 0 { val_to_f64(call.args[0]) } else { 0.0 }
+                h_res.resolve_call(call.promise_id, val_f64(n * 10.0))?
+            }
+            if h_res.pump()? is .Some(_) { break }
+            cur_calls = h_res.take_pending_calls()
+        }
+        snap_samples.push(std.perf.now_ns() - t0)
+    }
+    let (load_samples, load_extra) = run_reload_bench(iters / 10u64)?
+    [
+        bench_sync_dispatch(iters)?,
+        bench_sync_state(iters)?,
+        bench_sync_bytes(iters)?,
+        bench_sync_lend(iters)?,
+        BenchRow {
+            suite: "sandbox",
+            name: "SandboxHost async Promise.all fan-out",
+            stats: compute_stats(samples),
+            extra: "sink=$sink",
+        },
+        BenchRow {
+            suite: "sandbox",
+            name: "SandboxHost suspend->to_bytes->from_bytes->resume",
+            stats: compute_stats(snap_samples),
+            extra: "bytes=$snap_bytes_len",
+        },
+        BenchRow {
+            suite: "sandbox",
+            name: "GameHost reload->step->to_bytes->restore",
+            stats: compute_stats(load_samples),
+            extra: load_extra,
+        },
+    ]
+}
+
+/// The same script loaded again and again into one host, which is saved and restored each time.
+priv fn run_reload_bench(rounds: u64) -> (Vec<u64>, str) fails { JsError } {
+    let samples: Vec<u64> = Vec.with_capacity(rounds)
+    let host: GameHost = GameHost.new(64u64)
+    let bytes: u64 = 0u64
+    let gc_us: u64 = 0u64
+    let longest: u64 = 0u64
+    for _ in 0u64..rounds {
+        host.vm.reset_gc_time()
+        let t0: u64 = std.perf.now_ns()
+        let _ = host.hot_reload_module("app.js", """
+            const seen = [];
+            const count = (n) => { for (let i = 0; i < n; i++) seen.push({ i, twice: () => i * 2 }); return seen.length; };
+            export const systems = [{ name: "count", run(ctx) { ctx.hud.score = count(2000) + seen[7].twice(); } }];
+        """)?
+        host.step(1.0 / 60.0)?
+        let saved: Vec<u8> = host.to_bytes()?
+        gc_us += host.vm.gc_time_us()
+        longest = std.num.max(longest, host.vm.gc_longest_us())
+        host.restore_from_bytes(saved)?
+        bytes = saved.len()
+        samples.push(std.perf.now_ns() - t0)
+    }
+    (samples, "bytes=$bytes score=${host.hud_score()} gc_us=$gc_us longest=$longest")
+}
+
+/// Structured console log entry preserving level (`log`, `info`, `warn`, `error`, `debug`).
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub level: str
+    pub text: str
+}
+
+/// Structured classification of a sandbox failure (`syntax`, `memory`, `timeout`, `step_limit`, `stalled`, `runtime`).
+@derive(Eq, Show)
+pub struct SandboxErrorInfo {
+    pub kind: str
+    pub name: str
+    pub message: str
+    pub formatted: str
+}
+
+priv const NAT_SANDBOX_EXIT_TRAP: u32 = 999u32
+
+priv fn tagged_internal_key(tag: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tag.len() + 2u64)
+    b.push_byte(1u8)
+    b.push_str(tag)
+    b.push_byte(2u8)
+    b.to_str() ?? tag.clone()
+}
+
+priv fn exit_set_key() -> str {
+    tagged_internal_key("__bjs_exit_set__")
+}
+
+priv fn exit_val_key() -> str {
+    tagged_internal_key("__bjs_exit_val__")
+}
+
+priv fn sync_fn_tagged_name(name: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 6u64)
+    b.push_byte(1u8)
+    b.push_str("sync")
+    b.push_byte(2u8)
+    b.push_str(name)
+    b.to_str() ?? name.clone()
+}
+
+/// Return true if a `PendingHostCall.fn_name` was registered as a synchronous host function.
+pub fn is_sync_host_call_name(fn_name: str) -> bool {
+    fn_name.len() >= 6u64
+        && fn_name.byte(0u64) == 1u8
+        && fn_name.byte(1u64) == 's'
+        && fn_name.byte(2u64) == 'y'
+        && fn_name.byte(3u64) == 'n'
+        && fn_name.byte(4u64) == 'c'
+        && fn_name.byte(5u64) == 2u8
+}
+
+/// Strip the internal sync-function marker from a `PendingHostCall.fn_name`.
+pub fn strip_sync_host_call_name(fn_name: str) -> str {
+    if is_sync_host_call_name(fn_name) {
+        fn_name[6u64..fn_name.len()].clone()
+    } else {
+        fn_name.clone()
+    }
+}
+
+/// Parse a raw `vm.console_out` line into a structured `LogEntry`.
+pub fn parse_console_line(raw: str) -> LogEntry {
+    if raw.len() >= 3u64 && raw.byte(0u64) == 1u8 {
+        let lim: u64 = if raw.len() < 12u64 { raw.len() } else { 12u64 }
+        for i in 1u64..lim {
+            if raw.byte(i) == 2u8 {
+                let lvl: str = raw[1u64..i].clone()
+                if lvl == "log" || lvl == "info" || lvl == "warn" || lvl == "error" || lvl == "debug" {
+                    let body_start: u64 = if i + 1u64 < raw.len() && raw.byte(i + 1u64) == ' ' {
+                        i + 2u64
+                    } else {
+                        i + 1u64
+                    }
+                    let txt: str = if body_start <= raw.len() { raw[body_start..raw.len()].clone() } else { "" }
+                    return LogEntry { level: lvl, text: txt }
+                }
+                break
+            }
+        }
+    }
+    LogEntry { level: "log", text: raw.clone() }
+}
+
+@overflow(wrap)
+priv fn splitmix64_nonzero(seed: u64) -> u64 {
+    let z: u64 = seed + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    let mixed: u64 = z ^ (z >> 31)
+    if mixed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { mixed }
+}
+
+priv fn is_js_error_name_prefix(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '$' || (i > 0u64 && b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn split_name_message(raw: str, fallback_name: str) -> (str, str) {
+    let sep_res: Result<u64, NotFound> = try raw.find(": ")
+    if sep_res is .Ok(pos) {
+        let cand: str = raw[0u64..pos].clone()
+        if is_js_error_name_prefix(cand) {
+            let msg: str = raw[(pos + 2u64)..raw.len()].clone()
+            return (cand, msg)
+        }
+    }
+    (fallback_name.clone(), raw.clone())
+}
+
+/// Classify any BloodJS `JsError` into structured `{ kind, name, message, formatted }` metadata.
+pub fn classify_js_error(e: JsError) -> SandboxErrorInfo {
+    match e {
+        .Syntax { line, col, msg } => SandboxErrorInfo {
+            kind: "syntax",
+            name: "SyntaxError",
+            message: "${msg} (${line}:${col})",
+            formatted: "SyntaxError (${line}:${col}): ${msg}",
+        },
+        .Compile { msg } => SandboxErrorInfo {
+            kind: "syntax",
+            name: "SyntaxError",
+            message: msg.clone(),
+            formatted: "CompileError: ${msg}",
+        },
+        .StepBudgetExceeded { limit } => SandboxErrorInfo {
+            kind: "step_limit",
+            name: "StepLimitError",
+            message: "exceeded ${limit} steps",
+            formatted: "StepBudgetExceeded: exceeded ${limit} steps",
+        },
+        .TimeoutExceeded { limit_ms } => SandboxErrorInfo {
+            kind: "timeout",
+            name: "TimeoutError",
+            message: "exceeded ${limit_ms}ms",
+            formatted: "TimeoutExceeded: exceeded ${limit_ms}ms",
+        },
+        .MemoryLimitExceeded { limit, requested } => SandboxErrorInfo {
+            kind: "memory",
+            name: "MemoryLimitError",
+            message: "requested ${requested} > limit ${limit}",
+            formatted: "MemoryLimitExceeded: requested ${requested} > limit ${limit}",
+        },
+        .StackOverflow { limit } => SandboxErrorInfo {
+            kind: "runtime",
+            name: "RangeError",
+            message: "Maximum call stack size exceeded (depth ${limit})",
+            formatted: "StackOverflow: exceeded depth ${limit}",
+        },
+        .TypeErr { msg } => {
+            let (_, clean_msg): (str, str) = split_name_message(msg, "TypeError")
+            SandboxErrorInfo {
+                kind: "runtime",
+                name: "TypeError",
+                message: clean_msg,
+                formatted: msg.clone(),
+            }
+        },
+        .BadBytecode { msg } => SandboxErrorInfo {
+            kind: "runtime",
+            name: "BadBytecodeError",
+            message: msg.clone(),
+            formatted: "BadBytecode: ${msg}",
+        },
+        .Runtime { msg } => {
+            let uncaught_prefix: str = "uncaught JS exception: "
+            if msg.starts_with(uncaught_prefix) {
+                let rem: str = msg[uncaught_prefix.len()..msg.len()].clone()
+                let (en, em): (str, str) = split_name_message(rem, "Error")
+                let kind: str = if en == "SyntaxError" { "syntax" } else { "runtime" }
+                SandboxErrorInfo {
+                    kind,
+                    name: en,
+                    message: em,
+                    formatted: "RuntimeError: ${msg}",
+                }
+            } else if msg.starts_with("SyntaxError: ") {
+                let em: str = msg[13u64..msg.len()].clone()
+                SandboxErrorInfo {
+                    kind: "syntax",
+                    name: "SyntaxError",
+                    message: em,
+                    formatted: msg.clone(),
+                }
+            } else {
+                SandboxErrorInfo {
+                    kind: "runtime",
+                    name: "RuntimeError",
+                    message: msg.clone(),
+                    formatted: "RuntimeError: ${msg}",
+                }
+            }
+        },
+        .JsThrow { .. } => SandboxErrorInfo {
+            kind: "runtime",
+            name: "Error",
+            message: "Uncaught JS exception",
+            formatted: "Uncaught JS exception",
+        },
+    }
+}
+
+/// Build the canonical `stalled` error descriptor when an async script awaits an unresolved promise with zero pending host calls.
+pub fn stalled_error_info() -> SandboxErrorInfo {
+    let msg: str = "Script stalled awaiting unresolved promise with no pending host calls"
+    SandboxErrorInfo {
+        kind: "stalled",
+        name: "StalledError",
+        message: msg.clone(),
+        formatted: "StalledError: ${msg}",
+    }
+}
+
+pub fn SandboxHost.make_namespace(mut h: SandboxHost, name: str) -> u32 fails { JsError } {
+    h.vm.charge_mem(64u64)?
+    let oid: u32 = h.vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    let ov: u64 = val_obj(oid)
+    h.vm.pinned_roots.push(ov)
+    let sid: u32 = h.vm.intern_checked(name)?
+    put_global(mut h.vm, sid, ov)?
+    oid
+}
+
+/// Return the existing namespace object ID if `name` is already a global object, or create a new namespace.
+pub fn SandboxHost.get_or_make_namespace(mut h: SandboxHost, name: str) -> u32 fails { JsError } {
+    let sid: u32 = h.vm.intern_checked(name)?
+    if h.vm.globals.get_cloned(sid) is .Some(ov) && is_obj(ov) {
+        return as_id(ov)
+    }
+    h.make_namespace(name)?
+}
+
+@inline(never)
+priv fn register_host_fn(mut h: SandboxHost, ns_oid: Option<u32>, name: str, fn_id: u32, is_sync: bool) fails { JsError } {
+    if !is_sync && is_sync_host_call_name(name) { fail js_type_err("reserved synchronous host function prefix") }
+    let nat_id: u32 = NAT_HOST_CUSTOM_BASE + fn_id
+    h.vm.set_host_fn_name(fn_id, if is_sync { sync_fn_tagged_name(name) } else { name.clone() })
+    let sid: u32 = h.vm.intern_checked(name)?
+    if ns_oid is .Some(oid) {
+        h.vm.obj_set_by_id_checked(oid, sid, val_native(nat_id))?
+    } else {
+        put_global(mut h.vm, sid, val_native(nat_id))?
+    }
+}
+
+pub fn SandboxHost.register_global_async_fn(mut h: SandboxHost, name: str, fn_id: u32) fails { JsError } {
+    register_host_fn(mut h, .None, name, fn_id, false)?
+}
+
+pub fn SandboxHost.register_ns_async_fn(mut h: SandboxHost, ns_oid: u32, prop: str, fn_id: u32) fails { JsError } {
+    register_host_fn(mut h, .Some(ns_oid), prop, fn_id, false)?
+}
+
+/// Register a flat global synchronous host function (tagged in `host_fn_names` so it survives BJSS snapshots).
+pub fn SandboxHost.register_global_sync_fn(mut h: SandboxHost, name: str, fn_id: u32) fails { JsError } {
+    register_host_fn(mut h, .None, name, fn_id, true)?
+}
+
+/// Register a namespaced synchronous host function (tagged in `host_fn_names` so it survives BJSS snapshots).
+pub fn SandboxHost.register_ns_sync_fn(mut h: SandboxHost, ns_oid: u32, prop: str, fn_id: u32) fails { JsError } {
+    register_host_fn(mut h, .Some(ns_oid), prop, fn_id, true)?
+}
+
+/// Register VM-native synchronous in-memory KV storage functions (`save(key, val)`, `load(key)`).
+pub fn SandboxHost.register_kv_storage(mut h: SandboxHost, save_name: str, load_name: str) fails { JsError } {
+    h.set_global(save_name, val_native(NAT_HOST_STORAGE_SAVE))?
+    h.set_global(load_name, val_native(NAT_HOST_STORAGE_LOAD))?
+}
+
+/// Install structured `console.{log, info, warn, error, debug}` preserving log levels across snapshots.
+pub fn SandboxHost.install_structured_console(mut h: SandboxHost) fails { JsError } {
+    let saved_steps: u64 = h.vm.steps_used
+    let _ = h.vm.eval_bytecode(js_code(JS_LEVELS)?)?
+    h.vm.steps_used = saved_steps
+}
+
+/// Seed the VM PRNG (`Math.random()`) deterministically (survives BJSS snapshots).
+pub fn SandboxHost.set_rng_seed(mut h: SandboxHost, seed: u64) {
+    h.vm.rng_state = splitmix64_nonzero(seed)
+}
+
+/// Pin `Date.now()` and `new Date()` to a deterministic timestamp in milliseconds (survives BJSS snapshots).
+pub fn SandboxHost.set_deterministic_now_ms(mut h: SandboxHost, now_ms: f64) fails { JsError } {
+    if time_clip(now_ms).is_nan() { fail js_type_err("deterministic time must be a number that Date can hold") }
+    h.vm.fixed_now_ms = now_ms
+}
+
+/// Configure deterministic clock (`now_ms`) and/or PRNG (`seed`) in a single call.
+pub fn SandboxHost.set_determinism(mut h: SandboxHost, now_ms: Option<f64>, seed: Option<u64>) fails { JsError } {
+    if seed is .Some(s) {
+        h.set_rng_seed(s)
+    }
+    if now_ms is .Some(ms) {
+        h.set_deterministic_now_ms(ms)?
+    }
+}
+
+/// Register an uncatchable `exit(val)` global that immediately terminates execution even inside `try/catch`.
+pub fn SandboxHost.register_exit_fn(mut h: SandboxHost, name: str) fails { JsError } {
+    let saved_steps: u64 = h.vm.steps_used
+    let save_sid: u32 = h.vm.intern_checked("__bjs_tmp_save__")?
+    let trap_sid: u32 = h.vm.intern_checked("__bjs_tmp_trap__")?
+    put_global(mut h.vm, save_sid, val_native(NAT_HOST_STORAGE_SAVE))?
+    put_global(mut h.vm, trap_sid, val_native(NAT_SANDBOX_EXIT_TRAP))?
+    let fn_res: Result<u64, JsError> = try h.vm.eval("__bjs_exit__.js", """
+        (function(__s, __t) {
+            return function(...args) {
+                const v = args.length > 0 ? args[0] : undefined;
+                __s("\\x01__bjs_exit_set__\\x02", true);
+                __s("\\x01__bjs_exit_val__\\x02", v);
+                __t();
+            };
+        })(__bjs_tmp_save__, __bjs_tmp_trap__);
+    """)
+    drop_global(mut h.vm, save_sid)
+    drop_global(mut h.vm, trap_sid)
+    h.vm.steps_used = saved_steps
+    let exit_fn_val: u64 = fn_res?
+    h.set_global(name, exit_fn_val)?
+}
+
+/// Return true if `e` was raised by our uncatchable `exit(val)` trap and an exit value is pending.
+pub fn SandboxHost.is_exit_error(h: SandboxHost, e: JsError) -> bool {
+    let JsError.Runtime { msg } = e else { return false }
+    if msg != "unknown native function id 999" { return false }
+    let sk: str = exit_set_key()
+    let .Some(sid) = h.vm.str_intern.get_cloned(sk) else { return false }
+    if h.vm.host_storage.get_cloned(sid) is .Some(v) {
+        v == VAL_TRUE
+    } else {
+        false
+    }
+}
+
+/// Remove an entry of the host's storage and return its value.
+priv fn take_stored(mut vm: Vm, key: u32) -> Option<u64> {
+    let v: Option<u64> = vm.host_storage.remove(key)
+    if v.is_some() { release_mem(mut vm, MAP_ENTRY_BYTES) }
+    v
+}
+
+/// Consume and return the value passed to `exit(val)` (preserving `VAL_UNDEFINED` vs `VAL_NULL`), if exited.
+pub fn SandboxHost.take_exit_value(mut h: SandboxHost) -> Option<u64> {
+    let sk: str = exit_set_key()
+    let .Some(set_sid) = h.vm.str_intern.get_cloned(sk) else { return .None }
+    let flag: Option<u64> = take_stored(mut h.vm, set_sid)
+    if !(flag is .Some(fv)) || fv != VAL_TRUE {
+        return .None
+    }
+    let vk: str = exit_val_key()
+    let .Some(val_sid) = h.vm.str_intern.get_cloned(vk) else { return .Some(VAL_UNDEFINED) }
+    .Some(take_stored(mut h.vm, val_sid) ?? VAL_UNDEFINED)
+}
+
+/// Take the lines of the console and parse every line into a structured `LogEntry`.
+pub fn SandboxHost.take_log_entries(mut h: SandboxHost) -> Vec<LogEntry> {
+    let raw: Vec<str> = h.vm.take_console()
+    let out: Vec<LogEntry> = Vec.with_capacity(raw.len())
+    for line in raw {
+        out.push(parse_console_line(line))
+    }
+    out
+}
+
+/// Non-draining view of structured `LogEntry` items currently buffered in `vm.console_out`.
+pub fn SandboxHost.log_entries(h: SandboxHost) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity(h.vm.console_out.len())
+    for line in h.vm.console_out {
+        out.push(parse_console_line(line))
+    }
+    out
+}
+
+/// Classify a rejected JS Promise reason or thrown JS value into structured `{ kind, name, message, formatted }`.
+pub fn SandboxHost.classify_thrown_value(h: SandboxHost, v: u64) -> SandboxErrorInfo { thrown_info(h.vm, v) }
+
+priv fn thrown_info(vm: Vm, v: u64) -> SandboxErrorInfo {
+    if vm_is_error_obj(vm, v) {
+        let (en, em) = vm_error_parts(vm, v)
+        let name: str = if en.is_empty() { "Error" } else { en }
+        let kind: str = if name == "SyntaxError" { "syntax" } else { "runtime" }
+        let formatted: str = if em.is_empty() { name.clone() } else { "${name}: ${em}" }
+        return SandboxErrorInfo { kind, name, message: em, formatted }
+    }
+    let msg: str = thrown_text(vm, v)
+    SandboxErrorInfo {
+        kind: "runtime",
+        name: "Error",
+        message: msg.clone(),
+        formatted: msg,
+    }
+}
+
+/// The most errors that `Vm.take_unhandled_rejections` returns.
+priv const MAX_REPORTED: u64 = 100u64
+/// Bytes of text after which `Vm.take_unhandled_rejections` lists no more errors: 100 of them may share one text
+/// that is as long as the memory limit allows.
+priv const MAX_UNHANDLED_TEXT: u64 = 1_000_000u64
+
+/// The errors of promises that were rejected and that nobody has handled, in that order. Call it after the promise
+/// jobs have run, on the engine of any host; while jobs still wait it returns nothing, as they may handle some. It
+/// returns the first 100 and forgets the others, so that each promise is reported at most once. A script that failed
+/// leaves none, and `SandboxHost.pump` already returns the error of the script itself.
+pub fn Vm.take_unhandled_rejections(mut vm: Vm) -> Vec<SandboxErrorInfo> {
+    let out: Vec<SandboxErrorInfo> = []
+    if !vm.microtasks.is_empty() { return out }
+    let bytes: u64 = 0u64
+    for pid in unhandled_pids(vm) {
+        if out.len() == MAX_REPORTED || bytes >= MAX_UNHANDLED_TEXT { break }
+        let info: SandboxErrorInfo = thrown_info(vm, vm.promises[pid.to_u64()].value)
+        bytes += info.formatted.len()
+        out.push(info)
+    }
+    release_mem(mut vm, vm.unhandled.index.len() * UNHANDLED_BYTES)
+    vm.unhandled.wipe()
+    out
+}
+
+/// Return true if any live pending Promise in the VM is backed by an unresolved host operation.
+pub fn SandboxHost.has_unresolved_host_promises(h: SandboxHost) -> bool {
+    for p in h.vm.promises {
+        if p.alive && p.state == PROMISE_PENDING && p.host_op_id > 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true if the root async script is suspended with no microtasks, no pending host calls, and no unresolved host promises.
+pub fn SandboxHost.is_stalled(h: SandboxHost) -> bool {
+    let pid: u32 = h.root_promise_id
+    if pid == NO_PID || pid.to_u64() >= h.vm.promises.len() { return false }
+    if h.vm.promises[pid.to_u64()].state != PROMISE_PENDING { return false }
+    h.vm.microtasks.is_empty() && h.vm.pending_host_calls.is_empty() && !h.has_unresolved_host_promises()
+}
+
+pub fn SandboxHost.set_global(mut h: SandboxHost, name: str, val: u64) fails { JsError } {
+    let sid: u32 = h.vm.intern_checked(name)?
+    put_global(mut h.vm, sid, val)?
+}
+
+pub fn SandboxHost.set_global_json(mut h: SandboxHost, name: str, json_str: str) fails { JsError } {
+    let v: u64 = h.from_json(json_str)?
+    h.set_global(name, v)?
+}
+
+pub fn SandboxHost.make_str(mut h: SandboxHost, s: str) -> u64 fails { JsError } {
+    val_str(h.vm.alloc_dyn_str(s.clone())?)
+}
+
+pub fn SandboxHost.make_error(mut h: SandboxHost, err_name: str, msg: str) -> u64 fails { JsError } {
+    vm_make_error(mut h.vm, err_name, msg)?
+}
+
+pub fn SandboxHost.val_to_str(h: SandboxHost, v: u64) -> str {
+    shown_text(h.vm, v)
+}
+
+priv fn shown_text(vm: Vm, v: u64) -> str { if is_big(v) { big_to_text(vm, v, 10u32) } else { vm.val_to_str(v) } }
+
+pub fn SandboxHost.from_json(mut h: SandboxHost, json_str: str) -> u64 fails { JsError } {
+    parse_json_str(mut h.vm, json_str) catch {
+        JsError.JsThrow { val } => fail h.vm.format_uncaught_throw(val),
+        e => fail e,
+    }
+}
+
+pub fn SandboxHost.to_json(mut h: SandboxHost, v: u64) -> str fails { JsError } {
+    let text: Option<str> = h.vm.json_text(v, VAL_UNDEFINED, VAL_UNDEFINED) catch {
+        // No script is running that could catch it
+        JsError.JsThrow { val } => fail js_runtime_err("uncaught JS exception: ${thrown_text(h.vm, val)}"),
+        e => fail e,
+    }
+    text ?? "null"
+}
+
+/// Convert a JS value to JSON, returning `.None` when the value is `undefined` (distinct from `null`).
+pub fn SandboxHost.to_json_opt(mut h: SandboxHost, v: u64) -> Option<str> fails { JsError } {
+    if v == VAL_UNDEFINED {
+        return .None
+    }
+    .Some(h.to_json(v)?)
+}
+
+/// The time limit of a script counts from its start.
+priv fn start_clock(mut vm: Vm) {
+    let ms: u64 = std.num.min(vm.deadline_ms, std.u64.MAX / 2_000_000u64)
+    vm.deadline_ns = if ms > 0u64 { std.perf.now_ns() + ms * 1_000_000u64 } else { 0u64 }
+}
+
+/// Run a script and the promise jobs that it queues. If that fails, for example at a limit, none of these jobs is
+/// left. Jobs that waited already, such as those of `resolve_call`, wait for `pump`.
+pub fn SandboxHost.eval_sync(mut h: SandboxHost, name: str, src: str) -> u64 fails { JsError } {
+    h.eval_sync_with(name, src, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+/// `eval_sync` for a host that brings a faster way to run scripts (bloodjs_native): `exec` has to run the frame on
+/// top until the call that ends at the depth it gets returns; see `Vm.exec_until_jit_event`.
+pub fn SandboxHost.eval_sync_with(mut h: SandboxHost, name: str, src: str, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u64 fails { JsError } {
+    start_clock(mut h.vm)
+    let earlier: Earlier = note_earlier(mut h.vm)
+    errdefer drop_later_jobs(mut h.vm, earlier)
+    run_source_with(mut h.vm, name, src, false, earlier, how, exec)?
+}
+
+/// Run only the script. Promise jobs stay queued until the embedder calls
+/// `pump`, so the host may run its own callbacks first. As with `eval_sync`,
+/// a failed script discards its new jobs but keeps earlier work.
+pub fn SandboxHost.eval_deferred(mut h: SandboxHost, name: str, src: str) -> u64 fails { JsError } {
+    h.eval_deferred_with(name, src, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+/// `eval_deferred` with compiled code for `src` from `Vm.code_cache(CODE_SCRIPT, [], src)`; it is used if it fits.
+pub fn SandboxHost.eval_deferred_cached(mut h: SandboxHost, name: str, src: str, cached: [u8]) -> u64 fails { JsError } {
+    h.eval_deferred_cached_with(name, src, cached, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+/// `eval_deferred` with `exec` as in `eval_sync_with`.
+pub fn SandboxHost.eval_deferred_with(mut h: SandboxHost, name: str, src: str, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u64 fails { JsError } {
+    h.eval_deferred_cached_with(name, src, [], how, exec)?
+}
+
+/// Both.
+pub fn SandboxHost.eval_deferred_cached_with(mut h: SandboxHost, name: str, src: str, cached: [u8], how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u64 fails { JsError } {
+    start_clock(mut h.vm)
+    let earlier: Earlier = note_earlier(mut h.vm)
+    errdefer drop_later_jobs(mut h.vm, earlier)
+    eval_source_with(mut h.vm, name, src, false, cached, how, exec)?
+}
+
+/// `eval_sync` for a script that can `await`; see `pump`.
+pub fn SandboxHost.start_async(mut h: SandboxHost, name: str, src: str) -> u32 fails { JsError } {
+    h.start_async_with(name, src, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+/// `start_async` with `exec` as in `eval_sync_with`.
+pub fn SandboxHost.start_async_with(mut h: SandboxHost, name: str, src: str, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u32 fails { JsError } {
+    let earlier: Earlier = note_earlier(mut h.vm)
+    errdefer drop_later_jobs(mut h.vm, earlier)
+    let pid: u32 = begin_async_with(mut h, name, src, how, exec)?
+    run_later_jobs_with(mut h.vm, earlier, how, exec)?
+    pid
+}
+
+/// `start_async` without the promise jobs that the script queued until it ended or waited.
+priv fn begin_async(mut h: SandboxHost, name: str, src: str) -> u32 fails { JsError } {
+    begin_async_with(mut h, name, src, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+priv fn begin_async_with(mut h: SandboxHost, name: str, src: str, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u32 fails { JsError } {
+    start_clock(mut h.vm)
+    let pv: u64 = eval_source_with(mut h.vm, name, src, true, [], how, exec)?
+    let pid: u32 = if is_promise(pv) { as_id(pv) } else { NO_PID }
+    h.root_promise_id = pid
+    h.vm.active_root_pid = pid
+    now_handled(mut h.vm, pid)
+    pid
+}
+
+pub fn SandboxHost.take_pending_calls(mut h: SandboxHost) -> Vec<PendingHostCall> {
+    std.mem.take(mut h.vm.pending_host_calls)
+}
+
+pub fn SandboxHost.resolve_call(mut h: SandboxHost, promise_id: u32, val: u64) fails { JsError } {
+    h.vm.promise_resolve_val(promise_id, val)?
+}
+
+pub fn SandboxHost.resolve_call_undefined(mut h: SandboxHost, promise_id: u32) fails { JsError } {
+    h.vm.promise_resolve_val(promise_id, VAL_UNDEFINED)?
+}
+
+pub fn SandboxHost.resolve_call_json(mut h: SandboxHost, promise_id: u32, json_str: str) fails { JsError } {
+    let v: u64 = h.from_json(json_str)?
+    h.vm.promise_resolve_val(promise_id, v)?
+}
+
+pub fn SandboxHost.reject_call(mut h: SandboxHost, promise_id: u32, msg: str) fails { JsError } {
+    h.reject_call_named(promise_id, "Error", msg)?
+}
+
+/// Reject a pending host call with an Error object preserving both `name` and `message`.
+pub fn SandboxHost.reject_call_named(mut h: SandboxHost, promise_id: u32, err_name: str, msg: str) fails { JsError } {
+    let name: str = if err_name.is_empty() { "Error" } else { err_name }
+    let ev: u64 = vm_make_error(mut h.vm, name, msg)?
+    h.vm.promise_reject_val(promise_id, ev)
+}
+
+/// Drain microtasks and check whether the root async script has settled.
+/// Returns `.Some(.Ok(val))` on fulfillment, `.Some(.Err(reason))` on rejection, or `.None` if still suspended.
+/// A limit ends all scripts whose jobs are left; they would use up the limits of the next script as well.
+pub fn SandboxHost.pump(mut h: SandboxHost) -> Option<Result<u64, u64>> fails { JsError } {
+    h.pump_with(0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+/// `pump` with `exec` as in `eval_sync_with`.
+pub fn SandboxHost.pump_with(mut h: SandboxHost, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> Option<Result<u64, u64>> fails { JsError } {
+    let ran: Result<(), JsError> = try {
+        if h.vm.deadline_ns > 0u64 && std.perf.now_ns() >= h.vm.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: h.vm.deadline_ms } }
+        if is_interrupted(h.vm) { fail js_runtime_err(h.vm.interrupt_msg) }
+        tidy(mut h.vm)
+        run_later_jobs_with(mut h.vm, NOTHING_EARLIER, how, exec)?
+    }
+    if ran is .Err(e) && is_limit(e) { drop_later_jobs(mut h.vm, NOTHING_EARLIER) }
+    ran?
+    let pid: u32 = h.root_promise_id
+    if pid == NO_PID || pid.to_u64() >= h.vm.promises.len() {
+        return .Some(.Ok(VAL_UNDEFINED))
+    }
+    let st: u8 = h.vm.promises[pid.to_u64()].state
+    if st == PROMISE_FULFILLED {
+        .Some(.Ok(h.vm.promises[pid.to_u64()].value))
+    } else if st == PROMISE_REJECTED {
+        .Some(.Err(h.vm.promises[pid.to_u64()].value))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive ES6+, Async/Promise, Sandbox & Parity Tests
+// ---------------------------------------------------------------------------
+
+test "P0: await primitive, Promise.resolve/reject, then/catch/finally, and concurrent Promise.all fan-out" {
+    let h: SandboxHost = SandboxHost.new_default()
+    let ns: u32 = h.make_namespace("tools")?
+    h.register_ns_async_fn(ns, "read", 1u32)?
+    h.register_ns_async_fn(ns, "stat", 2u32)?
+
+    // 1) `const x = await 7` MUST evaluate to 7 (never undefined!)
+    let _ = h.start_async("await_prim.js", """
+        const x = await 7;
+        const y = await Promise.resolve(35);
+        return x + y;
+    """)?
+    let r1: Option<Result<u64, u64>> = h.pump()?
+    assert r1 is .Some(.Ok(v1)) && val_to_f64(v1) == 42.0
+
+    // 2) Concurrent fan-out via Promise.all([tools.read(...), tools.stat(...)])
+    //    AND Promise.all(ids.map(async id => ...)) — all host calls queued BEFORE any resolve!
+    let _ = h.start_async("fanout.js", """
+        const ids = ["a", "b", "c"];
+        const [s, rows] = await Promise.all([
+            tools.stat("root"),
+            Promise.all(ids.map(async (id) => {
+                const body = await tools.read(id);
+                return id + ":" + body;
+            })),
+        ]);
+        return s + "|" + rows.join(",");
+    """)?
+    // First batch MUST contain 1 stat + 3 concurrent reads = 4 pending calls!
+    let batch: Vec<PendingHostCall> = h.take_pending_calls()
+    assert batch.len() == 4u64
+    for call in batch {
+        if call.fn_id == 2u32 {
+            let v: u64 = h.make_str("OK")?
+            h.resolve_call(call.promise_id, v)?
+        } else {
+            let arg0: str = if call.args.len() > 0 { h.val_to_str(call.args[0]) } else { "" }
+            let v: u64 = h.make_str("val_${arg0}")?
+            h.resolve_call(call.promise_id, v)?
+        }
+    }
+    let r2: Option<Result<u64, u64>> = h.pump()?
+    assert r2 is .Some(.Ok(v2)) && h.val_to_str(v2) == "OK|a:val_a,b:val_b,c:val_c"
+
+    // 3) Promise.catch / async try-catch on rejected host call
+    let _ = h.start_async("reject.js", """
+        const recovered = await tools.read("missing").catch((e) => "fallback:" + e.message);
+        let caught = "";
+        try {
+            await tools.read("boom");
+        } catch (e) {
+            caught = e.message;
+        }
+        return recovered + "|" + caught;
+    """)?
+    let b1: Vec<PendingHostCall> = h.take_pending_calls()
+    assert b1.len() == 1u64
+    h.reject_call(b1[0].promise_id, "ENOENT")?
+    let p_mid: Option<Result<u64, u64>> = h.pump()?
+    assert p_mid is .None
+    let b2: Vec<PendingHostCall> = h.take_pending_calls()
+    assert b2.len() == 1u64
+    h.reject_call(b2[0].promise_id, "EPERM")?
+    let r3: Option<Result<u64, u64>> = h.pump()?
+    assert r3 is .Some(.Ok(v3)) && h.val_to_str(v3) == "fallback:ENOENT|EPERM"
+}
+
+test "P0: null.x / undefined.x / null[0] throw catchable TypeError" {
+    let h: SandboxHost = SandboxHost.new_default()
+    let v: u64 = h.eval_sync("null_typeerr.js", """
+        let hits = 0;
+        try { const x = null; x.foo; } catch (e) { if (e instanceof TypeError && e.name === "TypeError") hits++; }
+        try { const u = undefined; u.bar; } catch (e) { if (e instanceof TypeError) hits++; }
+        try { const x = null; x[0]; } catch (e) { if (e instanceof TypeError) hits++; }
+        try { const x = null; x.foo = 1; } catch (e) { if (e instanceof TypeError) hits++; }
+        try { const x = null; x[0] = 1; } catch (e) { if (e instanceof TypeError) hits++; }
+        try { const x = null; x.foo(); } catch (e) { if (e instanceof TypeError) hits++; }
+        // Optional chaining must still return undefined without throwing!
+        const safe = null?.foo ?? undefined?.bar?.() ?? "ok";
+        hits + ":" + safe;
+    """)?
+    assert h.val_to_str(v) == "6:ok"
+}
+
+test "P1: destructuring, rest/spread, defaults, try/finally, class, regex, Set, Date, Array & String builtins" {
+    let h: SandboxHost = SandboxHost.new_default()
+    h.vm.set_wall_clock(1_700_000_000_000.0)
+    let v: u64 = h.eval_sync("es6_full.js", """
+        // Destructuring + rest + spread + defaults
+        const [first, second = 99, ...tail] = [10, undefined, 30, 40];
+        const { items, missing = "def", ...rest } = { items: [1, 2], a: 5, b: 6 };
+        const merged = { ...rest, c: 7 };
+        const jsonOmit = JSON.stringify({ ...merged, b: undefined });
+
+        // Param destructuring + default + rest
+        function fmt({ a, b = 2 }, ...extra) {
+            return a + b + extra.reduce((acc, x) => acc + x, 0);
+        }
+        const fmtRes = fmt({ a: 10 }, 3, 4, 5);
+
+        // Set + spread + for..of
+        const s = new Set([1, 2, 2, 3]);
+        s.add(4);
+        const uniq = [...s];
+        let setSum = 0;
+        for (const x of s) setSum += x;
+
+        // Object.entries + for..of destructuring + for..in + delete + in
+        const pairs = [];
+        for (const [k, val] of Object.entries(rest)) pairs.push(k + "=" + val);
+        const clone = { x: 1, y: 2 };
+        delete clone.x;
+        const hasCheck = ("x" in clone) + "," + ("y" in clone);
+
+        // try/catch/finally with return
+        let finRan = 0;
+        function withFinally() {
+            try { return 123; } finally { finRan++; }
+        }
+        const fRet = withFinally();
+
+        // Class + extends + super() + default subclass ctor + static + instanceof
+        class Animal {
+            constructor(name) { this.name = name; }
+            speak() { return this.name; }
+            static kind() { return "animal"; }
+        }
+        class Dog extends Animal {
+            constructor(name) { super(name); this.kind = "dog"; }
+            bark() { return this.speak() + "!"; }
+        }
+        class Puppy extends Dog {}
+        const d = new Dog("Rex");
+        const pup = new Puppy("Pip");
+        const m0 = new Map([[1, 2], [3, 4]]);
+        const mPairs = [...m0];
+
+        // Regex + String methods
+        const re = /fn\\s+(\\w+)\\(([^)]*)\\)/g;
+        const src = "fn add(a, b) fn sub(x)";
+        const matches = src.match(re);
+        const rep = "hello-world-2026".replace(/(\\w+)-(\\w+)/, "$$2_$$1");
+        const parts = "a,b,,c".split(",").filter(Boolean);
+
+        // Array methods
+        const arr = [3, 1, 4, 1, 5];
+        const sorted = [...arr].sort((a, b) => a - b);
+        const flat = [[1, 2], [3, [4]]].flat(2);
+        const found = arr.find((x) => x > 3);
+
+        // Logical assignment
+        let la = null;
+        la ??= 42;
+        la ||= 99;
+        la &&= 50;
+
+        // Date
+        const now = Date.now();
+        const iso = new Date(0).toISOString();
+
+        [
+            first, second, tail.length,
+            items.length, missing, jsonOmit,
+            fmtRes, uniq.length, setSum,
+            pairs.join(";"), hasCheck,
+            fRet, finRan,
+            d.bark(), Animal.kind(), d instanceof Dog, pup.bark(), m0.get(1), mPairs.length,
+            matches.length, rep, parts.join(""),
+            sorted.join(""), flat.join(""), found,
+            la, now >= 1700000000000 && now < 1700000060000, iso
+        ].join("|");
+    """)?
+    assert h.val_to_str(v) == "10|99|2|2|def|{\"a\":5,\"c\":7}|24|4|10|a=5;b=6|false,true|123|1|Rex!|animal|true|Pip!|2|2|2|world_hello-2026|abc|11345|1234|4|50|true|1970-01-01T00:00:00.000Z"
+}
+
+test "P2: wall-clock deadline_ms enforces TimeoutExceeded" {
+    let opts: SandboxOptions = SandboxOptions {
+        step_budget: 100_000_000u64,
+        memory_limit: 64u64 * 1024u64 * 1024u64,
+        deadline_ms: 20u64,
+        max_call_depth: DEFAULT_CALL_DEPTH,
+    }
+    let h: SandboxHost = SandboxHost.new(opts)
+    let res: Result<u64, JsError> = try h.eval_sync("spin.js", "let i = 0; while (true) { i++; }")
+    assert res is .Err(JsError.TimeoutExceeded { limit_ms: 20u64 })
+}

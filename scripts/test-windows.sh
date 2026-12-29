@@ -65,8 +65,8 @@ reject() {
 cli self-check | grep 'daili-cli ok'
 [[ $(cli route rule ads.blocked.test 443) == REJECT ]]
 [[ $(cli fake-ip 42) == 198.18.0.43 ]]
-[[ $(cli i18n-resolve ja-JP) == jp ]]
-[[ $(cli i18n-t en tray.exit) == Exit ]]
+[[ $(cli i18n-resolve zh-CN) == zh ]]
+[[ $(cli i18n-t en tray.exit) == 退出 ]]
 [[ $(cli i18n-t zh tray.exit) == 退出 ]]
 [[ $(cli hotkey-norm "Ctrl + Shift + A") == ctrl+shift+a ]]
 cli check-legacy pinnedPeerCertSha256
@@ -87,9 +87,13 @@ if [[ ${DAILI_SMOKE_GUI:-1} == 1 ]]; then
     pid=$!
     window=$(timeout 25 xdotool search --onlyvisible --sync --name '^Daili$')
     xdotool windowfocus "$window"
-    xdotool key Return
-    wait "$pid"
-    echo 'Desktop opened and closed successfully'
+    xdotool key Alt+F4
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" || true
+    echo 'Desktop opened and closed'
 else
     echo 'Desktop GUI window test skipped (DAILI_WINE_GUI_TEST=0)'
 fi

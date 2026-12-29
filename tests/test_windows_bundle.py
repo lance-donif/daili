@@ -28,7 +28,8 @@ bundle = load_bundle()
 class WhitelistTests(unittest.TestCase):
     def test_accepts_known_system_dlls(self):
         for name in (
-            "kernel32.dll", "user32.dll", "gdi32.dll", "d3d11.dll", "dxgi.dll",
+            "kernel32.dll", "user32.dll", "gdi32.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll",
+            "dwrite.dll", "dcomp.dll", "uiautomationcore.dll",
             "dwmapi.dll", "ole32.dll", "oleaut32.dll", "comctl32.dll", "uxtheme.dll",
             "shlwapi.dll", "winmm.dll", "imm32.dll", "version.dll", "ws2_32.dll",
             "bcrypt.dll", "secur32.dll", "crypt32.dll", "iphlpapi.dll", "ntdll.dll",
@@ -45,6 +46,15 @@ class WhitelistTests(unittest.TestCase):
             "vcruntime140.dll.exe", "mihomo.exe", "wintun.dll",
         ):
             self.assertFalse(bundle.is_allowed_dll(name), name)
+
+    def test_bundled_core_files_and_portable_flag_exposed(self):
+        self.assertIn("mihomo.exe", bundle.BUNDLED_CORE_FILES)
+        self.assertIn("wintun.dll", bundle.BUNDLED_CORE_FILES)
+        self.assertIn("xray.exe", bundle.BUNDLED_CORE_FILES)
+        src = BUNDLE_PATH.read_text(encoding="utf-8")
+        self.assertIn("--core-dir", src)
+        self.assertIn("--portable", src)
+        self.assertIn(".portable", src)
 
 
 class PeParserTests(unittest.TestCase):

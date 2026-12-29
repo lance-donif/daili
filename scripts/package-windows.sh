@@ -37,7 +37,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 export PATH="$sdk/bin:$sdk/blood:/usr/bin:/bin"
 export LD_LIBRARY_PATH="$sdk/lib"
 export BLOOD_HOME="$sdk/blood" BLOOD_CC="$sdk/bin/clang-16" BLOOD_CPU=generic
-export BLOOD_CACHE_DIR="$tmp/cache" BLOOD_CACHE_MAX_GB=2 BLOOD_VERSION=0.0.25
+export BLOOD_CACHE_DIR="$tmp/cache" BLOOD_CACHE_MAX_GB=2 BLOOD_VERSION=0.0.26
 export DAILI_MINGW="$sdk" DAILI_CLANG="$BLOOD_CC" DAILI_CRT="$tmp/ms-abi.o"
 # Child-only proxy cleanup: keep the build fully independent of ambient proxies.
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY FTP_PROXY http_proxy https_proxy all_proxy ftp_proxy || true

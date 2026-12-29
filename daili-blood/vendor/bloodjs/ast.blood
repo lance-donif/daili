@@ -1,0 +1,275 @@
+namespace bloodjs
+
+// Flat arena-indexed AST for zero-box allocation and instant teardown.
+
+pub const NO_NODE: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+    Ne
+    StrictEq
+    StrictNe
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    UShr
+    And
+    Or
+    Nullish
+    In
+    Instanceof
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg
+    Pos
+    Not
+    BitNot
+    Typeof
+    Void
+    Delete
+    Await
+    EnumKeys  // enumerable string keys, as visited by `for (k in obj)`
+    Yield
+    YieldStar
+    ToKey     // a property key as a string or symbol, for a pattern that uses it more than once
+    NonNull   // the value itself, or a TypeError for null and undefined (object destructuring)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    BitAndAssign
+    BitOrAssign
+    BitXorAssign
+    ShlAssign
+    ShrAssign
+    UShrAssign
+    AndAssign
+    OrAssign
+    NullishAssign
+    PowAssign
+    Define    // class field: creates an own property, without running inherited setters
+}
+
+@derive(Copy, Eq, Show)
+pub enum VarKind {
+    Let
+    Const
+    Var
+}
+
+pub struct ObjProp {
+    pub key: str
+    pub val: u32
+}
+
+pub enum Expr {
+    Num { val: f64 }
+    Int { val: i32 }
+    BigInt { digits: str }
+    Str { val: str }
+    Bool { val: bool }
+    Null
+    Undefined
+    This
+    NewTarget
+    ImportMeta
+    ImportCall { specifier: u32, options: u32 }
+    Ident { name: str }
+    Unary { op: UnaryOp, arg: u32 }
+    Update { is_inc: bool, is_prefix: bool, arg: u32 }
+    Binary { op: BinOp, left: u32, right: u32 }
+    Assign { op: AssignOp, left: u32, right: u32 }
+    Cond { cond: u32, cons: u32, alt: u32 }
+    Member { obj: u32, prop: str, optional: bool }
+    Index { obj: u32, idx: u32, optional: bool }
+    Call { callee: u32, args: Vec<u32> }
+    OptCall { callee: u32, args: Vec<u32> }
+    NewExpr { callee: u32, args: Vec<u32> }
+    ArrayLit { elems: Vec<u32> }
+    ObjectLit { props: Vec<ObjProp> }
+    FuncExpr { name: str, params: Vec<str>, body: u32, is_arrow_expr: bool, is_async: bool, is_gen: bool, has_rest: bool, binds_name: bool }
+    Template { parts: Vec<str>, exprs: Vec<u32> }
+    Regex { pattern: str, flags: str }
+    Spread { arg: u32 }
+    ComputedProp { key: u32, val: u32 }
+    Comma { left: u32, right: u32 }
+    IterList { arg: u32, mode: u64, count: u32 }   // what an array pattern reads from, by ITER_* mode; ends one with ITER_END
+    StmtExpr { body: u32, result: u32 }   // run the block `body`, then evaluate `result` in its scope
+    Held { reg: u8, of: u32 }   // the value of expression `of`, which is in a register: `compile_chain`
+}
+
+pub struct VarDeclItem {
+    pub name: str
+    pub init: u32   // NO_NODE if uninitialized
+}
+
+pub struct SwitchCase {
+    pub cond: u32   // NO_NODE for default
+    pub body: Vec<u32>
+}
+
+pub enum Stmt {
+    Empty
+    ExprStmt { expr: u32 }
+    Block { stmts: Vec<u32> }
+    VarDecl { kind: VarKind, items: Vec<VarDeclItem>, exported: bool }
+    FuncDecl { name: str, params: Vec<str>, body: u32, exported: bool, is_async: bool, is_gen: bool, has_rest: bool }
+    // A method without a value is the computed name of a field, which its initialiser reads from variable `key`
+    ClassDecl { name: str, super_name: str, ctor: u32, methods: Vec<ObjProp>, statics: Vec<ObjProp>, fields: Vec<u32>, static_init: Vec<u32>, exported: bool }
+    ExportDefault { expr: u32 }
+    Return { arg: u32 }
+    If { cond: u32, cons: u32, alt: u32 }
+    While { cond: u32, body: u32 }
+    DoWhile { body: u32, cond: u32 }
+    For { init_stmt: u32, cond: u32, update: u32, body: u32 }
+    ForOf { kind: VarKind, name: str, iter: u32, body: u32, is_await: bool }
+    Break
+    Continue
+    Jump { label: str, is_break: bool }   // `break label` / `continue label`
+    Labeled { label: str, body: u32 }
+    ExportList { bindings: Vec<(str, str)> }  // (local, exported); takes effect at the end of the module
+    Switch { disc: u32, cases: Vec<SwitchCase> }
+    Try { body: u32, catch_name: str, catch_body: u32, finally_body: u32 }
+    Throw { arg: u32 }
+}
+
+/// The `#names` a class declares. `brand` is what the names of their slots start with, up to the `#`.
+pub struct ClassPrivates {
+    pub brand: str
+    pub instance: bool   // some are not static
+    pub methods: bool    // ... and methods or accessors
+    pub statics: bool
+}
+
+pub struct ModuleRequest {
+    pub specifier: str
+    pub attributes: Vec<(str, str)>
+}
+
+pub const IMPORT_BINDING: u8 = 0u8
+pub const IMPORT_NAMESPACE: u8 = 1u8
+
+pub struct ImportEntry {
+    pub request_idx: u32
+    pub kind: u8
+    pub import_name: str
+    pub local_name: str
+}
+
+pub const EXPORT_LOCAL: u8 = 0u8
+pub const EXPORT_INDIRECT: u8 = 1u8
+pub const EXPORT_STAR: u8 = 2u8
+pub const EXPORT_STAR_AS: u8 = 3u8
+
+pub struct ExportEntry {
+    pub kind: u8
+    pub request_idx: u32
+    pub local_name: str
+    pub import_name: str
+    pub export_name: str
+}
+
+pub struct Ast {
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    /// Source line of each statement, 0 for those the parser made up
+    pub stmt_lines: Vec<u32>
+    pub root_stmts: Vec<u32>
+    /// First statement of a parameter preamble -> number of parameters before the first default
+    pub fn_lengths: Map<u32, u32>
+    /// Names that anonymous functions (by expression) and classes (by statement) take from where they stand -> index into `name_pool`
+    pub fn_names: Map<u32, u32>
+    /// Body of a function without a name -> what it was assigned to, such as `a.b`, for stack traces; only with `src`
+    pub fn_guesses: Map<u32, u32>
+    pub class_names: Map<u32, u32>
+    pub name_pool: Vec<str> = []
+    /// Classes that declare `#names` -> index into `class_private_list`
+    pub class_privates: Map<u32, u32>
+    pub class_private_list: Vec<ClassPrivates> = []
+    /// Constructor -> id of its first expression; the constructor itself comes last
+    pub ctor_first_expr: Map<u32, u32>
+    /// Function body with a parameter preamble -> number of statements in front of the body proper
+    pub param_stmts: Map<u32, u32>
+    /// Parenthesised optional chains: a `?.` inside does not cut short what follows the parentheses
+    pub closed_chains: Map<u32, u32>
+    /// Expressions the parser made for the slot name of `#x in o` or `get [k]() {}`; a script can write the same text
+    pub slot_names: Map<u32, u32>
+    pub tagged_templates: u32
+    pub is_es_module: bool = false
+    /// Not strict at the top level, for a host that asked for sloppy mode
+    pub sloppy: bool = false
+    /// The source, if the host wants stack positions and the text of functions; empty otherwise, and so are the next four
+    pub src: str = ""
+    pub expr_pos: Vec<u32> = []     // where expression i is, as `note_place` puts it; shorter than `exprs`
+    pub stmt_pos: Vec<u32> = []     // the same for statements
+    pub fn_spans: Map<u32, u64>     // body of a function -> (start << 32) | end of its text
+    pub class_spans: Map<u32, u64>  // the same by class statement
+    pub host_head: str = ""         // `function (a,b) {` of a function whose text is only its body
+    pub has_top_level_await: bool = false
+    pub module_requests: Vec<ModuleRequest> = []
+    pub module_imports: Vec<ImportEntry> = []
+    pub module_exports: Vec<ExportEntry> = []
+}
+
+pub fn Ast.new() -> Ast {
+    Ast {
+        exprs: Vec.with_capacity(128),
+        stmts: Vec.with_capacity(64),
+        stmt_lines: Vec.with_capacity(64),
+        root_stmts: Vec.with_capacity(32),
+        fn_lengths: Map.new(),
+        fn_names: Map.new(),
+        fn_guesses: Map.new(),
+        class_names: Map.new(),
+        class_privates: Map.new(),
+        ctor_first_expr: Map.new(),
+        param_stmts: Map.new(),
+        closed_chains: Map.new(),
+        slot_names: Map.new(),
+        fn_spans: Map.new(),
+        class_spans: Map.new(),
+        tagged_templates: 0u32,
+    }
+}
+
+pub fn Ast.add_expr(mut ast: Ast, move e: Expr) -> u32 {
+    let id: u32 = ast.exprs.len().to_u32()
+    ast.exprs.push(move e)
+    id
+}
+
+/// Note byte `at` of the source as the place of node `id`: the offset plus 1, as 0 means unknown.
+priv fn note_place(mut table: Vec<u32>, id: u32, at: u32) {
+    while table.len() <= id.to_u64() { table.push(0u32) }
+    table[id.to_u64()] = at + 1u32
+}
+
+priv fn node_place(table: Vec<u32>, id: u32) -> u32 { if id.to_u64() < table.len() { table[id.to_u64()] } else { 0u32 } }
+
+pub fn Ast.add_stmt(mut ast: Ast, move s: Stmt) -> u32 {
+    let id: u32 = ast.stmts.len().to_u32()
+    ast.stmts.push(move s)
+    ast.stmt_lines.push(0u32)
+    id
+}

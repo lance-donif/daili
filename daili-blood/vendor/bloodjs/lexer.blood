@@ -1,0 +1,1427 @@
+namespace bloodjs
+
+/// Token kinds for the BloodJS lexer.
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    Eof
+    Ident
+    Num
+    Int
+    BigInt       // 12n (strings[str_idx] = the digits, with their 0x, 0o or 0b)
+    Str
+    TplNoSub     // `hello`
+    TplHead      // `hello ${
+    TplMid       // } mid ${
+    TplTail      // } tail`
+    Regex        // /pattern/flags (strings[str_idx] = pattern, strings[str_idx+1] = flags)
+
+    // Keywords
+    KwLet
+    KwConst
+    KwVar
+    KwFunction
+    KwAsync
+    KwAwait
+    KwClass
+    KwExtends
+    KwStatic
+    KwReturn
+    KwIf
+    KwElse
+    KwFor
+    KwWhile
+    KwDo
+    KwBreak
+    KwContinue
+    KwSwitch
+    KwCase
+    KwDefault
+    KwExport
+    KwImport
+    KwFrom
+    KwNew
+    KwTypeof
+    KwVoid
+    KwDelete
+    KwIn
+    KwOf
+    KwInstanceof
+    KwTrue
+    KwFalse
+    KwNull
+    PrivName     // #name
+    KwThis
+    KwTry
+    KwCatch
+    KwFinally
+    KwThrow
+
+    // Punctuation
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Dot
+    DotDotDot    // ...
+    OptChain     // ?.
+    Colon
+    Question
+    Arrow        // =>
+
+    // Operators
+    Plus
+    Minus
+    Star
+    StarStar
+    StarStarEq
+    Slash
+    Percent
+    PlusPlus
+    MinusMinus
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    UShrEq
+    AmpAmpEq
+    PipePipeEq
+    NullishEq
+    EqEq
+    EqEqEq
+    BangEq
+    BangEqEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Bang
+    Tilde
+    Amp
+    AmpAmp
+    Pipe
+    PipePipe
+    Nullish      // ??
+    Caret
+    Shl
+    Shr
+    UShr
+}
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+    pub line: u32
+    pub col: u32
+    pub has_newline_before: bool
+    pub num_val: f64
+    pub int_val: i32
+    pub str_idx: u32
+    pub bad_escape: bool   // part of a template that only a tag may see
+    pub escaped: bool      // a name with a `\u` escape: strings[str_idx] is what it says
+}
+
+pub struct LexResult {
+    pub tokens: Vec<Token>
+    pub strings: Vec<str>
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+/// Byte length of the identifier character at `pos` outside ASCII, or 0 when there is none.
+@cold
+priv fn wide_ident_len(bytes: [u8], pos: u64, start: bool) -> u64 {
+    let (cp, len) = utf8_decode_at(bytes, pos)
+    if is_ident_cp(cp, start) { len } else { 0u64 }
+}
+
+/// The hexadecimal digits of the escape whose `u` is before `pos`, and the place behind it.
+priv fn escaped_cp(bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    let n: u64 = bytes.len()
+    let braces: bool = pos < n && bytes[pos] == '{'
+    let from: u64 = if braces { pos + 1u64 } else { pos }
+    let to: u64 = from
+    let cp: u64 = 0u64
+    while to < n && is_hex(bytes[to]) && (braces || to < from + 4u64) {
+        if cp <= 0x10FFFFu64 { cp = (cp << 4) | hex_val(bytes[to]) }
+        to += 1u64
+    }
+    if cp > 0x10FFFFu64 { return .None }
+    if !braces { return if to == from + 4u64 { .Some((cp.to_u32(), to)) } else { .None } }
+    if to > from && to < n && bytes[to] == '}' { .Some((cp.to_u32(), to + 1u64)) } else { .None }
+}
+
+/// The token of a name with an escape such as `\u0061`, which starts where `tok` does, and the place and column behind it.
+@cold
+priv fn lex_escaped_name(bytes: [u8], move tok: Token, mut strings: Vec<str>) -> (Token, u64, u64) fails { JsError } {
+    let line: u64 = tok.line.to_u64()
+    let (pos, col) = (tok.start.to_u64(), tok.col.to_u64())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    if bytes[pos] == '#' {
+        tok.kind = .PrivName
+        out.push_byte('#')
+        pos += 1u64
+        col += 1u64
+    }
+    let first: u64 = pos
+    while pos < bytes.len() {
+        let (cp, len) = utf8_decode_at(bytes, pos)
+        if cp == '\\' {
+            let escape: Option<(u32, u64)> = if pos + 1u64 < bytes.len() && bytes[pos + 1u64] == 'u' { escaped_cp(bytes, pos + 2u64) } else { .None }
+            let .Some((said, end)) = escape else { fail js_syntax_err(line, col, "invalid Unicode escape in an identifier") }
+            if !is_ident_cp(said, pos == first) { fail js_syntax_err(line, col, "invalid Unicode escape in an identifier") }
+            push_utf8_cp(mut out, said.to_u64())
+            col += end - pos
+            pos = end
+        } else if is_ident_cp(cp, pos == first) {
+            push_utf8_cp(mut out, cp.to_u64())
+            pos += len
+            col += 1u64
+        } else {
+            break
+        }
+    }
+    if pos == first { fail js_syntax_err(line, tok.col.to_u64(), "Invalid or unexpected token") }
+    if strings.len() >= MAX_LEX_STRINGS { fail js_syntax_err(line, tok.col.to_u64(), "string literal count limit exceeded") }
+    tok.len = (pos - tok.start.to_u64()).to_u32()
+    tok.escaped = true
+    tok.str_idx = strings.len().to_u32()
+    strings.push(out.to_str() ?? "")
+    (tok, pos, col)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_bin_digit(c: u8) -> bool {
+    c == '0' || c == '1'
+}
+
+priv fn is_oct_digit(c: u8) -> bool {
+    c >= '0' && c <= '7'
+}
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10
+    } else {
+        (c - 'A').to_u64() + 10
+    }
+}
+
+priv fn is_unicode_line_sep(bytes: [u8], pos: u64) -> bool {
+    pos + 2 < bytes.len()
+        && bytes[pos] == 0xE2u8
+        && bytes[pos + 1] == 0x80u8
+        && (bytes[pos + 2] == 0xA8u8 || bytes[pos + 2] == 0xA9u8)
+}
+
+priv fn horizontal_ws_len(bytes: [u8], pos: u64) -> u64 {
+    let c: u8 = bytes[pos]
+    if c == ' ' || c == '\t' || c == 0x0Bu8 || c == 0x0Cu8 {
+        return 1u64
+    }
+    if c < 0x80u8 { 0u64 } else { wide_ws_len(bytes, pos) }
+}
+
+/// Byte length of the space outside ASCII at `pos`, or 0 when there is none.
+@cold
+priv fn wide_ws_len(bytes: [u8], pos: u64) -> u64 {
+    let (cp, len) = utf8_decode_at(bytes, pos)
+    match cp {
+        0xA0 | 0x1680 | 0x202F | 0x205F | 0x3000 | 0xFEFF => len,
+        _ => if cp >= 0x2000u32 && cp <= 0x200Au32 { len } else { 0u64 },
+    }
+}
+
+priv fn keyword_kind(s: view str) -> TokKind {
+    match s {
+        "let" => .KwLet,
+        "const" => .KwConst,
+        "var" => .KwVar,
+        "function" => .KwFunction,
+        "async" => .KwAsync,
+        "await" => .KwAwait,
+        "class" => .KwClass,
+        "extends" => .KwExtends,
+        "static" => .KwStatic,
+        "return" => .KwReturn,
+        "if" => .KwIf,
+        "else" => .KwElse,
+        "for" => .KwFor,
+        "while" => .KwWhile,
+        "do" => .KwDo,
+        "break" => .KwBreak,
+        "continue" => .KwContinue,
+        "switch" => .KwSwitch,
+        "case" => .KwCase,
+        "default" => .KwDefault,
+        "export" => .KwExport,
+        "import" => .KwImport,
+        "from" => .KwFrom,
+        "new" => .KwNew,
+        "typeof" => .KwTypeof,
+        "void" => .KwVoid,
+        "delete" => .KwDelete,
+        "in" => .KwIn,
+        "of" => .KwOf,
+        "instanceof" => .KwInstanceof,
+        "true" => .KwTrue,
+        "false" => .KwFalse,
+        "null" => .KwNull,
+        "this" => .KwThis,
+        "try" => .KwTry,
+        "catch" => .KwCatch,
+        "finally" => .KwFinally,
+        "throw" => .KwThrow,
+        _ => .Ident,
+    }
+}
+
+priv fn make_tok(kind: TokKind, start: u64, len: u64, line: u64, col: u64, nl: bool) -> Token {
+    Token {
+        kind,
+        start: start.to_u32(),
+        len: len.to_u32(),
+        line: line.to_u32(),
+        col: col.to_u32(),
+        has_newline_before: nl,
+        num_val: 0.0,
+        int_val: 0i32,
+        str_idx: 0u32,
+        bad_escape: false,
+        escaped: false,
+    }
+}
+
+priv fn lex_escape_seq(bytes: [u8], pos0: u64, line0: u64, col0: u64, mut out: std.bytes.Bytes) -> (u64, u64, u64) fails { JsError } {
+    // pos0 points at '\\'
+    let n: u64 = bytes.len()
+    let pos: u64 = pos0 + 1
+    let line: u64 = line0
+    let col: u64 = col0 + 1
+    if pos >= n {
+        fail js_syntax_err(line, col, "unterminated escape sequence")
+    }
+    // Line continuation: \ followed by LF, CRLF, CR, U+2028, U+2029
+    if bytes[pos] == '\n' {
+        return (pos + 1, line + 1, 1u64)
+    }
+    if bytes[pos] == '\r' {
+        if pos + 1 < n && bytes[pos + 1] == '\n' {
+            return (pos + 2, line + 1, 1u64)
+        }
+        return (pos + 1, line + 1, 1u64)
+    }
+    if is_unicode_line_sep(bytes, pos) {
+        return (pos + 3, line + 1, 1u64)
+    }
+    let esc: u8 = bytes[pos]
+    pos += 1
+    col += 1
+    match esc {
+        'n' => out.push_byte('\n'),
+        'r' => out.push_byte('\r'),
+        't' => out.push_byte('\t'),
+        'b' => out.push_byte(8u8),
+        'f' => out.push_byte(12u8),
+        'v' => out.push_byte(11u8),
+        '\\' => out.push_byte('\\'),
+        '"' => out.push_byte('"'),
+        '\'' => out.push_byte('\''),
+        '`' => out.push_byte('`'),
+        '$' => out.push_byte('$'),
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => fail js_syntax_err(line, col, "a digit cannot be escaped in strict mode"),
+        '0' => {
+            if pos < n && is_digit(bytes[pos]) {
+                fail js_syntax_err(line, col, "octal escape sequences are not allowed in strict mode")
+            }
+            out.push_byte('\0')
+        },
+        'x' => {
+            if pos + 2 <= n && is_hex(bytes[pos]) && is_hex(bytes[pos + 1]) {
+                let v: u64 = (hex_val(bytes[pos]) << 4) | hex_val(bytes[pos + 1])
+                push_utf8_cp(mut out, v)
+                pos += 2
+                col += 2
+            } else {
+                fail js_syntax_err(line, col, "Invalid hexadecimal escape sequence")
+            }
+        },
+        'u' => {
+            if pos < n && bytes[pos] == '{' {
+                let upos: u64 = pos + 1
+                let cp: u64 = 0
+                let uok: bool = false
+                while upos < n && is_hex(bytes[upos]) {
+                    uok = true
+                    if cp <= 0x10FFFFu64 {
+                        cp = (cp << 4) | hex_val(bytes[upos])
+                    }
+                    upos += 1
+                }
+                if !uok || upos >= n || bytes[upos] != '}' || cp > 0x10FFFFu64 {
+                    fail js_syntax_err(line, col, "Undefined Unicode code-point")
+                }
+                push_js_cp(cp.to_u32(), mut out)
+                col += upos + 1 - pos
+                pos = upos + 1
+            } else if pos + 4 <= n && is_hex(bytes[pos]) && is_hex(bytes[pos + 1]) && is_hex(bytes[pos + 2]) && is_hex(bytes[pos + 3]) {
+                let cp: u64 = (hex_val(bytes[pos]) << 12)
+                    | (hex_val(bytes[pos + 1]) << 8)
+                    | (hex_val(bytes[pos + 2]) << 4)
+                    | hex_val(bytes[pos + 3])
+                pos += 4
+                col += 4
+                // Combine UTF-16 surrogate pair `\uD83D\uDE00` into a valid Unicode scalar value
+                if cp >= 0xD800u64 && cp <= 0xDBFFu64 && pos + 6 <= n && bytes[pos] == '\\' && bytes[pos + 1] == 'u'
+                    && is_hex(bytes[pos + 2]) && is_hex(bytes[pos + 3]) && is_hex(bytes[pos + 4]) && is_hex(bytes[pos + 5]) {
+                    let lo: u64 = (hex_val(bytes[pos + 2]) << 12)
+                        | (hex_val(bytes[pos + 3]) << 8)
+                        | (hex_val(bytes[pos + 4]) << 4)
+                        | hex_val(bytes[pos + 5])
+                    if lo >= 0xDC00u64 && lo <= 0xDFFFu64 {
+                        let combined: u64 = 0x10000u64 + ((cp - 0xD800u64) << 10) + (lo - 0xDC00u64)
+                        push_utf8_cp(mut out, combined)
+                        pos += 6
+                        col += 6
+                        return (pos, line, col)
+                    }
+                }
+                push_js_cp(cp.to_u32(), mut out)
+            } else {
+                fail js_syntax_err(line, col, "Invalid Unicode escape sequence")
+            }
+        },
+        _ => out.push_byte(esc),
+    }
+    (pos, line, col)
+}
+
+priv fn lex_string(bytes: [u8], pos0: u64, line0: u64, col0: u64, quote: u8) -> (str, u64, u64, u64) fails { JsError } {
+    let pos: u64 = pos0
+    let line: u64 = line0
+    let col: u64 = col0
+    let n: u64 = bytes.len()
+    let start_line: u64 = line
+    let start_col: u64 = col
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    pos += 1
+    col += 1
+    while pos < n {
+        let c: u8 = bytes[pos]
+        if c == quote {
+            pos += 1
+            col += 1
+            let s0: str = out.to_str() catch {
+                std.Malformed { .. } => fail js_syntax_err(start_line, start_col, "invalid UTF-8 in string")
+            }
+            let s: str = if str_has_js_escape(s0) { str_from_utf16_units(str_to_utf16_vec(s0)) } else { move s0 }
+            return (s, pos, line, col)
+        }
+        if c == '\n' || c == '\r' {
+            fail js_syntax_err(line, col, "Invalid or unexpected token")
+        }
+        if c == '\\' {
+            let (np, nl, nc) = lex_escape_seq(bytes, pos, line, col, mut out)?
+            pos = np
+            line = nl
+            col = nc
+        } else if c == 0xEFu8 && pos + 2u64 < n && bytes[pos + 1u64] == 0xB7u8 && bytes[pos + 2u64] == 0x90u8 {
+            push_js_cp(0xFDD0u32, mut out)
+            pos += 3u64
+            col += 1u64
+        } else {
+            out.push_byte(c)
+            pos += 1
+            col += 1
+        }
+    }
+    fail js_syntax_err(start_line, start_col, "Invalid or unexpected token")
+}
+
+priv fn lex_template_chunk(bytes: [u8], pos0: u64, line0: u64, col0: u64) -> (str, bool, u64, u64, u64, bool) fails { JsError } {
+    let invalid: bool = false
+    let pos: u64 = pos0
+    let line: u64 = line0
+    let col: u64 = col0
+    // Returns (chunk_str, has_expr_following, new_pos, new_line, new_col, has_invalid_escape)
+    let n: u64 = bytes.len()
+    let start_line: u64 = line
+    let start_col: u64 = col
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    while pos < n {
+        let c: u8 = bytes[pos]
+        if c == '`' {
+            pos += 1
+            col += 1
+            let s0: str = out.to_str() catch {
+                std.Malformed { .. } => fail js_syntax_err(start_line, start_col, "invalid UTF-8 in template")
+            }
+            let s: str = if str_has_js_escape(s0) { str_from_utf16_units(str_to_utf16_vec(s0)) } else { move s0 }
+            return (s, false, pos, line, col, invalid)
+        }
+        if c == '$' && pos + 1 < n && bytes[pos + 1] == '{' {
+            pos += 2
+            col += 2
+            let s0: str = out.to_str() catch {
+                std.Malformed { .. } => fail js_syntax_err(start_line, start_col, "invalid UTF-8 in template")
+            }
+            let s: str = if str_has_js_escape(s0) { str_from_utf16_units(str_to_utf16_vec(s0)) } else { move s0 }
+            return (s, true, pos, line, col, invalid)
+        }
+        if c == '\\' {
+            // Every invalid escape starts with a letter or digit after the backslash
+            let (np, nl, nc) = lex_escape_seq(bytes, pos, line, col, mut out) catch {
+                JsError.Syntax { .. } => {
+                    invalid = true
+                    (pos + 2u64, line, col + 2u64)
+                },
+                _ => ?,
+            }
+            pos = np
+            line = nl
+            col = nc
+        } else if c == '\r' {
+            // ES2015 template literal TV normalizes CRLF and CR to LF
+            out.push_byte('\n')
+            pos += if pos + 1 < n && bytes[pos + 1] == '\n' { 2u64 } else { 1u64 }
+            line += 1
+            col = 1
+        } else if is_unicode_line_sep(bytes, pos) {
+            out.push_byte(bytes[pos])
+            out.push_byte(bytes[pos + 1])
+            out.push_byte(bytes[pos + 2])
+            pos += 3
+            line += 1
+            col = 1
+        } else if c == 0xEFu8 && pos + 2u64 < n && bytes[pos + 1u64] == 0xB7u8 && bytes[pos + 2u64] == 0x90u8 {
+            push_js_cp(0xFDD0u32, mut out)
+            pos += 3u64
+            col += 1u64
+        } else {
+            out.push_byte(c)
+            pos += 1
+            if c == '\n' {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+        }
+    }
+    fail js_syntax_err(start_line, start_col, "Unterminated template literal")
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80u64 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u64 {
+        out.push_byte((0xC0u64 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    } else if cp < 0x10000u64 {
+        out.push_byte((0xE0u64 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    } else if cp <= 0x10FFFFu64 {
+        out.push_byte((0xF0u64 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 12) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    }
+}
+
+priv fn find_matching_open(tokens: [Token], close_idx: u64, open_k: TokKind, close_k: TokKind) -> Option<u64> {
+    let depth: u64 = 1u64
+    let i: u64 = close_idx
+    while i > 0u64 {
+        i -= 1u64
+        let k: TokKind = tokens[i].kind
+        if k == close_k {
+            depth += 1u64
+        } else if k == open_k {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Is the last token the operator `yield`, not a property of that name?
+priv fn is_yield(bytes: [u8], tokens: [Token]) -> bool {
+    let i: u64 = tokens.len() - 1u64
+    let at: u64 = tokens[i].start.to_u64()
+    tokens[i].len == 5u32 && bytes[at..at + 5u64] == b"yield" && (i == 0u64 || (tokens[i - 1u64].kind != .Dot && tokens[i - 1u64].kind != .OptChain))
+}
+
+priv fn can_start_regex(bytes: [u8], tokens: [Token]) -> bool {
+    if tokens.is_empty() { return true }
+    let last_idx: u64 = tokens.len() - 1
+    let prev: TokKind = tokens[last_idx].kind
+    match prev {
+        .Ident if is_yield(bytes, tokens) => true,
+        .Ident | .PrivName | .Num | .Int | .BigInt | .Str | .TplNoSub | .TplTail | .Regex
+        | .KwTrue | .KwFalse | .KwNull | .KwThis
+        | .KwFrom | .KwAsync | .KwStatic | .KwOf
+        | .RBracket | .PlusPlus | .MinusMinus => false,
+        .RParen => {
+            // `if (cond) /re/`, `while (cond) /re/`, `for (...) /re/` -> regex!
+            // `(a + b) / 2`, `f() / 2` -> division!
+            if find_matching_open(tokens, last_idx, .LParen, .RParen) is .Some(open_i) && open_i > 0u64 {
+                let before: TokKind = tokens[open_i - 1].kind
+                before == .KwIf || before == .KwWhile || before == .KwFor
+            } else {
+                false
+            }
+        },
+        .RBrace => {
+            // After a statement block `{ ... } /re/` -> regex; after an object literal `x = {} / 2` -> division.
+            let .Some(open_i) = find_matching_open(tokens, last_idx, .LBrace, .RBrace) else { return true }
+            if open_i == 0u64 { return true }
+            let before: TokKind = tokens[open_i - 1].kind
+            match before {
+                .Semi | .LBrace | .RBrace | .KwElse | .KwDo | .KwTry | .KwFinally | .Colon | .Arrow => true,
+                .Ident => {
+                    // `class C {} /re/` or `class C extends B {} /re/`
+                    open_i >= 2u64 && (tokens[open_i - 2].kind == .KwClass || tokens[open_i - 2].kind == .KwExtends)
+                },
+                .RParen => {
+                    // Check `if (...) {}`, `while (...) {}`, `for (...) {}`, `catch (...) {}`, `switch (...) {}`, `function f(...) {}`
+                    if find_matching_open(tokens, open_i - 1, .LParen, .RParen) is .Some(po) && po > 0u64 {
+                        let bk: TokKind = tokens[po - 1].kind
+                        if bk == .KwIf || bk == .KwWhile || bk == .KwFor || bk == .KwCatch || bk == .KwSwitch || bk == .KwFunction {
+                            return true
+                        }
+                        if bk == .Ident && po >= 2u64 && tokens[po - 2].kind == .KwFunction {
+                            return true
+                        }
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        _ => true,
+    }
+}
+
+priv fn lex_regex(bytes: [u8], pos0: u64, line0: u64, col0: u64) -> (str, str, u64, u64, u64) fails { JsError } {
+    let pos: u64 = pos0 + 1
+    let line: u64 = line0
+    let col: u64 = col0 + 1
+    let n: u64 = bytes.len()
+    let pat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let in_class: bool = false
+    let closed: bool = false
+    while pos < n {
+        let c: u8 = bytes[pos]
+        if c == '\n' || c == '\r' || is_unicode_line_sep(bytes, pos) {
+            fail js_syntax_err(line0, col0, "Invalid regular expression: missing /")
+        }
+        if c == '\\' {
+            if pos + 1 >= n || bytes[pos + 1] == '\n' || bytes[pos + 1] == '\r' || is_unicode_line_sep(bytes, pos + 1) {
+                fail js_syntax_err(line0, col0, "unterminated regex escape")
+            }
+            pat.push_byte(c)
+            pat.push_byte(bytes[pos + 1])
+            pos += 2
+            col += 2
+            continue
+        }
+        if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '/' && !in_class {
+            pos += 1
+            col += 1
+            closed = true
+            break
+        }
+        pat.push_byte(c)
+        pos += 1
+        col += 1
+    }
+    if !closed {
+        fail js_syntax_err(line0, col0, "Invalid regular expression: missing /")
+    }
+    let flags: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    while pos < n && is_ident_cont(bytes[pos]) {
+        flags.push_byte(bytes[pos])
+        pos += 1
+        col += 1
+    }
+    let pat_s: str = pat.to_str() catch {
+        std.Malformed { .. } => fail js_syntax_err(line0, col0, "invalid UTF-8 in regex")
+    }
+    let flg_s: str = flags.to_str() catch {
+        std.Malformed { .. } => fail js_syntax_err(line0, col0, "invalid UTF-8 in regex flags")
+    }
+    (pat_s, flg_s, pos, line, col)
+}
+
+/// Text of a BigInt literal without its separators.
+priv fn big_digits(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw { if c != '_' { out.push_byte(c) } }
+    out.to_str() ?? "0"
+}
+
+priv fn lex_radix_literal(
+    bytes: [u8],
+    tstart: u64,
+    pos0: u64,
+    tline: u64,
+    tcol: u64,
+    nl: bool,
+    base: u64,
+) -> (Token, u64, u64) fails { JsError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = pos0
+    let col: u64 = tcol + 2
+    if pos < n && bytes[pos] == '_' {
+        fail js_syntax_err(tline, tcol, "numeric separator cannot appear after radix prefix")
+    }
+    let v: u64 = 0u64
+    let overflow: bool = false
+    let digits: u64 = 0u64
+    let prev_sep: bool = false
+    let safe_limit: u64 = (0xFFFF_FFFF_FFFF_FFFFu64 - base) / base
+    while pos < n {
+        let ch: u8 = bytes[pos]
+        if ch == '_' {
+            if prev_sep {
+                fail js_syntax_err(tline, col, "Only one underscore is allowed as numeric separator")
+            }
+            prev_sep = true
+            pos += 1
+            col += 1
+            continue
+        }
+        let valid: bool = if base == 16u64 {
+            is_hex(ch)
+        } else if base == 8u64 {
+            is_oct_digit(ch)
+        } else {
+            is_bin_digit(ch)
+        }
+        if !valid { break }
+        prev_sep = false
+        let d: u64 = hex_val(ch)
+        digits += 1
+        if v > safe_limit { overflow = true }
+        if !overflow { v = v * base + d }
+        pos += 1
+        col += 1
+    }
+    if digits == 0u64 {
+        fail js_syntax_err(tline, tcol, "missing digits in radix numeric literal")
+    }
+    if prev_sep {
+        fail js_syntax_err(tline, col, "Numeric separators are not allowed at the end of numeric literals")
+    }
+    if pos < n && bytes[pos] == 'n' {
+        pos += 1u64
+        col += 1u64
+        if pos < n && is_ident_cont(bytes[pos]) {
+            fail js_syntax_err(tline, col, "invalid digit or identifier after numeric literal")
+        }
+        return (make_tok(.BigInt, tstart, pos - tstart, tline, tcol, nl), pos, col)
+    }
+    if pos < n && (is_ident_cont(bytes[pos])) {
+        fail js_syntax_err(tline, col, "invalid digit or identifier after numeric literal")
+    }
+    let tok: Token = make_tok(.Num, tstart, pos - tstart, tline, tcol, nl)
+    if !overflow && v <= 2_147_483_647u64 {
+        tok.kind = .Int
+        tok.int_val = v.to_i32()
+        tok.num_val = v.to_f64()
+    } else if !overflow {
+        tok.num_val = v.to_f64()
+    } else {
+        tok.num_val = radix_text_value(bytes[pos0..pos], base)
+    }
+    (tok, pos, col)
+}
+
+pub const MAX_SOURCE_BYTES: u64 = 67_108_864u64
+pub const MAX_LEX_TOKENS: u64 = 8_000_000u64
+pub const MAX_LEX_STRINGS: u64 = 2_000_000u64
+pub const MAX_TPL_DEPTH: u64 = 64u64
+pub const MAX_NUM_LIT_LEN: u64 = 1024u64
+
+priv struct LexWork {
+    tokens: Vec<Token>
+    strings: Vec<str>
+    tpl_depths: Vec<u64>
+}
+
+@inline(never)
+priv fn push_tok(mut tokens: Vec<Token>, kind: TokKind, start: u64, len: u64, line: u64, col: u64, nl: bool) {
+    tokens.push(make_tok(kind, start, len, line, col, nl))
+}
+
+@inline(never)
+priv fn lex_into(src: str, mut lx: LexWork) fails { JsError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let brace_depth: u64 = 0
+
+    let pos: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    let seen_nl: bool = false
+
+    // ES2023 Hashbang comment `#!/...` allowed only at byte 0
+    if n >= 2 && bytes[0] == '#' && bytes[1] == '!' {
+        pos = 2
+        col = 3
+        while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' && !is_unicode_line_sep(bytes, pos) {
+            pos += 1
+            col += 1
+        }
+    }
+
+    while pos < n {
+        if lx.tokens.len() >= MAX_LEX_TOKENS {
+            fail js_syntax_err(line, col, "token count limit exceeded")
+        }
+        let c: u8 = bytes[pos]
+
+        // Horizontal whitespace (ASCII + NBSP + BOM)
+        let ws_len: u64 = horizontal_ws_len(bytes, pos)
+        if ws_len > 0u64 {
+            pos += ws_len
+            col += 1
+            continue
+        }
+
+        // Line terminators: LF, CRLF, CR, U+2028, U+2029
+        if c == '\n' {
+            pos += 1
+            line += 1
+            col = 1
+            seen_nl = true
+            continue
+        }
+        if c == '\r' {
+            pos += if pos + 1 < n && bytes[pos + 1] == '\n' { 2u64 } else { 1u64 }
+            line += 1
+            col = 1
+            seen_nl = true
+            continue
+        }
+        if is_unicode_line_sep(bytes, pos) {
+            pos += 3
+            line += 1
+            col = 1
+            seen_nl = true
+            continue
+        }
+
+        // Comments
+        if c == '/' && pos + 1 < n {
+            let c1: u8 = bytes[pos + 1]
+            if c1 == '/' {
+                pos += 2
+                col += 2
+                while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' && !is_unicode_line_sep(bytes, pos) {
+                    pos += 1
+                    col += 1
+                }
+                continue
+            }
+            if c1 == '*' {
+                let sline: u64 = line
+                let scol: u64 = col
+                pos += 2
+                col += 2
+                let closed: bool = false
+                while pos + 1 < n {
+                    if bytes[pos] == '*' && bytes[pos + 1] == '/' {
+                        pos += 2
+                        col += 2
+                        closed = true
+                        break
+                    }
+                    if bytes[pos] == '\n' {
+                        line += 1
+                        col = 1
+                        seen_nl = true
+                        pos += 1
+                    } else if bytes[pos] == '\r' {
+                        line += 1
+                        col = 1
+                        seen_nl = true
+                        pos += if pos + 1 < n && bytes[pos + 1] == '\n' { 2u64 } else { 1u64 }
+                    } else if is_unicode_line_sep(bytes, pos) {
+                        line += 1
+                        col = 1
+                        seen_nl = true
+                        pos += 3
+                    } else {
+                        col += 1
+                        pos += 1
+                    }
+                }
+                if !closed {
+                    fail js_syntax_err(sline, scol, "unterminated block comment")
+                }
+                continue
+            }
+        }
+
+        let tstart: u64 = pos
+        let tline: u64 = line
+        let tcol: u64 = col
+        let nl: bool = seen_nl
+        seen_nl = false
+
+        // Identifiers and keywords
+        let named_at: u64 = if c == '#' && pos + 1u64 < n { pos + 1u64 } else { pos }
+        let first_len: u64 = if is_ident_start(bytes[named_at]) { 1u64 } else if bytes[named_at] >= 0x80u8 { wide_ident_len(bytes, named_at, true) } else { 0u64 }
+        if first_len > 0u64 {
+            if named_at > pos { col += 1 }
+            pos = named_at + first_len
+            col += 1
+            while pos < n {
+                let len: u64 = if is_ident_cont(bytes[pos]) { 1u64 } else if bytes[pos] >= 0x80u8 { wide_ident_len(bytes, pos, false) } else { 0u64 }
+                if len == 0u64 { break }
+                pos += len
+                col += 1
+            }
+            if pos < n && bytes[pos] == '\\' {
+                let (tok, npos, ncol) = lex_escaped_name(bytes, make_tok(.Ident, tstart, 0u64, tline, tcol, nl), mut lx.strings)?
+                lx.tokens.push(tok)
+                pos = npos
+                col = ncol
+                continue
+            }
+            let slice: view str = src[tstart..pos]
+            let kind: TokKind = if c == '#' { .PrivName } else { keyword_kind(slice) }
+            let tok: Token = make_tok(kind, tstart, pos - tstart, tline, tcol, nl)
+            lx.tokens.push(tok)
+            continue
+        }
+
+        // Numbers (binary 0b, octal 0o, hex 0x, integer, float, scientific, numeric separators)
+        if is_digit(c) || (c == '.' && pos + 1 < n && is_digit(bytes[pos + 1])) {
+            if c == '0' && pos + 1 < n {
+                let p1: u8 = bytes[pos + 1]
+                if p1 == 'x' || p1 == 'X' {
+                    let (tok, np, nc) = lex_radix_literal(bytes, tstart, pos + 2, tline, tcol, nl, 16u64)?
+                    if tok.kind == .BigInt {
+                        if lx.strings.len() >= MAX_LEX_STRINGS { fail js_syntax_err(tline, tcol, "string literal count limit exceeded") }
+                        tok.str_idx = lx.strings.len().to_u32()
+                        lx.strings.push(big_digits(bytes[tstart..np - 1u64]))
+                    }
+                    lx.tokens.push(tok)
+                    pos = np
+                    col = nc
+                    continue
+                }
+                if p1 == 'b' || p1 == 'B' {
+                    let (tok, np, nc) = lex_radix_literal(bytes, tstart, pos + 2, tline, tcol, nl, 2u64)?
+                    if tok.kind == .BigInt {
+                        if lx.strings.len() >= MAX_LEX_STRINGS { fail js_syntax_err(tline, tcol, "string literal count limit exceeded") }
+                        tok.str_idx = lx.strings.len().to_u32()
+                        lx.strings.push(big_digits(bytes[tstart..np - 1u64]))
+                    }
+                    lx.tokens.push(tok)
+                    pos = np
+                    col = nc
+                    continue
+                }
+                if p1 == 'o' || p1 == 'O' {
+                    let (tok, np, nc) = lex_radix_literal(bytes, tstart, pos + 2, tline, tcol, nl, 8u64)?
+                    if tok.kind == .BigInt {
+                        if lx.strings.len() >= MAX_LEX_STRINGS { fail js_syntax_err(tline, tcol, "string literal count limit exceeded") }
+                        tok.str_idx = lx.strings.len().to_u32()
+                        lx.strings.push(big_digits(bytes[tstart..np - 1u64]))
+                    }
+                    lx.tokens.push(tok)
+                    pos = np
+                    col = nc
+                    continue
+                }
+                if is_digit(p1) {
+                    fail js_syntax_err(tline, tcol, "legacy octal or leading-zero numeric literal not allowed")
+                }
+                if p1 == '_' {
+                    fail js_syntax_err(tline, tcol, "numeric separator cannot follow leading zero")
+                }
+            }
+
+            let is_float: bool = false
+            let int_acc: u64 = 0
+            let int_overflow: bool = false
+            let prev_sep: bool = false
+            let int_digits: u64 = 0
+            while pos < n && (is_digit(bytes[pos]) || bytes[pos] == '_') {
+                if bytes[pos] == '_' {
+                    if int_digits == 0 || prev_sep {
+                        fail js_syntax_err(tline, col, "invalid numeric separator")
+                    }
+                    prev_sep = true
+                } else {
+                    prev_sep = false
+                    int_digits += 1
+                    let d: u64 = (bytes[pos] - '0').to_u64()
+                    if !int_overflow {
+                        if int_acc <= 214_748_364u64 {
+                            let next_v: u64 = int_acc * 10 + d
+                            if next_v <= 2_147_483_647u64 {
+                                int_acc = next_v
+                            } else {
+                                int_overflow = true
+                            }
+                        } else {
+                            int_overflow = true
+                        }
+                    }
+                }
+                pos += 1
+                col += 1
+            }
+            if prev_sep {
+                fail js_syntax_err(tline, col, "Numeric separators are not allowed at the end of numeric literals")
+            }
+            if pos < n && bytes[pos] == '.' {
+                is_float = true
+                pos += 1
+                col += 1
+                if pos < n && bytes[pos] == '_' {
+                    fail js_syntax_err(tline, col, "numeric separator cannot immediately follow decimal point")
+                }
+                let fprev_sep: bool = false
+                while pos < n && (is_digit(bytes[pos]) || bytes[pos] == '_') {
+                    if bytes[pos] == '_' {
+                        if fprev_sep {
+                            fail js_syntax_err(tline, col, "Only one underscore is allowed as numeric separator")
+                        }
+                        fprev_sep = true
+                    } else {
+                        fprev_sep = false
+                    }
+                    pos += 1
+                    col += 1
+                }
+                if fprev_sep {
+                    fail js_syntax_err(tline, col, "Numeric separators are not allowed at the end of numeric literals")
+                }
+            }
+            if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+                is_float = true
+                pos += 1
+                col += 1
+                if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
+                    pos += 1
+                    col += 1
+                }
+                if pos < n && bytes[pos] == '_' {
+                    fail js_syntax_err(tline, col, "numeric separator cannot start exponent")
+                }
+                let exp_digits: u64 = 0
+                let eprev_sep: bool = false
+                while pos < n && (is_digit(bytes[pos]) || bytes[pos] == '_') {
+                    if bytes[pos] == '_' {
+                        if eprev_sep {
+                            fail js_syntax_err(tline, col, "Only one underscore is allowed as numeric separator")
+                        }
+                        eprev_sep = true
+                    } else {
+                        eprev_sep = false
+                        exp_digits += 1
+                    }
+                    pos += 1
+                    col += 1
+                }
+                if exp_digits == 0u64 {
+                    fail js_syntax_err(tline, col, "missing exponent digits in numeric literal")
+                }
+                if eprev_sep {
+                    fail js_syntax_err(tline, col, "Numeric separators are not allowed at the end of numeric literals")
+                }
+            }
+            let num_end: u64 = pos
+            if pos < n && bytes[pos] == 'n' {
+                if is_float {
+                    fail js_syntax_err(tline, col, "BigInt literal cannot have decimal point or exponent")
+                }
+                if lx.strings.len() >= MAX_LEX_STRINGS { fail js_syntax_err(tline, tcol, "string literal count limit exceeded") }
+                pos += 1u64
+                col += 1u64
+                if pos < n && is_ident_cont(bytes[pos]) {
+                    fail js_syntax_err(tline, col, "Invalid or unexpected token")
+                }
+                let tok: Token = make_tok(.BigInt, tstart, pos - tstart, tline, tcol, nl)
+                tok.str_idx = lx.strings.len().to_u32()
+                lx.strings.push(big_digits(bytes[tstart..num_end]))
+                lx.tokens.push(tok)
+                continue
+            }
+            if pos < n && is_ident_start(bytes[pos]) {
+                fail js_syntax_err(tline, col, "Invalid or unexpected token")
+            }
+            if !is_float && !int_overflow {
+                let tok: Token = make_tok(.Int, tstart, pos - tstart, tline, tcol, nl)
+                tok.int_val = int_acc.to_i32()
+                tok.num_val = int_acc.to_f64()
+                lx.tokens.push(tok)
+            } else {
+                if num_end - tstart > MAX_NUM_LIT_LEN {
+                    fail js_syntax_err(tline, tcol, "numeric literal too long")
+                }
+                let raw: view str = src[tstart..num_end]
+                let fv: f64 = if raw.contains("_") {
+                    let clean_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_end - tstart)
+                    for bi in tstart..num_end {
+                        if bytes[bi] != '_' {
+                            clean_b.push_byte(bytes[bi])
+                        }
+                    }
+                    let clean: str = clean_b.to_str() catch {
+                        std.Malformed { .. } => fail js_syntax_err(tline, tcol, "invalid number literal")
+                    }
+                    std.num.parse_f64(clean) catch {
+                        std.Malformed { .. } => fail js_syntax_err(tline, tcol, "invalid number literal")
+                    }
+                } else {
+                    std.num.parse_f64(raw) catch {
+                        std.Malformed { .. } => fail js_syntax_err(tline, tcol, "invalid number literal")
+                    }
+                }
+                let tok: Token = make_tok(.Num, tstart, pos - tstart, tline, tcol, nl)
+                tok.num_val = fv
+                lx.tokens.push(tok)
+            }
+            continue
+        }
+
+        // Strings
+        if c == '"' || c == '\'' {
+            if lx.strings.len() >= MAX_LEX_STRINGS {
+                fail js_syntax_err(tline, tcol, "string literal count limit exceeded")
+            }
+            let (s, npos, nline, ncol) = lex_string(bytes, pos, line, col, c)?
+            let sid: u32 = lx.strings.len().to_u32()
+            lx.strings.push(move s)
+            let tok: Token = make_tok(.Str, tstart, npos - tstart, tline, tcol, nl)
+            tok.str_idx = sid
+            lx.tokens.push(tok)
+            pos = npos
+            line = nline
+            col = ncol
+            continue
+        }
+
+        // Template literal start `
+        if c == '`' {
+            if lx.strings.len() >= MAX_LEX_STRINGS {
+                fail js_syntax_err(tline, tcol, "string literal count limit exceeded")
+            }
+            pos += 1
+            col += 1
+            let (s, has_expr, npos, nline, ncol, invalid) = lex_template_chunk(bytes, pos, line, col)?
+            let sid: u32 = lx.strings.len().to_u32()
+            lx.strings.push(move s)
+            let kind: TokKind = if has_expr { .TplHead } else { .TplNoSub }
+            if has_expr {
+                if lx.tpl_depths.len() >= MAX_TPL_DEPTH {
+                    fail js_syntax_err(tline, tcol, "template nesting depth exceeded")
+                }
+                lx.tpl_depths.push(brace_depth)
+                brace_depth += 1
+            }
+            let tok: Token = make_tok(kind, tstart, npos - tstart, tline, tcol, nl)
+            tok.str_idx = sid
+            tok.bad_escape = invalid
+            lx.tokens.push(tok)
+            pos = npos
+            line = nline
+            col = ncol
+            continue
+        }
+
+        // Closing brace: check if resuming a template literal
+        if c == '}' {
+            if lx.tpl_depths.len() > 0 && brace_depth == lx.tpl_depths[lx.tpl_depths.len() - 1] + 1 {
+                brace_depth -= 1
+                pos += 1
+                col += 1
+                let (s, has_expr, npos, nline, ncol, invalid) = lex_template_chunk(bytes, pos, line, col)?
+                let sid: u32 = lx.strings.len().to_u32()
+                lx.strings.push(move s)
+                let kind: TokKind = if has_expr {
+                    brace_depth += 1
+                    .TplMid
+                } else {
+                    lx.tpl_depths.truncate(lx.tpl_depths.len() - 1)
+                    .TplTail
+                }
+                let tok: Token = make_tok(kind, tstart, npos - tstart, tline, tcol, nl)
+                tok.str_idx = sid
+                tok.bad_escape = invalid
+                lx.tokens.push(tok)
+                pos = npos
+                line = nline
+                col = ncol
+                continue
+            }
+            if brace_depth > 0 { brace_depth -= 1 }
+            pos += 1
+            col += 1
+            push_tok(mut lx.tokens, .RBrace, tstart, 1, tline, tcol, nl)
+            continue
+        }
+
+        if c == '{' {
+            brace_depth += 1
+            pos += 1
+            col += 1
+            push_tok(mut lx.tokens, .LBrace, tstart, 1, tline, tcol, nl)
+            continue
+        }
+
+        // Contextual regex literal `/pattern/flags`
+        if c == '/' && can_start_regex(bytes, lx.tokens.view_of()) {
+            if lx.strings.len() + 2 > MAX_LEX_STRINGS {
+                fail js_syntax_err(tline, tcol, "string literal count limit exceeded")
+            }
+            let (pat, flg, npos, nline, ncol) = lex_regex(bytes, pos, line, col)?
+            let sid: u32 = lx.strings.len().to_u32()
+            lx.strings.push(move pat)
+            lx.strings.push(move flg)
+            let tok: Token = make_tok(.Regex, tstart, npos - tstart, tline, tcol, nl)
+            tok.str_idx = sid
+            lx.tokens.push(tok)
+            pos = npos
+            line = nline
+            col = ncol
+            continue
+        }
+
+        // Single & multi-character punctuation/operators
+        let c1: u8 = if pos + 1 < n { bytes[pos + 1] } else { 0u8 }
+        let c2: u8 = if pos + 2 < n { bytes[pos + 2] } else { 0u8 }
+        let c3: u8 = if pos + 3 < n { bytes[pos + 3] } else { 0u8 }
+
+        match c {
+            '(' => { pos += 1; col += 1; push_tok(mut lx.tokens, .LParen, tstart, 1, tline, tcol, nl) },
+            ')' => { pos += 1; col += 1; push_tok(mut lx.tokens, .RParen, tstart, 1, tline, tcol, nl) },
+            '[' => { pos += 1; col += 1; push_tok(mut lx.tokens, .LBracket, tstart, 1, tline, tcol, nl) },
+            ']' => { pos += 1; col += 1; push_tok(mut lx.tokens, .RBracket, tstart, 1, tline, tcol, nl) },
+            ';' => { pos += 1; col += 1; push_tok(mut lx.tokens, .Semi, tstart, 1, tline, tcol, nl) },
+            ',' => { pos += 1; col += 1; push_tok(mut lx.tokens, .Comma, tstart, 1, tline, tcol, nl) },
+            ':' => { pos += 1; col += 1; push_tok(mut lx.tokens, .Colon, tstart, 1, tline, tcol, nl) },
+            '~' => { pos += 1; col += 1; push_tok(mut lx.tokens, .Tilde, tstart, 1, tline, tcol, nl) },
+            '.' => {
+                if c1 == '.' && c2 == '.' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .DotDotDot, tstart, 3, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Dot, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '?' => {
+                if c1 == '?' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .NullishEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '?' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .Nullish, tstart, 2, tline, tcol, nl)
+                } else if c1 == '.' && !is_digit(c2) {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .OptChain, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Question, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '+' => {
+                if c1 == '+' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .PlusPlus, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .PlusEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Plus, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '-' => {
+                if c1 == '-' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .MinusMinus, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .MinusEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Minus, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '*' => {
+                if c1 == '*' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .StarStarEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '*' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .StarStar, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .StarEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Star, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '/' => {
+                if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .SlashEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Slash, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '%' => {
+                if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .PercentEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Percent, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '=' => {
+                if c1 == '=' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .EqEqEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .EqEq, tstart, 2, tline, tcol, nl)
+                } else if c1 == '>' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .Arrow, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Eq, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '!' => {
+                if c1 == '=' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .BangEqEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .BangEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Bang, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '<' => {
+                if c1 == '<' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .ShlEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '<' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .Shl, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .LtEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Lt, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '>' => {
+                if c1 == '>' && c2 == '>' && c3 == '=' {
+                    pos += 4; col += 4; push_tok(mut lx.tokens, .UShrEq, tstart, 4, tline, tcol, nl)
+                } else if c1 == '>' && c2 == '>' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .UShr, tstart, 3, tline, tcol, nl)
+                } else if c1 == '>' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .ShrEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '>' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .Shr, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .GtEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Gt, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '&' => {
+                if c1 == '&' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .AmpAmpEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '&' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .AmpAmp, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .AmpEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Amp, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '|' => {
+                if c1 == '|' && c2 == '=' {
+                    pos += 3; col += 3; push_tok(mut lx.tokens, .PipePipeEq, tstart, 3, tline, tcol, nl)
+                } else if c1 == '|' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .PipePipe, tstart, 2, tline, tcol, nl)
+                } else if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .PipeEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Pipe, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '^' => {
+                if c1 == '=' {
+                    pos += 2; col += 2; push_tok(mut lx.tokens, .CaretEq, tstart, 2, tline, tcol, nl)
+                } else {
+                    pos += 1; col += 1; push_tok(mut lx.tokens, .Caret, tstart, 1, tline, tcol, nl)
+                }
+            },
+            '\\' | '#' => {
+                let (tok, npos, ncol) = lex_escaped_name(bytes, make_tok(.Ident, tstart, 0u64, tline, tcol, nl), mut lx.strings)?
+                lx.tokens.push(tok)
+                pos = npos
+                col = ncol
+            },
+            _ => fail js_syntax_err(tline, tcol, "Invalid or unexpected token"),
+        }
+    }
+
+    push_tok(mut lx.tokens, .Eof, n, 0, line, col, seen_nl)
+}
+
+/// Lex a JavaScript/ESM source string into a flat token stream.
+pub fn lex(src: str) -> LexResult fails { JsError } {
+    let n: u64 = src.len()
+    if n > MAX_SOURCE_BYTES {
+        fail js_syntax_err(1, 1, "source size exceeds limit")
+    }
+    // Room for all tokens of usual code: a list that grows leaves blocks behind that some allocators keep, for every load
+    let init_cap: u64 = std.num.min(n / 3 + 16, 1_000_000u64)
+    let lx: LexWork = LexWork {
+        tokens: Vec.with_capacity(init_cap),
+        strings: Vec.with_capacity(32),
+        tpl_depths: [],
+    }
+    lex_into(src, mut lx)?
+    let LexWork { tokens, strings, .. } = move lx
+    LexResult { tokens, strings }
+}
+
+priv fn tok_text(src: str, tok: Token) -> view str {
+    let s: u64 = tok.start.to_u64()
+    let e: u64 = s + tok.len.to_u64()
+    src[s..e]
+}
+
+test "lex basic js and template literal" {
+    let src: str = "export const x = `e_$${i + 1}`; // comment\nlet y = 3.5 >>> 1"
+    let r: LexResult = lex(src)?
+    assert r.tokens[0].kind == .KwExport
+    assert r.tokens[1].kind == .KwConst
+    assert tok_text(src, r.tokens[2]) == "x"
+    assert r.tokens[4].kind == .TplHead
+    assert r.strings[r.tokens[4].str_idx.to_u64()] == "e_"
+    assert r.tokens[8].kind == .TplTail
+}

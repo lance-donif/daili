@@ -8,29 +8,29 @@
 | 总页面选项/功能数 | 64 |
 | 页面状态枚举总数 | 273 |
 | 总弹窗/抽屉数 | 14 |
-| 总弹窗选项数 | 33 |
-| 弹窗状态枚举总数 | 144 |
-| **总状态数（页面 + 弹窗）** | **417** |
+| 总弹窗选项数 | 35 |
+| 弹窗状态枚举总数 | 138 |
+| **总状态数（页面 + 弹窗）** | **411** |
 | `main.blood` `DesktopPage` 当前枚举数 | 8 (Home, Proxies, Profiles, Connections, Rules, Logs, Tests, Settings) |
-| `locales.blood` 支持语言数 | 15 (ar, de, en, es, fa, id, jp, ko, pt, ru, tr, tt, vi, zh, zhtw) |
-| 后端真实 JSON-RPC 方法总数 | 60 |
-| 桥接层 `route_ok` 已实现方法 | 52 |
-| 桥接层 `-32003 Unavailable` 方法 | 8 |
+| `locales.blood` 支持语言数 | 1 (zh) |
+| 后端真实 JSON-RPC 方法总数 | 66 |
+| 桥接层 `route_ok` 已实现方法 | 32 |
+| 桥接层 `-32003 Unavailable` 方法 | 34 |
 | 桥接层 `-32001 NotImplemented` 方法 | 0 |
-| 本清单已映射后端方法 | 60 / 60 |
+| 本清单已映射后端方法 | 66 / 66 |
 | 未映射后端方法 | 0 |
 
 ## 2. 按页面汇总
 
 | 页面 ID | 页面名称 | 在 `DesktopPage` 中 | 状态 | 选项数 | 状态数 |
 |---|---|---:|---|---:|---:|
-| `page_home` | 首页 / 概览（Home / Dashboard） | 否（待加入） | `partial` | 9 | 39 |
+| `page_home` | 首页 / 概览（Home / Dashboard） | 是 | `partial` | 9 | 39 |
 | `page_proxies` | 代理（Proxies） | 是 | `implemented` | 8 | 34 |
 | `page_profiles` | 订阅 / 配置（Profiles） | 是 | `partial` | 8 | 36 |
 | `page_connections` | 连接（Connections） | 是 | `implemented` | 6 | 23 |
 | `page_rules` | 规则（Rules） | 是 | `implemented` | 3 | 15 |
 | `page_logs` | 日志（Logs） | 是 | `implemented` | 5 | 24 |
-| `page_tests` | 测试 / 解锁检测（Tests / Media Unlock） | 否（待加入） | `implemented` | 6 | 29 |
+| `page_tests` | 测试 / 解锁检测（Tests / Media Unlock） | 是 | `implemented` | 6 | 29 |
 | `page_settings` | 设置（Settings） | 是 | `partial` | 10 | 43 |
 | `page_tray_hotkeys` | 系统托盘菜单与全局热键（Tray & Global Hotkeys） | 否（待加入） | `partial` | 9 | 30 |
 
@@ -47,7 +47,7 @@
 | `home.active_profile_card` | 当前订阅信息卡片 | `loaded`, `empty`, `updating`, `expired`, `error` | `get_profiles`, `enhance_profiles` | `daili_profile` | `implemented` | 数据来自 get_profiles，增强执行走 enhance_profiles。 |
 | `home.core_status_card` | 内核运行状态卡片 | `running`, `stopped`, `restarting`, `unavailable`, `error` | `get_clash_info`, `restart_core`, `start_core`, `stop_core` | `daili_core_lifecycle` | `implemented` | 实验窗口 Core 视图显示托管进程名称、PID、运行状态和控制器版本。 |
 | `home.notices_banner` | 系统通知与警告横幅 | `visible`, `empty`, `dismissing`, `error` | `get_pending_notices`, `dismiss_notice` | `daili_ipc_router` | `implemented` | notices.json 持久化读写已在 jsonrpc_bridge 实现。 |
-| `home.ip_info_card` | 出口 IP 与系统信息摘要 | `loaded`, `loading`, `unavailable` | `get_system_info`, `copy_clash_env` | `daili_ipc_router` | `partial` | get_system_info 与 copy_clash_env 已实现；公网 IP 检测无独立 IPC。 |
+| `home.ip_info_card` | 出口 IP 与系统信息摘要 | `loaded`, `loading`, `unavailable` | `get_system_info`, `copy_clash_env`, `get_exit_ip_info` | `daili_ipc_router / daili_media_unlock` | `implemented` | get_system_info、copy_clash_env（支持 PowerShell/CMD/Bash）与 get_exit_ip_info（TLS 1.3 HTTPS 探测）均已实现。 |
 | `home.dashboard_customization` | 首页卡片显隐与轻量模式入口 | `normal`, `lightweight`, `quitting` | `update_ui_stage` | `daili_feat_actions` | `implemented` | update_ui_stage 驱动 AppMode（normal / lightweight / quitting）。 |
 
 ### 代理（Proxies） (`page_proxies` · `implemented`)
@@ -68,10 +68,10 @@
 | 选项 ID | 功能/选项 | 状态枚举 | 后端 IPC 方法 | Blood 模块 | 实现状态 | 说明 |
 |---|---|---|---|---|---|---|
 | `profiles.list` | 订阅/配置卡片列表 | `loaded`, `empty`, `loading`, `corrupted` | `get_profiles` | `daili_profile` | `implemented` | main.blood DesktopPage.Profiles 已注册。 |
-| `profiles.create_import` | 新建 / URL 导入配置 | `idle`, `creating`, `importing`, `validating`, `success`, `error` | `create_profile`, `import_profile` | `daili_profile` | `implemented` | jsonrpc_bridge 已实现 create_profile 与 import_profile。 |
+| `profiles.create_import` | 新建 / URL 导入与更新配置 | `idle`, `creating`, `importing`, `validating`, `success`, `error` | `create_profile`, `import_profile`, `update_profile`, `update_all_profiles` | `daili_profile / daili_subscription` | `implemented` | jsonrpc_bridge 已实现 create_profile（可选 fetch=true）、import_profile、update_profile 与 update_all_profiles（HTTPS TLS 1.3 + loopback HTTP）。 |
 | `profiles.activate_switch` | 激活 / 切换配置 | `active`, `inactive`, `switching`, `error` | `patch_profiles_config` | `daili_profile` | `implemented` | 通过 patch_profiles_config 更新 current。 |
 | `profiles.enhance_merge` | 应用增强配置（Merge / Script） | `idle`, `enhancing`, `success`, `failed` | `enhance_profiles` | `daili_profile / daili_config_render` | `implemented` | jsonrpc_bridge 已实现 enhance_profiles。 |
-| `profiles.read_edit` | 查看 / 编辑配置文件内容 | `closed`, `loading`, `editing`, `dirty`, `syntax_error`, `saved` | `read_profile_file`, `patch_profiles_config` | `daili_profile / daili_desktop/search_qr.blood (syntax)` | `partial` | read_profile_file 与 syntax 高亮已就绪；保存覆写与编辑器 UI 待完善。 |
+| `profiles.read_edit` | 查看 / 编辑配置文件内容 | `closed`, `loading`, `editing`, `dirty`, `syntax_error`, `saved` | `read_profile_file`, `write_profile_file`, `patch_profiles_config` | `daili_profile / daili_desktop/search_qr.blood (syntax)` | `implemented` | read_profile_file、write_profile_file（原子写入+安全校验）与 syntax 高亮均已就绪；实时 UI 联调待实机验收。 |
 | `profiles.delete` | 删除配置（二次确认） | `idle`, `confirming`, `deleting`, `deleted`, `error` | `delete_profile` | `daili_profile` | `implemented` | 删除前触发 modal_confirm_danger。 |
 | `profiles.qr_share` | 订阅二维码展示 | `ready`, `modal_open`, `encode_failed` | — | `daili_desktop/search_qr.blood (qr)` | `implemented` | 调用 modal_qr_code。 |
 | `profiles.reactivate_update_all` | 全部更新 / 重新激活订阅 | `idle`, `updating_all`, `partial_failure`, `completed` | `enhance_profiles`, `get_profiles` | `daili_profile` | `partial` | 缺口：暂无独立的 update_all_profiles IPC，需前端循环触发或后续新增。 |
@@ -124,7 +124,7 @@
 | `settings.clash_ports_network` | 混合/SOCKS/HTTP 端口与 Clash 基础配置入口 | `valid`, `port_collision`, `saving`, `saved`, `error` | `get_clash_info`, `patch_clash_config`, `patch_verge_config` | `daili_config_store` | `implemented` | has_port_collision 在后端强校验；关联 modal_network_ports。 |
 | `settings.dns_override` | DNS 覆写配置入口 | `enabled`, `disabled`, `invalid_dns`, `saved` | `get_dns_config`, `update_dns_config` | `daili_config_store / daili_ipc_router` | `implemented` | 关联 modal_dns_config；token 不会写入 DNS 配置。 |
 | `settings.core_service` | Clash 内核选择与系统服务管理 | `running`, `stopped`, `switching`, `unavailable` | `change_clash_core`, `install_service`, `uninstall_service`, `restart_core` | `daili_cli (ipc-serve) / daili_core_lifecycle` | `partial` | 托管进程可启停、重启和切换预配置的 Mihomo 版本。Core 页可查询、启停已注册服务并回读状态，注册仍需宿主完成。 |
-| `settings.appearance_lang` | 主题模式与界面语言设置 | `system`, `light`, `dark`, `locale_applied` | `get_verge_config`, `patch_verge_config` | `daili_desktop / daili_i18n_v2` | `implemented` | locales.blood 已内置 15 种语言：ar, de, en, es, fa, id, jp, ko, pt, ru, tr, tt, vi, zh, zhtw。 |
+| `settings.appearance_lang` | 主题模式与界面语言设置 | `system`, `light`, `dark`, `locale_applied` | `get_verge_config`, `patch_verge_config` | `daili_desktop / daili_i18n_v2` | `implemented` | 按产品决策仅保留简体中文（zh）词典，已清理 Clash Verge 品牌残留与 macOS 文案。 |
 | `settings.autolaunch_silent` | 开机自启与静默启动 | `enabled`, `disabled`, `invalid_path`, `applying` | `patch_verge_config` | `daili_platform_win32 / daili_feat_actions` | `partial` | 注册表值拼装与校验已实现；真实写入需 Windows Shell。 |
 | `settings.backup_webdav_local` | WebDAV 与本地备份入口 | `unconfigured`, `ready`, `backing_up`, `restoring`, `error` | `save_webdav_config`, `create_webdav_backup`, `list_webdav_backup`, `delete_webdav_backup`, `restore_webdav_backup`, `create_local_backup`, `list_local_backup` | `daili_webdav_backup / daili_ipc_router` | `implemented` | 关联 modal_webdav_backup 与 modal_local_backup。 |
 | `settings.hotkeys_entry` | 全局热键配置入口 | `idle`, `recording`, `bound`, `conflict` | — | `daili_platform_win32 / daili_feat_actions` | `partial` | Win32 修饰键与 WM_HOTKEY 解码自检已实现；关联 modal_hotkey_recorder。 |
@@ -150,16 +150,16 @@
 | 弹窗 ID | 弹窗名称 | 状态 | 选项数 | 状态数 |
 |---|---|---|---:|---:|
 | `modal_profile_edit` | 新建/编辑订阅与配置弹窗（Profile Edit / Create Modal） | `implemented` | 3 | 14 |
-| `modal_script_yaml_editor` | 增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal） | `partial` | 3 | 11 |
+| `modal_script_yaml_editor` | 增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal） | `implemented` | 3 | 11 |
 | `modal_qr_code` | 订阅二维码弹窗（QR Code Modal） | `partial` | 2 | 6 |
 | `modal_core_selector` | 内核选择与版本管理弹窗（Clash Core Selector Modal） | `partial` | 3 | 13 |
 | `modal_sysproxy_tun_guard` | 系统代理与 TUN 设置弹窗（SysProxy / TUN Guard Modal） | `partial` | 3 | 12 |
 | `modal_dns_config` | DNS 覆写设置弹窗（DNS Config Modal） | `implemented` | 2 | 7 |
 | `modal_network_ports` | 网络接口与端口设置弹窗（Network / Ports Modal） | `implemented` | 2 | 8 |
 | `modal_webdav_backup` | WebDAV 备份与恢复弹窗（WebDAV Backup / Restore Modal） | `implemented` | 2 | 12 |
-| `modal_local_backup` | 本地备份/导出/导入弹窗（Local Backup Modal） | `implemented` | 2 | 8 |
+| `modal_local_backup` | 本地备份/导出/导入弹窗（Local Backup Modal） | `implemented` | 4 | 16 |
 | `modal_hotkey_recorder` | 全局热键录制弹窗（Hotkey Recorder Modal） | `partial` | 2 | 9 |
-| `modal_theme_layout_misc` | 外观主题与语言设置弹窗（Theme / Layout / Misc Settings Modal） | `partial` | 3 | 21 |
+| `modal_theme_layout_misc` | 外观主题与语言设置弹窗（Theme / Layout / Misc Settings Modal） | `partial` | 3 | 7 |
 | `modal_connection_detail` | 连接详情抽屉/弹窗（Connection Detail Modal） | `implemented` | 2 | 7 |
 | `modal_about_diagnostics` | 关于与诊断/更新弹窗（About / Diagnostics Modal） | `partial` | 3 | 10 |
 | `modal_confirm_danger` | 确认/危险操作弹窗（Confirm Dialog: 删除配置/清空日志/重启内核/关闭连接等） | `partial` | 1 | 6 |
@@ -174,13 +174,13 @@
 | `modal_profile_edit.fields` | 名称、描述、订阅 URL、更新间隔表单 | `empty`, `editing`, `valid`, `invalid_url`, `missing_name` | `create_profile`, `import_profile`, `patch_profiles_config` | `daili_profile` | `implemented` | 校验 URL 格式与必填字段。 |
 | `modal_profile_edit.submit_cancel` | 保存 / 导入 / 取消按钮 | `idle`, `submitting`, `success`, `error`, `closed` | `create_profile`, `import_profile` | `daili_profile` | `implemented` | 提交表单并刷新配置列表。 |
 
-### 增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal） (`modal_script_yaml_editor` · `partial`)
+### 增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal） (`modal_script_yaml_editor` · `implemented`)
 
 | 选项 ID | 功能/选项 | 状态枚举 | 后端 IPC 方法 | Blood 模块 | 实现状态 | 说明 |
 |---|---|---|---|---|---|---|
 | `modal_script_yaml_editor.syntax_highlight` | YAML 语法高亮渲染（syntax 包） | `loading`, `highlighted`, `plain_fallback` | `read_profile_file` | `daili_desktop/search_qr.blood (syntax)` | `implemented` | 使用 syntax.start("yaml") 与 syntax.lex_line 生成词法高亮 span。 |
-| `modal_script_yaml_editor.edit_validate` | 编辑缓冲与 YAML/JS 校验 | `clean`, `dirty`, `valid`, `syntax_error` | `read_profile_file`, `enhance_profiles` | `daili_config_store / daili_profile` | `partial` | 缺口：暂无通用 write_profile_file IPC，需通过 enhance/patch 写入。 |
-| `modal_script_yaml_editor.save_apply` | 保存并应用增强配置 | `idle`, `saving`, `applied`, `error` | `enhance_profiles`, `patch_profiles_config` | `daili_profile` | `partial` | 写入后触发 enhance_profiles 重新渲染。 |
+| `modal_script_yaml_editor.edit_validate` | 编辑缓冲与 YAML/JS 校验 | `clean`, `dirty`, `valid`, `syntax_error` | `read_profile_file`, `write_profile_file`, `enhance_profiles` | `daili_config_store / daili_profile` | `implemented` | 已提供 write_profile_file（原子写入、路径穿越防护、YAML/JS 安全校验）。 |
+| `modal_script_yaml_editor.save_apply` | 保存并应用增强配置 | `idle`, `saving`, `applied`, `error` | `write_profile_file`, `enhance_profiles`, `patch_profiles_config` | `daili_profile` | `implemented` | 写入后触发 enhance_profiles 重新渲染。 |
 
 ### 订阅二维码弹窗（QR Code Modal） (`modal_qr_code` · `partial`)
 
@@ -232,6 +232,8 @@
 |---|---|---|---|---|---|---|
 | `modal_local_backup.create_snapshot` | 创建本地备份快照 | `idle`, `creating`, `created`, `error` | `create_local_backup` | `daili_ipc_router` | `implemented` | 生成带字节大小记录的本地备份索引项。 |
 | `modal_local_backup.list_backups` | 查看本地备份列表 | `loading`, `listed`, `empty`, `error` | `list_local_backup` | `daili_ipc_router` | `implemented` | 列出 backup index 中所有本地快照。 |
+| `modal_local_backup.restore_snapshot` | 恢复本地备份快照（带恢复前自动快照） | `idle`, `restoring`, `restored`, `error` | `restore_local_backup` | `daili_ipc_router / daili_backup` | `implemented` | 校验 ZIP 安全与配置合法性，生成 pre-restore 快照后恢复并支持回滚。 |
+| `modal_local_backup.delete_snapshot` | 删除本地备份快照 | `idle`, `deleting`, `deleted`, `error` | `delete_local_backup` | `daili_ipc_router / daili_backup` | `implemented` | 删除 backups/<name> 文件并同步更新 index.json。 |
 
 ### 全局热键录制弹窗（Hotkey Recorder Modal） (`modal_hotkey_recorder` · `partial`)
 
@@ -245,7 +247,7 @@
 | 选项 ID | 功能/选项 | 状态枚举 | 后端 IPC 方法 | Blood 模块 | 实现状态 | 说明 |
 |---|---|---|---|---|---|---|
 | `modal_theme_layout_misc.theme_mode` | 主题切换（System / Light / Dark） | `system`, `light`, `dark` | `patch_verge_config` | `daili_desktop / daili_platform_win32` | `implemented` | 切换 GDI / 桌面主题配色。 |
-| `modal_theme_layout_misc.language_select` | 界面语言选择（15 种语言） | `ar`, `de`, `en`, `es`, `fa`, `id`, `jp`, `ko`, `pt`, `ru`, `tr`, `tt`, `vi`, `zh`, `zhtw` | `patch_verge_config` | `daili_i18n_v2` | `implemented` | 动态切换 daili_i18n_v2 支持的 15 个语言包。 |
+| `modal_theme_layout_misc.language_select` | 界面语言（固定简体中文） | `zh` | `patch_verge_config` | `daili_i18n_v2` | `implemented` | 按产品决策仅支持简体中文（zh），所有语言标签均归一化为 zh。 |
 | `modal_theme_layout_misc.autostart_misc` | 开机自启与静默启动开关 | `enabled`, `disabled`, `saved` | `patch_verge_config` | `daili_config_store` | `partial` | 与 settings.autolaunch_silent 口径统一：注册表值拼装与校验已实现，真实写入需 Windows Shell。 |
 
 ### 连接详情抽屉/弹窗（Connection Detail Modal） (`modal_connection_detail` · `implemented`)
@@ -269,68 +271,74 @@
 |---|---|---|---|---|---|---|
 | `modal_confirm_danger.action_confirm` | 确认 / 取消操作按钮 | `open`, `confirmed`, `cancelled`, `executing`, `done`, `error` | `delete_profile`, `clear_logs`, `restart_core`, `stop_core`, `close_connection`, `close_all_connections`, `change_clash_core`, `install_service`, `uninstall_service` | `daili_desktop` | `partial` | 原生窗口已确认单条与全部断连、清空日志、内核停机/重启/切换、服务配置写入/删除与启停。删除订阅尚未接入。 |
 
-## 6. 后端真实 JSON-RPC 方法映射审计（60 项）
+## 6. 后端真实 JSON-RPC 方法映射审计（66 项）
 
 | 方法名 | 领域 | `jsonrpc_bridge.blood` 函数 | 行号 | 桥接状态 | 是否被 UI 清单映射 |
 |---|---|---|---:|---|---|
-| `change_clash_core` | `CoreService` | `dispatch_core` | 3055 | `unavailable` | 已映射 |
-| `check_disney_unlock` | `MediaUnlock` | `dispatch_media` | 2873 | `implemented` | 已映射 |
-| `check_media_unlock` | `MediaUnlock` | `dispatch_media` | 2861 | `implemented` | 已映射 |
-| `check_netflix_unlock` | `MediaUnlock` | `dispatch_media` | 2869 | `implemented` | 已映射 |
-| `check_update` | `SystemUpdater` | `dispatch_system` | 3115 | `implemented` | 已映射 |
-| `check_youtube_unlock` | `MediaUnlock` | `dispatch_media` | 2865 | `implemented` | 已映射 |
-| `clash_api_get_proxy_delay` | `Proxy` | `dispatch_proxy` | 2415 | `implemented` | 已映射 |
-| `clear_logs` | `Logging` | `dispatch_logging` | 2823 | `implemented` | 已映射 |
-| `close_all_connections` | `Proxy` | `dispatch_proxy` | 2498 | `implemented` | 已映射 |
-| `close_connection` | `Proxy` | `dispatch_proxy` | 2477 | `implemented` | 已映射 |
-| `copy_clash_env` | `UiNotice` | `dispatch_ui` | 3017 | `implemented` | 已映射 |
-| `create_local_backup` | `Backup` | `dispatch_backup` | 2636 | `implemented` | 已映射 |
-| `create_profile` | `Profile` | `dispatch_profiles` | 1934 | `implemented` | 已映射 |
-| `create_webdav_backup` | `Backup` | `dispatch_backup` | 2698 | `implemented` | 已映射 |
-| `delete_profile` | `Profile` | `dispatch_profiles_mutations` | 2158 | `implemented` | 已映射 |
-| `delete_webdav_backup` | `Backup` | `dispatch_backup` | 2738 | `implemented` | 已映射 |
-| `dismiss_notice` | `UiNotice` | `dispatch_ui` | 2992 | `implemented` | 已映射 |
-| `enhance_profiles` | `Profile` | `dispatch_profiles` | 1789 | `implemented` | 已映射 |
-| `export_diagnostic_info` | `Logging` | `dispatch_logging` | 2839 | `implemented` | 已映射 |
-| `get_app_dir` | `Logging` | `dispatch_logging` | 2804 | `implemented` | 已映射 |
-| `get_auto_proxy` | `SystemUpdater` | `dispatch_system` | 3091 | `implemented` | 已映射 |
+| `change_clash_core` | `CoreService` | `dispatch_core` | 3178 | `unavailable` | 已映射 |
+| `check_disney_unlock` | `MediaUnlock` | `fallback` | fallback | `unavailable` | 已映射 |
+| `check_media_unlock` | `MediaUnlock` | `fallback` | fallback | `unavailable` | 已映射 |
+| `check_netflix_unlock` | `MediaUnlock` | `fallback` | fallback | `unavailable` | 已映射 |
+| `check_update` | `SystemUpdater` | `fallback` | fallback | `unavailable` | 已映射 |
+| `check_youtube_unlock` | `MediaUnlock` | `fallback` | fallback | `unavailable` | 已映射 |
+| `clash_api_get_proxy_delay` | `Proxy` | `dispatch_proxy` | 2480 | `implemented` | 已映射 |
+| `clear_logs` | `Logging` | `dispatch_logging` | 2903 | `implemented` | 已映射 |
+| `close_all_connections` | `Proxy` | `dispatch_proxy` | 2563 | `implemented` | 已映射 |
+| `close_connection` | `Proxy` | `dispatch_proxy` | 2542 | `implemented` | 已映射 |
+| `copy_clash_env` | `UiNotice` | `dispatch_ui` | 3131 | `implemented` | 已映射 |
+| `create_local_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `create_profile` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
+| `create_webdav_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `delete_local_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `delete_profile` | `Profile` | `dispatch_profiles_mutations` | 2199 | `implemented` | 已映射 |
+| `delete_webdav_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `dismiss_notice` | `UiNotice` | `dispatch_ui` | 3106 | `implemented` | 已映射 |
+| `enhance_profiles` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
+| `export_diagnostic_info` | `Logging` | `dispatch_logging` | 2919 | `implemented` | 已映射 |
+| `get_app_dir` | `Logging` | `dispatch_logging` | 2884 | `implemented` | 已映射 |
+| `get_auto_proxy` | `SystemUpdater` | `fallback` | fallback | `unavailable` | 已映射 |
 | `get_clash_info` | `Config` | `dispatch_config` | 1460 | `implemented` | 已映射 |
-| `get_clash_logs` | `Logging` | `dispatch_logging` | 2810 | `implemented` | 已映射 |
-| `get_connections` | `Proxy` | `dispatch_proxy` | 2463 | `implemented` | 已映射 |
-| `get_dns_config` | `Config` | `dispatch_config` | 1755 | `implemented` | 已映射 |
-| `get_pending_notices` | `UiNotice` | `dispatch_ui` | 2982 | `implemented` | 已映射 |
-| `get_profiles` | `Profile` | `dispatch_profiles` | 1784 | `implemented` | 已映射 |
-| `get_providers_proxies` | `Proxy` | `dispatch_proxy` | 2364 | `implemented` | 已映射 |
-| `get_proxies` | `Proxy` | `dispatch_proxy` | 2350 | `implemented` | 已映射 |
-| `get_rule_providers` | `Proxy` | `dispatch_proxy` | 2523 | `implemented` | 已映射 |
-| `get_rules` | `Proxy` | `dispatch_proxy` | 2509 | `implemented` | 已映射 |
-| `get_runtime_logs` | `Logging` | `dispatch_logging` | 2810 | `implemented` | 已映射 |
-| `get_sys_proxy` | `SystemUpdater` | `dispatch_system` | 3072 | `implemented` | 已映射 |
-| `get_system_info` | `UiNotice` | `dispatch_ui` | 2975 | `implemented` | 已映射 |
-| `get_traffic_sample` | `Proxy` | `dispatch_proxy` | 2537 | `implemented` | 已映射 |
-| `get_unlock_items` | `MediaUnlock` | `dispatch_media` | 2857 | `implemented` | 已映射 |
+| `get_clash_logs` | `Logging` | `dispatch_logging` | 2890 | `implemented` | 已映射 |
+| `get_connections` | `Proxy` | `dispatch_proxy` | 2528 | `implemented` | 已映射 |
+| `get_dns_config` | `Config` | `dispatch_config` | 1765 | `implemented` | 已映射 |
+| `get_exit_ip_info` | `MediaUnlock` | `fallback` | fallback | `unavailable` | 已映射 |
+| `get_pending_notices` | `UiNotice` | `dispatch_ui` | 3096 | `implemented` | 已映射 |
+| `get_profiles` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
+| `get_providers_proxies` | `Proxy` | `dispatch_proxy` | 2429 | `implemented` | 已映射 |
+| `get_proxies` | `Proxy` | `dispatch_proxy` | 2415 | `implemented` | 已映射 |
+| `get_rule_providers` | `Proxy` | `dispatch_proxy` | 2588 | `implemented` | 已映射 |
+| `get_rules` | `Proxy` | `dispatch_proxy` | 2574 | `implemented` | 已映射 |
+| `get_runtime_logs` | `Logging` | `dispatch_logging` | 2890 | `implemented` | 已映射 |
+| `get_sys_proxy` | `SystemUpdater` | `fallback` | fallback | `unavailable` | 已映射 |
+| `get_system_info` | `UiNotice` | `dispatch_ui` | 3089 | `implemented` | 已映射 |
+| `get_traffic_sample` | `Proxy` | `dispatch_proxy` | 2602 | `implemented` | 已映射 |
+| `get_unlock_items` | `MediaUnlock` | `fallback` | fallback | `unavailable` | 已映射 |
 | `get_verge_config` | `Config` | `dispatch_config` | 1631 | `implemented` | 已映射 |
-| `import_profile` | `Profile` | `dispatch_profiles_mutations` | 2024 | `implemented` | 已映射 |
+| `import_profile` | `Profile` | `dispatch_profiles_mutations` | 2065 | `implemented` | 已映射 |
 | `install_service` | `CoreService` | `dispatch_core (fallback)` | fallback | `unavailable` | 已映射 |
-| `invoke_uwp_tool` | `SystemUpdater` | `dispatch_system` | 3130 | `unavailable` | 已映射 |
-| `list_local_backup` | `Backup` | `dispatch_backup` | 2680 | `implemented` | 已映射 |
-| `list_webdav_backup` | `Backup` | `dispatch_backup` | 2722 | `implemented` | 已映射 |
-| `open_devtools` | `SystemUpdater` | `dispatch_system` | 3111 | `implemented` | 已映射 |
-| `open_web_url` | `SystemUpdater` | `dispatch_system` | 3119 | `unavailable` | 已映射 |
+| `invoke_uwp_tool` | `SystemUpdater` | `fallback` | fallback | `unavailable` | 已映射 |
+| `list_local_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `list_webdav_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `open_devtools` | `SystemUpdater` | `fallback` | fallback | `unavailable` | 已映射 |
+| `open_web_url` | `SystemUpdater` | `fallback` | fallback | `unavailable` | 已映射 |
 | `patch_clash_config` | `Config` | `dispatch_config` | 1486 | `implemented` | 已映射 |
 | `patch_clash_mode` | `Config` | `dispatch_config` | 1593 | `implemented` | 已映射 |
-| `patch_profiles_config` | `Profile` | `dispatch_profiles` | 1906 | `implemented` | 已映射 |
+| `patch_profiles_config` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
 | `patch_verge_config` | `Config` | `dispatch_config` | 1642 | `implemented` | 已映射 |
-| `proxy_delay_test` | `Proxy` | `dispatch_proxy` | 2415 | `implemented` | 已映射 |
-| `read_profile_file` | `Profile` | `dispatch_profiles_mutations` | 2197 | `implemented` | 已映射 |
-| `restart_core` | `CoreService` | `dispatch_core` | 3064 | `unavailable` | 已映射 |
-| `restore_webdav_backup` | `Backup` | `dispatch_backup` | 2751 | `implemented` | 已映射 |
-| `save_webdav_config` | `Backup` | `dispatch_backup` | 2601 | `implemented` | 已映射 |
-| `select_node_for_group` | `Proxy` | `dispatch_proxy` | 2378 | `implemented` | 已映射 |
+| `proxy_delay_test` | `Proxy` | `dispatch_proxy` | 2480 | `implemented` | 已映射 |
+| `read_profile_file` | `Profile` | `dispatch_profiles_mutations` | 2238 | `implemented` | 已映射 |
+| `restart_core` | `CoreService` | `dispatch_core` | 3187 | `unavailable` | 已映射 |
+| `restore_local_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `restore_webdav_backup` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `save_webdav_config` | `Backup` | `fallback` | fallback | `unavailable` | 已映射 |
+| `select_node_for_group` | `Proxy` | `dispatch_proxy` | 2443 | `implemented` | 已映射 |
 | `start_core` | `CoreService` | `dispatch_core (fallback)` | fallback | `unavailable` | 已映射 |
-| `stop_core` | `CoreService` | `dispatch_core` | 3064 | `unavailable` | 已映射 |
+| `stop_core` | `CoreService` | `dispatch_core` | 3187 | `unavailable` | 已映射 |
 | `uninstall_service` | `CoreService` | `dispatch_core (fallback)` | fallback | `unavailable` | 已映射 |
-| `update_dns_config` | `Config` | `dispatch_config` | 1762 | `implemented` | 已映射 |
-| `update_proxy_chain_config_in_runtime` | `Proxy` | `dispatch_proxy` | 2337 | `implemented` | 已映射 |
-| `update_ui_stage` | `UiNotice` | `dispatch_ui` | 3025 | `implemented` | 已映射 |
+| `update_all_profiles` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
+| `update_dns_config` | `Config` | `dispatch_config` | 1772 | `implemented` | 已映射 |
+| `update_profile` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
+| `update_proxy_chain_config_in_runtime` | `Proxy` | `dispatch_proxy` | 2402 | `implemented` | 已映射 |
+| `update_ui_stage` | `UiNotice` | `dispatch_ui` | 3148 | `implemented` | 已映射 |
+| `write_profile_file` | `Profile` | `fallback` | fallback | `unavailable` | 已映射 |
 

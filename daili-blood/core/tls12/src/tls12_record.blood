@@ -323,3 +323,80 @@ pub fn build_client_hello_body(random32: Vec<u8>, sni_host: str) -> Vec<u8> fail
 pub fn verify_handshake_crypto_ready() -> bool fails { Tls12Error } {
     fail Tls12Error.CryptoNotImplemented
 }
+
+// Returns true for the cipher suite implemented end-to-end with verified cert chain + ChaCha20-Poly1305.
+pub fn is_verified_tls12_suite(id: u16) -> bool {
+    id == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+}
+
+// Builds TLS 1.2 ClientHello body with mandatory RFC 5246/8422/6066 extensions:
+// SNI (0x0000), ec_point_formats (0x000B: uncompressed), supported_groups (0x000A: x25519, secp256r1),
+// and signature_algorithms (0x000D: ecdsa_secp256r1_sha256).
+pub fn build_client_hello_body_tls12_ext(random32: Vec<u8>, sni_host: str) -> Vec<u8> fails { Tls12Error } {
+    if random32.len() != 32u64 {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    let host_len: u64 = sni_host.len()
+    if host_len > 255u64 {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    let out: Vec<u8> = []
+    out.push(TLS12_VERSION_MAJOR)
+    out.push(TLS12_VERSION_MINOR)
+    let ri: u64 = 0u64
+    while ri < 32u64 {
+        out.push(random32[ri])
+        ri += 1u64
+    }
+    // session_id: empty
+    out.push(0u8)
+    // Advertise only the implemented ECDHE-ECDSA-ChaCha20-Poly1305 suite.
+    push_u16_be(mut out, 2u16)
+    push_u16_be(mut out, TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+    // compression_methods: null
+    out.push(1u8)
+    out.push(0u8)
+
+    let exts: Vec<u8> = []
+    if host_len > 0u64 {
+        let sni_list_len: u64 = 3u64 + host_len
+        let sni_data_len: u64 = 2u64 + sni_list_len
+        push_u16_be(mut exts, 0x0000u16)
+        push_u16_be(mut exts, sni_data_len.to_u16())
+        push_u16_be(mut exts, sni_list_len.to_u16())
+        exts.push(0u8)
+        push_u16_be(mut exts, host_len.to_u16())
+        let hi: u64 = 0u64
+        while hi < host_len {
+            exts.push(sni_host.byte(hi))
+            hi += 1u64
+        }
+    }
+    // supported_groups (0x000A): x25519 (0x001D), secp256r1 (0x0017)
+    push_u16_be(mut exts, 0x000Au16)
+    push_u16_be(mut exts, 6u16)
+    push_u16_be(mut exts, 4u16)
+    push_u16_be(mut exts, 0x001Du16)
+    push_u16_be(mut exts, 0x0017u16)
+    // ec_point_formats (0x000B): uncompressed (0x00)
+    push_u16_be(mut exts, 0x000Bu16)
+    push_u16_be(mut exts, 2u16)
+    exts.push(1u8)
+    exts.push(0u8)
+    // signature_algorithms (0x000D): ecdsa_secp256r1_sha256 (0x0403)
+    push_u16_be(mut exts, 0x000Du16)
+    push_u16_be(mut exts, 4u16)
+    push_u16_be(mut exts, 2u16)
+    push_u16_be(mut exts, 0x0403u16)
+
+    push_u16_be(mut out, exts.len().to_u16())
+    let ei: u64 = 0u64
+    while ei < exts.len() {
+        out.push(exts[ei])
+        ei += 1u64
+    }
+    if out.len() > TLS12_MAX_HANDSHAKE_LEN {
+        fail Tls12Error.InvalidHandshakeLength
+    }
+    out
+}

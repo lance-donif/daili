@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.26}"
 BLOOD_HOME="${BLOOD_HOME:-/tmp/blood}"
 BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-/tmp/blood-cache}"
 BLOOD_CC="${BLOOD_CC:-/usr/bin/clang-16}"

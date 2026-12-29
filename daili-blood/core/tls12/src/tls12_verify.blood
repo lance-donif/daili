@@ -492,3 +492,84 @@ pub fn verify_cert_chain(
     }
     fail VerifyError.UntrustedRoot
 }
+
+// Strict RFC 5280 + RFC 6125 chain verifier:
+// - SAN-only leaf hostname matching (no legacy CN fallback).
+// - Strict issuer_der == next_cert.subject_der DN chaining.
+// - Every non-leaf CA cert MUST carry BasicConstraints with cA=true (and keyCertSign if KeyUsage is present).
+// - Final certificate MUST chain to a trusted root CA signature.
+pub fn verify_cert_chain_strict(
+    leaf_to_ca_der: Vec<Vec<u8>>,
+    host: str,
+    roots: Vec<TrustedRootCa>,
+    now_unix: u64
+) -> bool fails { VerifyError } {
+    let chain_len: u64 = leaf_to_ca_der.len()
+    if chain_len == 0u64 {
+        fail VerifyError.EmptyChain
+    }
+    let parsed_chain: Vec<ParsedCertSummary> = []
+    let idx: u64 = 0u64
+    while idx < chain_len {
+        let cert_sum: ParsedCertSummary = verify_parse_x509(leaf_to_ca_der[idx].clone())?
+        if !is_ecdsa_sha256_oid(cert_sum.sig_alg_oid.clone()) {
+            fail VerifyError.UnsupportedSignatureAlgorithm
+        }
+        let valid_time: bool = check_cert_validity(cert_sum.clone(), now_unix)?
+        if !valid_time {
+            fail VerifyError.ExpiredCertificate
+        }
+        if idx > 0u64 {
+            if !cert_sum.has_basic_constraints || !cert_sum.is_ca {
+                fail VerifyError.InvalidCertificate
+            }
+            if cert_sum.has_key_usage && !cert_sum.key_cert_sign {
+                fail VerifyError.InvalidCertificate
+            }
+        }
+        parsed_chain.push(cert_sum)
+        idx += 1u64
+    }
+    let host_ok: bool = verify_cert_hostname_strict(parsed_chain[0u64].clone(), host) catch {
+        _ => fail VerifyError.HostnameMismatch
+    }
+    if !host_ok {
+        fail VerifyError.HostnameMismatch
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < chain_len {
+        let subject_cert: ParsedCertSummary = parsed_chain[i].clone()
+        let issuer_cert: ParsedCertSummary = parsed_chain[i + 1u64].clone()
+        if subject_cert.issuer_der.len() == 0u64 || !verify_bytes_eq(subject_cert.issuer_der, issuer_cert.subject_der) {
+            fail VerifyError.InvalidCertificate
+        }
+        let issuer_pub65: Vec<u8> = extract_p256_spki_pub65(leaf_to_ca_der[i + 1u64].clone())?
+        let sig_pair: (Vec<u8>, Vec<u8>) = parse_ecdsa_sig_der(subject_cert.signature_bytes)?
+        let digest32: Vec<u8> = sha256(subject_cert.tbs_der)
+        if !verify_ecdsa_sig_raw(issuer_pub65, digest32, sig_pair.0, sig_pair.1) {
+            fail VerifyError.InvalidSignature
+        }
+        i += 1u64
+    }
+    let last_idx: u64 = chain_len - 1u64
+    let last_cert: ParsedCertSummary = parsed_chain[last_idx].clone()
+    let last_sig_pair: (Vec<u8>, Vec<u8>) = parse_ecdsa_sig_der(last_cert.signature_bytes)?
+    let last_digest32: Vec<u8> = sha256(last_cert.tbs_der)
+    let last_pub65: Vec<u8> = extract_p256_spki_pub65(leaf_to_ca_der[last_idx].clone())?
+    let matched_trusted_key: bool = false
+    let r_idx: u64 = 0u64
+    while r_idx < roots.len() {
+        let root_pub: Vec<u8> = roots[r_idx].pub65.clone()
+        if verify_bytes_eq(last_pub65.clone(), root_pub.clone()) {
+            matched_trusted_key = true
+        }
+        if verify_ecdsa_sig_raw(root_pub, last_digest32.clone(), last_sig_pair.0.clone(), last_sig_pair.1.clone()) {
+            return true
+        }
+        r_idx += 1u64
+    }
+    if matched_trusted_key {
+        fail VerifyError.InvalidSignature
+    }
+    fail VerifyError.UntrustedRoot
+}

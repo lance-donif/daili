@@ -2,76 +2,68 @@
 
 ## 1. 项目目标与重写边界
 
-本仓库（`daili`）使用 **Blood 语言（`anomalyco/blood` `0.0.25`）** 重写 `clash-verge-rev` 的前端界面与后端控制面，**不保留任何上游源码**，不考虑与上游壳或旧 Rust crate 的兼容。
+本仓库（`daili`）使用 **Blood 语言（`anomalyco/blood` `0.0.26`）** 重写代理客户端控制面与原生桌面端，**不保留任何上游源码**，不考虑与上游壳或旧 Rust crate 的兼容。
 
-- **纯 Blood 范围**：
-  - **后端控制面**（`daili-blood/core/*`、`cli/daili-cli`）：配置读写/热重载、订阅拉取与解析、Profile 增强脚本、ZIP/WebDAV 备份、滚动日志与指标、本地 IPC 路由、外置内核进程守护与控制 API 轮询、Windows 平台控制面（系统代理注册表/WinINet、托盘图标、全局热键、开机自启、提权服务开关）。
-  - **桌面壳**（`daili-blood/ui/desktop`）：目前仍是只读配置预览；纯原生桌面界面（Win32 自绘窗口或官方 `ui` 包）仍在开发中，未完成前不要宣称已接入完整 GUI。
-- **外置组件（直接托管、不重写）**：`mihomo` / `xray` 代理内核二进制、`wintun.dll` 等 TUN 底层驱动保持外置；Blood 后端只负责生成运行配置、拉起与守护进程、下发 TUN 开关与权限管理。仓库包内不含内核或驱动。
+- **当前开发优先级（已确认）**：
+  - **功能完整优先**：优先保证所有代理相关功能（内核控制、订阅/HTTPS、增强脚本、分流/连接/规则/测速、系统代理/TUN、备份/WebDAV、托盘/热键）真实可用；样式/CSS/动效/安装包/代码签名暂缓，先交付 **绿色便携 ZIP**（`dist/daili-windows-x64.zip`）。
+  - **仅简体中文（`zh`）**：不做多语言与 RTL，统一使用 `zh` 文案并清除任何上游品牌字样（`Clash Verge` / `Verge` → `Daili`）。
+  - **不做裸 Win32 兜底**：桌面端统一使用官方 **`pkg/ui` + `ui.app` + `ui.kit`**（Windows 上为零外部 DLL 的 Win32 + D3D12 + DirectWrite + DirectComposition + IMM32 + UIA）；不保留 `MessageBoxW`/裸 GDI 窗口兜底路径。
+  - **允许内置外置内核与驱动**：绿色发布包及项目流程允许内置 `mihomo.exe`、`wintun.dll`（及按需 `xray.exe`），但仍以受控下载/SHA-256 校验脚本或打包参数注入，避免未经校验的二进制直接混入源码目录。
+- **官方最新 Blood Skills**：仓库根目录 `skills/blood/` 已收录 `anomalyco/blood` `v0.0.26` 官方完整 skill（`SKILL.md`、`references/`、`examples/`）。编写或重构任何 Blood 代码前请先参照 `skills/blood/SKILL.md`。
 - **语言红线**：
-  - 仓库内仅允许 Blood 代码与 Python/Shell 门禁、测试、环境脚本。
+  - 仓库内仅允许 Blood 代码与 Python/Shell 门禁、测试、环境脚本（以及纯文档 `*.md` / `skills/blood/`）。
   - **严禁**引入任何 `.rs` / `.ts` / `.tsx` / `.js` / `.jsx` / `.mjs` / `.cjs` / `.css` / `.scss` / `.vue` 文件，严禁保留 `blood-bridge/`、`frontend/`、`upstream/`、`src-tauri/` 目录。
   - `frontend/`、`blood-bridge/`、`.github/workflows/windows.yml` **均已删除**；仓库当前**没有任何 GitHub Actions workflow**，不要假设存在远端 CI。
-- **目标平台与测试服务端**：
-  - 最终交付目标为 **Windows x64**；开发机可以是 Windows 原生（`clang.exe`）或 Linux（`clang-16`），两条路径并存，见第 4 节。
-  - 本地多协议端到端流量测试统一使用 **`XTLS/Xray-core v26.12.22`**（`tests/e2e-xray/run_e2e.py`、`tests/e2e-mihomo-xray/run_test.py`）。
+- **目标平台与测试环境**：
+  - 最终交付目标为 **Windows x64 绿色便携 ZIP**；当前开发机为 Linux x86_64（`blood 0.0.26` + `clang` 18+），使用本地 **`XTLS/Xray-core` + `Mihomo`** 做真实回环/多协议流量 E2E（`tests/e2e-xray/run_e2e.py`、`tests/e2e-mihomo-xray/run_test.py`、`tests/e2e-mihomo-xray/test_urltest.py`）。
+  - Linux 无头测试 Windows `.exe` 优先采用 **`bubblewrap (bwrap)` + Wine（纯 64 位 WoW64）+ `xvfb-run` + `xdotool`**（本 VM 无 `/dev/kvm`、无 `/dev/ntsync`、无运行中 Docker 守护进程，不支持 `dockur/windows` / `krun` microVM）。
 
-## 2. 技术选型与包使用策略
+## 2. 技术选型与依赖现状（以 `daili-blood/package.lock` 为准）
 
-优先使用 Blood `0.0.25` 官方一等包，其次评估社区包，仅在生态空白处使用本地 `ffi` 包自研。实际进入 `package.lock` 的依赖以 `daili-blood/package.lock` 为准；未在 lock 中出现的能力视为**未接入**，不得写成已完成。
+优先使用 Blood `0.0.26` 官方一等包，其次社区包，仅在生态空白处使用本地 `ffi` 包自研。
 
-- **已进入 `package.lock` 的依赖**（17 个，以 `daili-blood/package.lock` 为准）：官方 `yaml`、`zip`、`trie`、`log`、`jsonrpc`、`regex`、`time`、`schedule`、`ratelimit`、`cache`、`ui.tokens`、`color`、`motion`、`syntax`、`fuzzy`；社区 `bloodjs`、`qr`。挂载位置：`core/dns-policy`←`regex`、`core/observability`←`time`(Dep caps `[.Fs]`)、`core/limiter`←`ratelimit`、`core/runtime-utils`←`cache`、`core/task`←`schedule`(Dep caps `[.Clock]`，`core/task` caps 含 `.Clock`)、`ui/desktop`←`ui.tokens`/`color`/`motion`。
-- **未进入 lock 的可选包**（不得当作已接入）：`http`、`http.tls`、`tls`、`walk`、`watch`、`kv`、`ui`、`ui.app`、`ui.desktop`、`terminal`、`svg`。其中 `http` 需 caps `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` 及 grants（`schedule` `.Clock`、`tls` `.Fs`、`tls.io` `[.Fs, .Net]`），`ui` 需 `allow_ffi` 与 `allow_callbacks: ["blood_ui_live_relayout_cb"]`，`ui.desktop` 需 `allow_ffi`，`terminal` 需 `[.Env]` + `allow_ffi`；引入前需评估 caps 传播与离线 SDK 依赖种子更新。
-- **增强脚本**：`core/enhance-engine` 依赖 `bloodjs`，并可按需依赖官方 `yaml` 做 YAML→JSON 桥接。
-- **订阅/配置/渲染**：`core/subscription`、`core/config-render`、`core/enhance-engine` 使用官方 `yaml`；`core/subscription` 的实时 HTTP 拉取目前是 `std.sys.Net` loopback TCP 实现，HTTPS/TLS 包若未进入 lock 则必须返回明确的 `TlsUnavailable` 类错误并保留注入接缝。
-- **前端原生 UI**：官方 `ui`、`ui.app`、`ui.desktop`、`ui.tokens`、`color`、`motion`、`terminal`、`svg` 及社区 `blood-qr`；`ui` 包需要 `allow_ffi` 与 `allow_callbacks`，若未锁定则 `ui/desktop` 走 Win32 自绘窗口回退。
-- **Windows 平台层**：本地 `platform/win32`（显式声明 `ffi`，只列真实 Win32 导出名与导入库）自研最小 Win32 API 封装（系统代理、托盘、热键、自启、服务、命名管道、窗口绘制），搭配官方 `abi`。
+- **工作区成员（34 个）**：`core/*`（30 个）、`platform/win32`、`ui/desktop`、`cli/daili-cli`、`vendor/bloodjs`。
+- **已进入 `package.lock` 的依赖（30 个官方/社区包）**：
+  - 官方包：`abi`、`cache`、`color`、`fuzzy`、`gpu`、`html`、`http`、`jsonrpc`、`log`、`motion`、`ratelimit`、`regex`、`schedule`、`syntax`、`time`、`tls`、`tls.io`、`trie`、`ui`（`allow_ffi` + `allow_callbacks: ["blood_ui_live_relayout_cb"]`）、`ui.app`（`allow_ffi`）、`ui.authority`、`ui.desktop`（`allow_ffi`）、`ui.doc`、`ui.handoff`、`ui.render_plan`、`ui.tokens`、`verify`（`test_only`）、`yaml`、`zip`。
+  - 社区包：`qr`（`adonm/blood-qr`）。
+  - **临时兼容内置**：`vendor/bloodjs`（`bona-sh/bloodjs` `v0.5.1` MIT 纯 `.blood` 源码，不含任何 `.js`/`.ts`；仅含 1 行 `0.0.26` `std.Storable` 补丁：`bench.blood:1699` `aot_row<S: std.Storable>`，待上游跟进 `0.0.26` 后切回 `.Git`）。
+- **HTTPS / TLS 策略（已确认）**：
+  - 采用 **官方 `http` + `tls` + `tls.io`（TLS 1.3）+ 加固后的自研 `core/tls12`（TLS 1.2）**，以确保 Linux 当前环境与 Windows 均可测试。
+  - **安全须知**：Blood 官方 `pkg/tls`、`std.crypto` 以及自研 `core/tls12` 均标注为 **未经过独立安全审计（unaudited）**；生产关键场景应持续跟踪官方审计进展并严格保持证书链/SAN/BasicConstraints/KeyUsage/签名/失败封闭校验。
+- **桌面原生 UI**：
+  - `ui/desktop` 直接依赖官方 `ui`、`ui.app`、`ui.desktop`、`ui.tokens`、`color`、`motion`、`fuzzy`、`syntax`、`qr`。
+  - Windows 平台差异能力（托盘 `Shell_NotifyIconW`、全局热键 `RegisterHotKey`、WinINet 系统代理/PAC/守护、SCM 系统服务、Job Object、Named Pipe、UAC 提权、自启、系统信息）统一由本地 `platform/win32` 承接。
 
-## 3. 分阶段开发计划
+## 3. 环境、依赖与自动升级（必做）
 
-| 阶段 | 归属 | 核心目标 | 验收标准 |
-| --- | --- | --- | --- |
-| **M0（已完成）** | 基础设施 | 本机 Windows `blood 0.0.25` + Clang 工具链；Linux 侧 `scripts/ensure-toolchain.sh`；清理 `*-v2` 重复模块 | `blood check` + `blood test`（VM 193 个基线测试）全绿 |
-| **M1** | 后端 | 真实 YAML/目录/日志/ZIP 读写与本地 store | `daili-cli` 可完成 init/settings/watch/backup/restore |
-| **M2** | 后端 | 真实订阅拉取与解析、增强脚本执行、配置渲染 | 可抓取并解析订阅、执行 JS 增强、生成运行配置 |
-| **M3** | 后端 | 外置 `mihomo`/`xray` 进程守护、控制 API 轮询、本地 IPC 传输 | 可通过 IPC 启停内核、切换节点、订阅实时流量与日志 |
-| **M4** | 平台 | `platform/win32` 最小 Win32 FFI（系统代理、托盘、热键、自启、服务、命名管道、窗口） | Windows 端控制面集成测试通过 |
-| **M5** | 前端 | `ui/desktop` 原生桌面页面并对接本地 IPC 与 `i18n-v2` | 桌面端可脱离 CLI 操作核心功能，门禁无运行时缺口 |
+### 3.1 自动升级 Blood 工具链
 
-`python3 scripts/check_parity_and_purity.py --strict-parity` 仍会报告真实缺口时，不得宣称 M2–M5 完成。
+1. 每次新会话、开始开发或打包前，检查版本：`blood update --check`（`0` = 已最新，`1` = 有新版本，`2` = 出错）。
+2. 若返回 `1`，执行 `blood update` 升级并校验 SHA-256，运行 `blood --version` 确认；同步更新 `workspace.blood`、`package.lock`、`scripts/` 中的版本号并运行 `blood check` / `blood test`。
+3. 离线环境设置 `BLOOD_OFFLINE=1` 跳过在线检查，仍需记录当前 `blood --version`。
 
-## 4. 环境、依赖与自动升级（必做）
+### 3.2 工具链路径
 
-### 4.1 自动升级 Blood 工具链
+- **Linux（当前环境）**：Blood `0.0.26` 安装在 `~/.local/blood`（`export PATH="$HOME/.local/blood:$PATH"`），编译器 `BLOOD_CC=/usr/bin/clang`（Ubuntu Clang 18+；若在 Linux 上原生链接 `pkg/ui` GUI 需 Clang 19+ 与 Wayland/XCB/wgpu-native v29）。
+- **Windows 原生**：Blood `0.0.26` + `BLOOD_CC="C:/Program Files/LLVM/bin/clang.exe"` + MSVC C++ Build Tools + Windows SDK；`windows-bundle.py` 已放行 `d3d12.dll`/`dwrite.dll`/`dcomp.dll`/`uiautomationcore.dll`。
+- 并行开发时为每个 Agent 指定独立 store：`blood --db <独立目录> check <target>`。
 
-1. 每次新会话、开始开发或打包前，先检查版本：运行 `blood update --check`（`exit 0` = 已最新，`exit 1` = 有新版本，`exit 2` = 检查出错）。
-2. 若返回 `1`（有新版本），自动执行 `blood update` 升级（官方下载并校验 SHA-256），升级后运行 `blood --version` 确认。若当前安装方式使 `blood update` 不适用，则按官方发布渠道校验 SHA-256 后手动更新，并在提交说明中记录。
-3. 升级后若 `workspace.blood` 的 `toolchain` 版本、`package.lock` 或 std API 不兼容，需同步更新锁文件/清单，并运行 `blood check` 与 `blood test` 验证，不得跳过验证直接提交。
-4. 离线或受限环境设置 `BLOOD_OFFLINE=1` 跳过在线检查，但仍需记录当前 `blood --version`。
+## 4. 提交前强制门禁与推送规则（必做）
 
-### 4.2 工具链路径
-
-- **Windows 原生（本机默认）**：Blood 0.0.25 在 PATH（`C:/Users/juzi4/.local/bin/blood.exe`）；编译前设置 `BLOOD_CC="C:/Program Files/LLVM/bin/clang.exe"`（Clang 16+，当前本机为 LLVM 21）。在 `daili-blood/` 下运行 `blood check` / `blood test` / `blood build daili_cli.main -o <out>` / `blood build daili_desktop.main -o <out>`。`blood pkg fetch` 使用 `%LOCALAPPDATA%/blood/cache/v1/pkgs`。
-- **Linux 开发/交叉打包**：`sh scripts/ensure-toolchain.sh` 仅用于 Linux 容器补齐 `clang-16`/`lld-16`/Blood；`bash scripts/package-windows.sh` 与 `bash scripts/test-windows.sh` 走离线 SDK 的 Linux→Windows 交叉构建路径（见 `WINDOWS.md`）。两条路径并存，不要假设当前机器存在 `/workspace/.daili/windows-sdk`。
-- 并行开发时为每个 Agent 指定独立 store：`blood --db <独立目录> check <target>`，避免多个 `blood` 同时写默认 store。
-
-## 5. 提交前强制门禁与推送规则（必做）
-
-1. **纯净度与对齐门禁**（默认只做纯净度门禁，`--strict-parity` 才因缺口返回 1）：
+1. **纯净度与对齐门禁**：
    ```bash
    python3 scripts/check_parity_and_purity.py                 # 纯净度：exit 0 才可提交
-   python3 scripts/check_parity_and_purity.py --strict-parity # 仍有缺口时 exit 1，并打印真实 GAP
+   python3 scripts/check_parity_and_purity.py --strict-parity # 严格对齐（缺口/孤立文件为 0 才 exit 0）
    ```
-   脚本中的状态与缺口全部由磁盘与 `package.blood` 清单启发式推导（目录/`package.blood` 是否存在、`caps`/依赖、导出函数、测试数、跨包调用、FFI 符号实际绑定）；不再有手写的 status/gap 文案。
-2. **编译与测试门禁**（在 `daili-blood/` 下，设置 `BLOOD_CC`）：
+2. **编译与测试门禁**（在 `daili-blood/` 下，设置 `BLOOD_CC` 与 `BLOOD_TOOLCHAIN=local`）：
    ```bash
    blood check
-   blood test --engine vm                              # 全量（含 PBT 属性测试），基线 193 个
-   blood test --engine native                          # 原生非 PBT 双跑；PBT 用例在 native 引擎下会被拒绝（refused），不计失败
-   blood lint <本次改动的包或文件>                      # 定向 lint；全仓 lint 基线仍有历史 warning，不得宣称已全绿
+   blood test --engine vm
+   blood test --engine native
+   blood lint <本次改动的包或文件>
    ```
-   门禁不通过不得提交；不要通过删除/跳过测试来让门禁变绿。
-3. **仓库同步与打包限制**：
-   - 禁止使用 `git` / `gh` CLI；仓库同步统一通过 `scripts/github_https.py`（纯 Python 标准库 GitHub REST 客户端）：读操作（`repo` / `branch` / `commit` / `tree` / `file`）直接可用；写操作（`create-branch` / `put-file`）**默认 dry-run**，仅显式 `--apply` 且环境变量 `GITHUB_TOKEN` 存在时才执行，不得硬编码 token，不得调用 Actions/Release。
-   - 目标仓库 `lance-donif/daili` 的 `main` 分支；**未经用户明确确认禁止推送代码、禁止创建分支/提交到远端、禁止触发任何打包或发布**。
-4. **本机安全红线**：测试与开发不得修改系统代理注册表（`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`）、不得调用 WinINet/`netsh`/hosts/DNS/防火墙/路由/网卡等系统网络状态；不得绑定固定常用代理端口或 `0.0.0.0`；测试只用 `127.0.0.1` 临时端口；不得使用用户默认 `DAILI_HOME`。
+   不得通过删除/跳过测试来让门禁变绿；E2E `ui_e2e_harness.py` 不允许跳过子 `required_ipc` 仍记为 `PASS`。
+3. **仓库同步**：
+   - 目标仓库 `lance-donif/daili` 的 `main` 分支；推送前须获用户授权（当前会话用户已授权提交并推送到 GitHub）。
+   - 如需通过 REST API 同步，仍可选用 `scripts/github_https.py`（写操作默认 dry-run，需显式 `--apply` 与环境变量 `GITHUB_TOKEN`，不得硬编码 token）。
+4. **本机安全红线**：测试与开发不得修改宿主机系统代理注册表、WinINet/`netsh`/hosts/DNS/防火墙/路由/网卡等系统网络状态；测试只用 `127.0.0.1` 临时端口与隔离的 `DAILI_HOME`。

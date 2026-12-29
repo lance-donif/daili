@@ -315,7 +315,7 @@ test "verify: is_mutating_command strictly separates read-only prefixes from mut
     }
 }
 
-test "verify: dispatch_line emits structured -32002/-32003/-32601/-32600/-32700 errors honestly" { provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live } {
+test "verify: dispatch_line emits structured -32002/-32003/-32601/-32600/-32700 errors honestly" { provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
     let home = "/tmp/daili_ipc_router_verify_nonexistent_home"
     let expected_tok = "verify-secret-token"
 

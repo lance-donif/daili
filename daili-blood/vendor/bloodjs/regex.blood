@@ -1,0 +1,2225 @@
+namespace bloodjs
+
+// Pure-Blood, zero-FFI, step-budgeted NFA/backtracking ECMAScript (ES2018+) RegExp engine (ReDoS-safe).
+// Supports literals, Unicode code points, `.`, `^`, `$`, `\b`, `\B`, `\s\S\d\D\w\W`, `[a-z]`, `[^...]`,
+// `(...)`, `(?:...)`, `(?<name>...)`, `(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`,
+// numbered backreferences (`\1`..`\9`, `\10`..), named backreferences (`\k<name>`),
+// `a|b`, greedy & lazy quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, `*?`, `+?`, `??`, `{n,m}?`),
+// `\p{...}` and `\P{...}` with `u`, flags (`d`, `g`, `i`, `m`, `s`, `y`, `u`), and `$&` / `` $` `` / `$'` / `$1`..`$99` / `$<name>` / `$$` templates.
+
+pub struct ReMatch {
+    pub start: u64
+    pub end: u64
+    pub groups: Vec<Option<(u64, u64)>>             // index 0 = full match, 1..N = capture groups
+    pub named_groups: Vec<(str, u32)>               // ES2018 named capture groups in declaration order, with their indexes
+    pub has_indices: bool                           // flag `d`: the result tells where the groups are
+}
+
+pub struct Regex {
+    pub pattern: str
+    pub flags: str
+    pub num_groups: u32
+    pub group_names: Vec<(str, u32)> // (name, 1-based capture group index)
+    pub has_indices: bool
+    pub global: bool
+    pub ignore_case: bool
+    pub multiline: bool
+    pub dot_all: bool
+    pub sticky: bool
+    pub unicode: bool
+    priv nodes: Vec<ReNode>
+    priv root: u32
+    priv lead: Vec<LeadSet>        // what the first characters of a match can be, as many as are certain
+    priv lead_wide: bool           // the last of them can also be a character that is not ASCII
+    priv min_len: u64              // fewest bytes a match takes
+    priv anchored: bool            // a match can only be at the start of the text
+    priv req_byte: i16
+    priv req_at_start: bool
+    priv pre_lo: u64
+    priv pre_hi: u64
+    priv has_pre_ascii: bool
+    priv stack_bytes: u64 = 0u64
+    priv compile_steps: u64 = 0u64
+    priv runs: Vec<ReRun>
+    priv run_steps: u64
+    priv words: Option<ReWords>
+}
+
+/// A set of ASCII characters: as two words, and as a table by the low half of the byte of bits for its high half.
+@derive(Copy)
+priv struct LeadSet { lo: u64, hi: u64, rows: simd<u8, 16> }
+
+priv const MAX_LEAD: u64 = 16u64
+
+priv const CLS_S: u8 = 1u8   // \s
+priv const CLS_NS: u8 = 2u8  // \S
+priv const CLS_D: u8 = 4u8   // \d
+priv const CLS_ND: u8 = 8u8  // \D
+priv const CLS_W: u8 = 16u8  // \w
+priv const CLS_NW: u8 = 32u8 // \W
+
+priv const MAX_RE_PARSE_DEPTH: u32 = 256u32
+priv const RE_PARSE_FRAME: u64 = 1_100u64
+priv const MAX_RE_PATTERN: u64 = 1_048_576u64
+/// Most memory a compiled pattern takes for each byte of its source.
+priv const RE_NODE_BYTES: u64 = 64u64
+
+priv enum ReNode {
+    Empty
+    Lit { b: u8 }
+    LitCp { cp: u32 }
+    Any
+    AnchorStart
+    AnchorEnd
+    WordBound { neg: bool }
+    Class { neg: bool, chars: Vec<u32>, ranges: Vec<(u32, u32)>, cls_mask: u8, props: Vec<(CharProp, bool)>, lo: u64, hi: u64 }
+    Seq { items: Vec<u32> }
+    Alt { branches: Vec<u32> }
+    Group { idx: u32, inner: u32 }
+    Quant { inner: u32, min: u32, max: u32, lazy: bool, g_lo: u32, g_hi: u32 }
+    Look { inner: u32, neg: bool, behind: bool }
+    Backref { idx: u32 }
+}
+
+priv struct ReParser {
+    pat: [u8]
+    pos: u64
+    nodes: Vec<ReNode>
+    num_groups: u32
+    group_names: Vec<(str, u32)>
+    group_count: u32               // groups in the whole pattern, counted before parsing
+    has_names: bool
+    name_refs: Vec<(u32, str)>     // `\k<name>` nodes, resolved once every group is known
+    ignore_case: bool
+    unicode: bool
+    depth: u32
+    known_props: Vec<(CharProp, (u64, u64))> = []
+}
+
+priv fn ReParser.add(mut p: ReParser, move nd: ReNode) -> u32 {
+    let id: u32 = p.nodes.len().to_u32()
+    p.nodes.push(move nd)
+    id
+}
+
+/// Node matching exactly `cp`.
+priv fn ReParser.add_char(mut p: ReParser, cp: u32) -> u32 {
+    // With /iu the letters k and s also match U+212A and U+017F
+    let wide: bool = p.ignore_case && p.unicode && (cp == 'k' || cp == 'K' || cp == 's' || cp == 'S')
+    if cp < 0x80u32 && !wide { return p.add(.Lit { b: cp.to_u8() }) }
+    p.add(.LitCp { cp: if p.ignore_case { fold_cp(cp, p.unicode) } else { cp } })
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn upper_cp(cp: u32) -> u32 {
+    if cp >= 0x80u32 { map_case_cp(UPPER_RANGES, cp) } else if cp >= 'a' && cp <= 'z' { cp - 32u32 } else { cp }
+}
+
+priv fn lower_cp(cp: u32) -> u32 {
+    if cp >= 0x80u32 { map_case_cp(LOWER_RANGES, cp) } else if cp >= 'A' && cp <= 'Z' { cp + 32u32 } else { cp }
+}
+
+/// What /i compares in place of `cp`: its upper case or, with /u, its simple case folding.
+priv fn fold_cp(cp: u32, unicode: bool) -> u32 {
+    if unicode {
+        return match cp {
+            0x131u32 => cp,
+            0x1FD3u32 => 0x390u32,
+            0x1FE3u32 => 0x3B0u32,
+            0xFB05u32 => 0xFB06u32,
+            _ => lower_cp(upper_cp(cp)),
+        }
+    }
+    let up: u32 = upper_cp(cp)
+    // Neither half of a surrogate pair has a case, and nothing outside ASCII folds into it
+    if cp >= 0x10000u32 || (cp >= 0x80u32 && up < 0x80u32) { cp } else { up }
+}
+
+/// The usual other member of the set of characters that fold to `f`.
+priv fn unfold_cp(f: u32, unicode: bool) -> u32 {
+    let o: u32 = if unicode { upper_cp(f) } else { lower_cp(f) }
+    if fold_cp(o, unicode) == f { o } else { f }
+}
+
+/// Every other character that has a case folding: (first, last).
+priv const FOLD_EXTRAS: [(u32, u32); 27] = [
+    (0xB5u32, 0xB5u32), (0x17Fu32, 0x17Fu32), (0x1C5u32, 0x1C5u32), (0x1C8u32, 0x1C8u32), (0x1CBu32, 0x1CBu32), (0x1F2u32, 0x1F2u32),
+    (0x345u32, 0x345u32), (0x3C2u32, 0x3C2u32), (0x3D0u32, 0x3D1u32), (0x3D5u32, 0x3D6u32), (0x3F0u32, 0x3F1u32), (0x3F4u32, 0x3F5u32),
+    (0x1C80u32, 0x1C88u32), (0x1E9Bu32, 0x1E9Bu32), (0x1E9Eu32, 0x1E9Eu32), (0x1F88u32, 0x1F8Fu32), (0x1F98u32, 0x1F9Fu32), (0x1FA8u32, 0x1FAFu32),
+    (0x1FBCu32, 0x1FBCu32), (0x1FBEu32, 0x1FBEu32), (0x1FCCu32, 0x1FCCu32), (0x1FD3u32, 0x1FD3u32), (0x1FE3u32, 0x1FE3u32), (0x1FFCu32, 0x1FFCu32),
+    (0x2126u32, 0x2126u32), (0x212Au32, 0x212Bu32), (0xFB05u32, 0xFB05u32),
+]
+
+priv fn is_re_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn re_hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u32() + 10u32
+    } else {
+        (b - 'A').to_u32() + 10u32
+    }
+}
+
+priv fn is_re_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_re_word_cp(cp: u32) -> bool {
+    (cp >= 'a' && cp <= 'z')
+        || (cp >= 'A' && cp <= 'Z')
+        || (cp >= '0' && cp <= '9')
+        || cp == '_'
+}
+
+priv fn is_re_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn is_re_space_cp(cp: u32) -> bool {
+    if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x0Bu32 || cp == 0x0Cu32 {
+        return true
+    }
+    cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+        || cp == 0xFEFFu32
+}
+
+priv fn is_line_term_cp(cp: u32) -> bool {
+    cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+priv fn decode_utf8_fwd(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 == 0xEFu8 && decode_js_esc_at(bytes, pos) is .Some(cp) { return (cp, 6u64) }
+    let n: u64 = bytes.len()
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1 < n {
+        let b1: u8 = bytes[pos + 1]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x1Fu8).to_u32()) << 6) | (b1 & 0x3Fu8).to_u32()
+            return (cp, 2u64)
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2 < n {
+        let b1: u8 = bytes[pos + 1]
+        let b2: u8 = bytes[pos + 2]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x0Fu8).to_u32()) << 12) | (((b1 & 0x3Fu8).to_u32()) << 6) | (b2 & 0x3Fu8).to_u32()
+            return (cp, 3u64)
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3 < n {
+        let b1: u8 = bytes[pos + 1]
+        let b2: u8 = bytes[pos + 2]
+        let b3: u8 = bytes[pos + 3]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x07u8).to_u32()) << 18)
+                | (((b1 & 0x3Fu8).to_u32()) << 12)
+                | (((b2 & 0x3Fu8).to_u32()) << 6)
+                | (b3 & 0x3Fu8).to_u32()
+            return (cp, 4u64)
+        }
+    }
+    (b0.to_u32(), 1u64)
+}
+
+priv fn decode_utf8_rev(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b_last: u8 = bytes[pos - 1]
+    if b_last < 0x80u8 {
+        return (b_last.to_u32(), 1u64)
+    }
+    if pos >= 6u64 && bytes[pos - 6u64] == 0xEFu8 && decode_js_esc_at(bytes, pos - 6u64) is .Some(cp) { return (cp, 6u64) }
+    let start: u64 = pos - 1
+    let steps: u64 = 0u64
+    while start > 0 && steps < 3u64 && (bytes[start] & 0xC0u8) == 0x80u8 {
+        start -= 1
+        steps += 1
+    }
+    let (cp, blen) = decode_utf8_fwd(bytes, start)
+    if start + blen == pos {
+        (cp, blen)
+    } else {
+        (b_last.to_u32(), 1u64)
+    }
+}
+
+priv fn is_line_term_at(bytes: [u8], pos: u64) -> bool {
+    if pos >= bytes.len() { return false }
+    let (cp, _) = decode_utf8_fwd(bytes, pos)
+    is_line_term_cp(cp)
+}
+
+priv fn is_line_term_before(bytes: [u8], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let (cp, _) = decode_utf8_rev(bytes, pos)
+    is_line_term_cp(cp)
+}
+
+priv fn match_cls_mask_cp(mask: u8, cp: u32, is_w: bool) -> bool {
+    if (mask & CLS_S) != 0u8 && is_re_space_cp(cp) { return true }
+    if (mask & CLS_NS) != 0u8 && !is_re_space_cp(cp) { return true }
+    let is_d: bool = cp >= '0' && cp <= '9'
+    if (mask & CLS_D) != 0u8 && is_d { return true }
+    if (mask & CLS_ND) != 0u8 && !is_d { return true }
+    if (mask & CLS_W) != 0u8 && is_w { return true }
+    (mask & CLS_NW) != 0u8 && !is_w
+}
+
+/// Capture groups in `pat`, and whether any has a name.
+priv fn re_count_groups(pat: [u8]) -> (u32, bool) {
+    let count: u32 = 0u32
+    let named: bool = false
+    let in_class: bool = false
+    let n: u64 = pat.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = pat[i]
+        if c == '\\' { i += 1 }
+        else if c == '[' { in_class = true }
+        else if c == ']' { in_class = false }
+        else if c == '(' && !in_class {
+            if i + 1 >= n || pat[i + 1] != '?' { count += 1u32 }
+            else if i + 3 < n && pat[i + 2] == '<' && pat[i + 3] != '=' && pat[i + 3] != '!' {
+                count += 1u32
+                named = true
+            }
+        }
+        i += 1
+    }
+    (count, named)
+}
+
+/// Character of the escape `\e`, with `p.pos` after the `e`.
+priv fn re_parse_escape_cp(mut p: ReParser, e: u8, in_class: bool) -> u32 fails { JsError } {
+    let n: u64 = p.pat.len()
+    if e >= '0' && e <= '7' && !p.unicode {
+        // Up to three octal digits, at most \377
+        let v: u32 = (e - '0').to_u32()
+        while p.pos < n && p.pat[p.pos] >= '0' && p.pat[p.pos] <= '7' && v < 32u32 {
+            v = v * 8u32 + (p.pat[p.pos] - '0').to_u32()
+            p.pos += 1
+        }
+        return v
+    }
+    match e {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'f' => 12u32,
+        'v' => 11u32,
+        '0' if p.pos >= n || !is_re_digit(p.pat[p.pos]) => 0u32,
+        'c' => {
+            let l: u8 = if p.pos < n { p.pat[p.pos] } else { ' ' }
+            if (ascii_lower(l) >= 'a' && ascii_lower(l) <= 'z') || (in_class && !p.unicode && (is_re_digit(l) || l == '_')) {
+                p.pos += 1
+                return (l % 32u8).to_u32()
+            }
+            if p.unicode { fail js_syntax_err(1, 1, "Invalid Unicode escape") }
+            // The backslash stands for itself
+            p.pos -= 1
+            '\\'
+        },
+        'x' => {
+            if p.pos + 2 <= n && is_re_hex(p.pat[p.pos]) && is_re_hex(p.pat[p.pos + 1]) {
+                let v: u32 = (re_hex_val(p.pat[p.pos]) << 4) | re_hex_val(p.pat[p.pos + 1])
+                p.pos += 2
+                v
+            } else if p.unicode {
+                fail js_syntax_err(1, 1, "Invalid escape")
+            } else {
+                'x'
+            }
+        },
+        'u' => {
+            if p.unicode && p.pos < n && p.pat[p.pos] == '{' {
+                let upos: u64 = p.pos + 1
+                let cp: u32 = 0u32
+                let ok: bool = false
+                while upos < n && is_re_hex(p.pat[upos]) {
+                    ok = true
+                    if cp <= 0x10FFFFu32 {
+                        cp = (cp << 4) | re_hex_val(p.pat[upos])
+                    }
+                    upos += 1
+                }
+                if !ok || upos >= n || p.pat[upos] != '}' || cp > 0x10FFFFu32 {
+                    fail js_syntax_err(1, 1, "Invalid Unicode escape")
+                }
+                p.pos = upos + 1
+                cp
+            } else if p.pos + 4 <= n && is_re_hex(p.pat[p.pos]) && is_re_hex(p.pat[p.pos + 1]) && is_re_hex(p.pat[p.pos + 2]) && is_re_hex(p.pat[p.pos + 3]) {
+                let cp: u32 = (re_hex_val(p.pat[p.pos]) << 12)
+                    | (re_hex_val(p.pat[p.pos + 1]) << 8)
+                    | (re_hex_val(p.pat[p.pos + 2]) << 4)
+                    | re_hex_val(p.pat[p.pos + 3])
+                p.pos += 4
+                // Combine surrogate pair `\uD83D\uDE00` in unicode mode
+                if p.unicode && cp >= 0xD800u32 && cp <= 0xDBFFu32 && p.pos + 6 <= n && p.pat[p.pos] == '\\' && p.pat[p.pos + 1] == 'u'
+                    && is_re_hex(p.pat[p.pos + 2]) && is_re_hex(p.pat[p.pos + 3]) && is_re_hex(p.pat[p.pos + 4]) && is_re_hex(p.pat[p.pos + 5]) {
+                    let lo: u32 = (re_hex_val(p.pat[p.pos + 2]) << 12)
+                        | (re_hex_val(p.pat[p.pos + 3]) << 8)
+                        | (re_hex_val(p.pat[p.pos + 4]) << 4)
+                        | re_hex_val(p.pat[p.pos + 5])
+                    if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                        p.pos += 6
+                        return 0x10000u32 + ((cp - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                    }
+                }
+                cp
+            } else if p.unicode {
+                fail js_syntax_err(1, 1, "Invalid Unicode escape")
+            } else {
+                'u'
+            }
+        },
+        'k' if p.has_names => fail js_syntax_err(1, 1, "Invalid named reference"),
+        _ => {
+            if p.unicode && !(is_syntax_char(e) || (in_class && e == '-')) { fail js_syntax_err(1, 1, if e == 'k' { "Invalid named reference" } else { "Invalid escape" }) }
+            let (cp, blen) = decode_utf8_fwd(p.pat, p.pos - 1)
+            p.pos += blen - 1
+            cp
+        },
+    }
+}
+
+/// The rest of `\p{...}`, with `p.pos` after the `p`.
+priv fn re_parse_prop(mut p: ReParser) -> CharProp fails { JsError } {
+    let from: u64 = p.pos + 1u64
+    let to: u64 = from
+    let eq: Option<u64> = .None
+    while to < p.pat.len() && (is_re_word_cp(p.pat[to].to_u32()) || (p.pat[to] == '=' && eq.is_none())) {
+        if p.pat[to] == '=' { eq = .Some(to) }
+        to += 1u64
+    }
+    if p.pos < p.pat.len() && p.pat[p.pos] == '{' && to < p.pat.len() && p.pat[to] == '}' {
+        p.pos = to + 1u64
+        let name: str = p.pat[from..(eq ?? to)].to_str() ?? ""
+        let value: Option<str> = if eq is .Some(at) { .Some(p.pat[at + 1u64..to].to_str() ?? "") } else { .None }
+        if char_prop(name, value) is .Some(prop) { return prop }
+    }
+    fail js_syntax_err(1, 1, "Invalid property name")
+}
+
+priv fn is_syntax_char(b: u8) -> bool {
+    match b { '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => true, _ => false }
+}
+
+priv fn re_parse_group_name(mut p: ReParser) -> str fails { JsError } {
+    let n: u64 = p.pat.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    while p.pos < n && p.pat[p.pos] != '>' {
+        let (cp, blen) = decode_utf8_fwd(p.pat, p.pos)
+        p.pos += blen
+        if cp == '\\' {
+            if p.pos >= n || p.pat[p.pos] != 'u' { fail js_syntax_err(1, 1, "Invalid capture group name") }
+            p.pos += 1
+            // Names may use the /u escapes with or without the flag
+            let unicode: bool = p.unicode
+            p.unicode = true
+            defer p.unicode = unicode
+            cp = re_parse_escape_cp(mut p, 'u', false)?
+        }
+        if !is_ident_cp(cp, out.len() == 0u64) {
+            fail js_syntax_err(1, 1, "Invalid capture group name")
+        }
+        utf8_encode_cp(cp, mut out)
+    }
+    if p.pos >= n { fail js_syntax_err(1, 1, "Invalid capture group name") }
+    if out.len() == 0u64 { fail js_syntax_err(1, 1, "Invalid capture group name") }
+    p.pos += 1 // skip '>'
+    out.to_str() catch {
+        std.Malformed { .. } => fail js_syntax_err(1, 1, "invalid UTF-8 in capture group name")
+    }
+}
+
+/// One member of a class: its character, or None after adding a set such as `\d` to `mask` or `props`.
+priv fn re_parse_class_atom(mut p: ReParser, mut mask: u8, mut props: Vec<(CharProp, bool)>) -> Option<u32> fails { JsError } {
+    if p.pat[p.pos] == '\\' && p.pos + 1 >= p.pat.len() { fail js_syntax_err(1, 1, "\\ at end of pattern") }
+    if p.pat[p.pos] != '\\' {
+        let (cp, blen) = decode_utf8_fwd(p.pat, p.pos)
+        p.pos += blen
+        return .Some(cp)
+    }
+    let e: u8 = p.pat[p.pos + 1]
+    p.pos += 2
+    let set: u8 = re_class_escape(e)
+    mask = mask | set
+    if set != 0u8 { return .None }
+    if p.unicode && (e == 'p' || e == 'P') {
+        props.push((re_parse_prop(mut p)?, e == 'P'))
+        return .None
+    }
+    // Inside [...], \b is backspace
+    .Some(if e == 'b' { 8u32 } else { re_parse_escape_cp(mut p, e, true)? })
+}
+
+/// Set named by the escape `\e`, or 0.
+priv fn re_class_escape(e: u8) -> u8 {
+    match e { 's' => CLS_S, 'S' => CLS_NS, 'd' => CLS_D, 'D' => CLS_ND, 'w' => CLS_W, 'W' => CLS_NW, _ => 0u8 }
+}
+
+priv fn re_parse_class(mut p: ReParser) -> u32 fails { JsError } {
+    p.pos += 1 // skip '['
+    let n: u64 = p.pat.len()
+    let neg: bool = false
+    if p.pos < n && p.pat[p.pos] == '^' {
+        neg = true
+        p.pos += 1
+    }
+    let chars: Vec<u32> = []
+    let ranges: Vec<(u32, u32)> = []
+    let cls_mask: u8 = 0u8
+    let props: Vec<(CharProp, bool)> = []
+    let closed: bool = false
+    while p.pos < n {
+        let c: u8 = p.pat[p.pos]
+        if c == ']' {
+            p.pos += 1
+            closed = true
+            break
+        }
+        let lo: Option<u32> = re_parse_class_atom(mut p, mut cls_mask, mut props)?
+        if p.pos + 1 >= n || p.pat[p.pos] != '-' || p.pat[p.pos + 1] == ']' {
+            if lo is .Some(cp) { chars.push(cp) }
+            continue
+        }
+        p.pos += 1 // skip '-'
+        let hi: Option<u32> = re_parse_class_atom(mut p, mut cls_mask, mut props)?
+        if lo is .Some(a) && hi is .Some(b) {
+            if a > b { fail js_syntax_err(1, 1, "Range out of order in character class") }
+            ranges.push((a, b))
+            continue
+        }
+        // A set is no end of a range, so the `-` stands for itself
+        if p.unicode { fail js_syntax_err(1, 1, "Invalid character class") }
+        chars.push('-')
+        if lo is .Some(a) { chars.push(a) }
+        if hi is .Some(b) { chars.push(b) }
+    }
+    if !closed {
+        fail js_syntax_err(1, 1, "Unterminated character class")
+    }
+    p.add_class(neg, move chars, move ranges, cls_mask, move props)
+}
+
+priv fn ReParser.add_class(mut p: ReParser, neg: bool, move chars: Vec<u32>, move ranges: Vec<(u32, u32)>, cls_mask: u8, move props: Vec<(CharProp, bool)>) -> u32 {
+    if p.ignore_case {
+        // `chars` are compared folded. A range is tested with both cases of a character, which misses the extras, and so is a property.
+        for c in mut chars { c = fold_cp(c, p.unicode) }
+        for ex in FOLD_EXTRAS {
+            for cp in ex.0..=ex.1 {
+                if in_ranges(ranges, cp) || in_props(props, cp) { chars.push(fold_cp(cp, p.unicode)) }
+            }
+        }
+    }
+    let (lo, hi) = p.class_bits(neg, chars, ranges, cls_mask, props)
+    p.add(.Class { neg, chars, ranges, cls_mask, props, lo, hi })
+}
+
+/// The bits from `a` to `b`, both included and at most 127, of 128 bits.
+priv fn bit_span(a: u32, b: u32) -> (u64, u64) {
+    let lo: u64 = if a < 64u32 { bits_below(if b < 63u32 { b + 1u32 } else { 64u32 }) & ~bits_below(a) } else { 0u64 }
+    let hi: u64 = if b >= 64u32 { bits_below(b - 63u32) & ~bits_below(if a > 64u32 { a - 64u32 } else { 0u32 }) } else { 0u64 }
+    (lo, hi)
+}
+
+priv fn bits_below(n: u32) -> u64 { if n >= 64u32 { std.u64.MAX } else { (1u64 << n.to_u64()) - 1u64 } }
+
+priv const UPPER_BITS: u64 = 0x07FF_FFFEu64   // A to Z, in the bits of 64 to 127
+
+/// Which ASCII characters a class holds, as `re_match_cp_class_flags` tells it for each.
+priv fn ReParser.class_bits(mut p: ReParser, neg: bool, chars: [u32], ranges: [(u32, u32)], cls_mask: u8, props: [(CharProp, bool)]) -> (u64, u64) {
+    let (lo, hi) = (0u64, 0u64)
+    for c in chars { if c < 64u32 { lo = lo | (1u64 << c.to_u64()) } else if c < 128u32 { hi = hi | (1u64 << (c - 64u32).to_u64()) } }
+    if p.ignore_case {
+        // `chars` are folded, so what counts is the case letters fold to
+        let letters: u64 = (if p.unicode { hi >> 32u64 } else { hi }) & UPPER_BITS
+        hi = (hi & ~(UPPER_BITS | (UPPER_BITS << 32u64))) | letters | (letters << 32u64)
+    }
+    let rest: u64 = 0u64
+    for r in ranges {
+        if r.0 > 127u32 { continue }
+        let (l, h) = bit_span(r.0, if r.1 < 127u32 { r.1 } else { 127u32 })
+        lo = lo | l
+        rest = rest | h
+    }
+    for prop in props {
+        let (l, h) = p.prop_bits(prop.0)
+        lo = lo | (if prop.1 { ~l } else { l })
+        rest = rest | (if prop.1 { ~h } else { h })
+    }
+    if p.ignore_case { rest = rest | ((rest & UPPER_BITS) << 32u64) | ((rest >> 32u64) & UPPER_BITS) }
+    hi = hi | rest
+    if cls_mask != 0u8 {
+        let space: u64 = 0x1_0000_3E00u64
+        let digit: u64 = 0x03FF_0000_0000_0000u64
+        let word: u64 = 0x07FF_FFFE_87FF_FFFEu64
+        if cls_mask & CLS_S != 0u8 { lo = lo | space }
+        if cls_mask & CLS_NS != 0u8 { lo = lo | ~space; hi = std.u64.MAX }
+        if cls_mask & CLS_D != 0u8 { lo = lo | digit }
+        if cls_mask & CLS_ND != 0u8 { lo = lo | ~digit; hi = std.u64.MAX }
+        if cls_mask & CLS_W != 0u8 { lo = lo | digit; hi = hi | word }
+        if cls_mask & CLS_NW != 0u8 { lo = lo | ~digit; hi = hi | ~word }
+    }
+    if neg { (~lo, ~hi) } else { (lo, hi) }
+}
+
+/// Which ASCII characters have a property. Remembers a few, since looking 128 of them up takes long.
+priv fn ReParser.prop_bits(mut p: ReParser, prop: CharProp) -> (u64, u64) {
+    for known in p.known_props { if known.0 == prop { return known.1 } }
+    let (lo, hi) = (0u64, 0u64)
+    for b in 0u32..64u32 {
+        if prop.has(b) { lo = lo | (1u64 << b.to_u64()) }
+        if prop.has(b + 64u32) { hi = hi | (1u64 << b.to_u64()) }
+    }
+    if p.known_props.len() < 32u64 { p.known_props.push((prop, (lo, hi))) }
+    (lo, hi)
+}
+
+@inline(always)
+priv fn ascii_bit(lo: u64, hi: u64, b: u8) -> bool {
+    if b < 64u8 { ((lo >> b.to_u64()) & 1u64) != 0u64 } else { ((hi >> (b - 64u8).to_u64()) & 1u64) != 0u64 }
+}
+
+priv fn re_match_cp_class_flags(ignore_case: bool, unicode: bool, neg: bool, chars: [u32], ranges: [(u32, u32)], cls_mask: u8, props: [(CharProp, bool)], cp: u32) -> bool {
+    let is_w: bool = is_re_word_cp(cp) || (ignore_case && unicode && (cp == 0x17Fu32 || cp == 0x212Au32))
+    let matched: bool = cls_mask != 0u8 && match_cls_mask_cp(cls_mask, cp, is_w)
+    if !matched {
+        let f: u32 = if ignore_case { fold_cp(cp, unicode) } else { cp }
+        for ch in chars {
+            if ch == f { matched = true; break }
+        }
+        if !matched && (!ranges.is_empty() || !props.is_empty()) {
+            matched = in_ranges(ranges, f) || in_props(props, f)
+            if !matched && ignore_case {
+                let other: u32 = unfold_cp(f, unicode)
+                matched = in_ranges(ranges, other) || in_props(props, other)
+            }
+        }
+    }
+    matched != neg
+}
+
+/// Is `cp` in one of `props`, or outside one that is negated?
+priv fn in_props(props: [(CharProp, bool)], cp: u32) -> bool {
+    for p in props { if p.0.has(cp) != p.1 { return true } }
+    false
+}
+
+priv fn in_ranges(ranges: [(u32, u32)], cp: u32) -> bool {
+    for r in ranges { if cp >= r.0 && cp <= r.1 { return true } }
+    false
+}
+
+priv fn re_parse_uint(pat: [u8], pos0: u64) -> (u32, u64, bool) {
+    let pos: u64 = pos0
+    let val: u64 = 0u64
+    let ok: bool = false
+    while pos < pat.len() && is_re_digit(pat[pos]) {
+        ok = true
+        val = val * 10u64 + (pat[pos] - '0').to_u64()
+        if val > 0x7FFF_FFFFu64 { val = 0x7FFF_FFFFu64 }
+        pos += 1
+    }
+    (val.to_u32(), pos, ok)
+}
+
+/// `{n}`, `{n,}` or `{n,m}` at `pos0`: (min, max, end).
+priv fn re_parse_braces(pat: [u8], pos0: u64) -> Option<(u32, u32, u64)> {
+    let (lo, p1, ok) = re_parse_uint(pat, pos0 + 1)
+    if !ok || p1 >= pat.len() { return .None }
+    if pat[p1] == '}' { return .Some((lo, lo, p1 + 1)) }
+    if pat[p1] != ',' { return .None }
+    let (hi, p2, bounded) = re_parse_uint(pat, p1 + 1)
+    if p2 >= pat.len() || pat[p2] != '}' { return .None }
+    .Some((lo, if bounded { hi } else { 0xFFFF_FFFFu32 }, p2 + 1))
+}
+
+/// The rest of a group whose `(`, `(?:`, `(?=` and so on has been read.
+priv fn re_parse_group_body(mut p: ReParser) -> u32 fails { JsError } {
+    let inner: u32 = re_parse_alt(mut p)?
+    if p.pos >= p.pat.len() { fail js_syntax_err(1, 1, "Unterminated group") }
+    p.pos += 1 // `re_parse_alt` only stops at a ')'
+    inner
+}
+
+priv fn re_parse_alt(mut p: ReParser) -> u32 fails { JsError } {
+    p.depth += 1u32
+    if p.depth > MAX_RE_PARSE_DEPTH { fail js_syntax_err(1, 1, "Regular expression too large") }
+    defer { p.depth -= 1u32 }
+    let branches: Vec<u32> = [re_parse_seq(mut p)?]
+    while p.pos < p.pat.len() && p.pat[p.pos] == '|' {
+        p.pos += 1
+        branches.push(re_parse_seq(mut p)?)
+    }
+    if branches.len() == 1 { branches[0] } else { p.add(.Alt { branches }) }
+}
+
+priv fn re_parse_seq(mut p: ReParser) -> u32 fails { JsError } {
+    let items: Vec<u32> = []
+    let n: u64 = p.pat.len()
+    while p.pos < n {
+        let c: u8 = p.pat[p.pos]
+        if c == '|' || c == ')' { break }
+        let g_before: u32 = p.num_groups
+        let quantifiable: bool = true
+        let atom: u32 = match c {
+            '^' => { p.pos += 1; quantifiable = false; p.add(.AnchorStart) },
+            '$' => { p.pos += 1; quantifiable = false; p.add(.AnchorEnd) },
+            '.' => { p.pos += 1; p.add(.Any) },
+            '[' => re_parse_class(mut p)?,
+            '*' | '+' | '?' => fail js_syntax_err(1, 1, "Nothing to repeat"),
+            '{' if re_parse_braces(p.pat, p.pos).is_some() => fail js_syntax_err(1, 1, "Nothing to repeat"),
+            '{' | '}' | ']' if p.unicode => fail js_syntax_err(1, 1, "Lone quantifier brackets"),
+            '(' => {
+                p.pos += 1
+                let kind: u8 = if p.pos + 1 < n && p.pat[p.pos] == '?' { p.pat[p.pos + 1] } else { 0u8 }
+                let behind: u8 = if kind == '<' && p.pos + 2 < n { p.pat[p.pos + 2] } else { 0u8 }
+                if kind == ':' {
+                    p.pos += 2
+                    re_parse_group_body(mut p)?
+                } else if kind == '=' || kind == '!' {
+                    p.pos += 2
+                    if p.unicode { quantifiable = false }
+                    let inner: u32 = re_parse_group_body(mut p)?
+                    p.add(.Look { inner, neg: kind == '!', behind: false })
+                } else if behind == '=' || behind == '!' {
+                    p.pos += 3
+                    quantifiable = false
+                    let inner: u32 = re_parse_group_body(mut p)?
+                    p.add(.Look { inner, neg: behind == '!', behind: true })
+                } else {
+                    p.num_groups += 1u32
+                    let gidx: u32 = p.num_groups
+                    if kind == '<' {
+                        p.pos += 2
+                        p.group_names.push((re_parse_group_name(mut p)?, gidx))
+                    } else if p.pos < n && p.pat[p.pos] == '?' {
+                        fail js_syntax_err(1, 1, "Invalid group")
+                    }
+                    let inner: u32 = re_parse_group_body(mut p)?
+                    p.add(.Group { idx: gidx, inner })
+                }
+            },
+            '\\' => {
+                if p.pos + 1 >= n {
+                    fail js_syntax_err(1, 1, "\\ at end of pattern")
+                } else {
+                    let e: u8 = p.pat[p.pos + 1]
+                    p.pos += 2
+                    match e {
+                        's' | 'S' | 'd' | 'D' | 'w' | 'W' => p.add_class(false, [], [], re_class_escape(e), []),
+                        'p' | 'P' if p.unicode => {
+                            let prop: CharProp = re_parse_prop(mut p)?
+                            p.add_class(false, [], [], 0u8, [(prop, e == 'P')])
+                        },
+                        'b' | 'B' => { quantifiable = false; p.add(.WordBound { neg: e == 'B' }) },
+                        'k' if (p.unicode || p.has_names) && p.pos < n && p.pat[p.pos] == '<' => {
+                            p.pos += 1
+                            let gname: str = re_parse_group_name(mut p)?
+                            let nid: u32 = p.add(.Backref { idx: 0u32 })
+                            p.name_refs.push((nid, gname))
+                            nid
+                        },
+                        _ => {
+                            let (idx, after, _) = if e == '0' { (0u32, 0u64, false) } else { re_parse_uint(p.pat, p.pos - 1) }
+                            if idx > 0u32 && idx <= p.group_count {
+                                p.pos = after
+                                p.add(.Backref { idx })
+                            } else {
+                                p.add_char(re_parse_escape_cp(mut p, e, false)?)
+                            }
+                        },
+                    }
+                }
+            },
+            _ => {
+                let (cp, blen) = decode_utf8_fwd(p.pat, p.pos)
+                p.pos += blen
+                p.add_char(cp)
+            },
+        }
+        let g_lo: u32 = g_before + 1u32
+        let g_hi: u32 = p.num_groups
+
+        // Check postfix quantifier: *, +, ?, {n}, {n,}, {n,m} + optional lazy `?`
+        let quant: Option<(u32, u32, u64)> = if p.pos >= n { .None } else {
+            match p.pat[p.pos] {
+                '*' => .Some((0u32, 0xFFFF_FFFFu32, p.pos + 1)),
+                '+' => .Some((1u32, 0xFFFF_FFFFu32, p.pos + 1)),
+                '?' => .Some((0u32, 1u32, p.pos + 1)),
+                '{' => {
+                    let q: Option<(u32, u32, u64)> = re_parse_braces(p.pat, p.pos)
+                    if q.is_none() && p.unicode { fail js_syntax_err(1, 1, "Incomplete quantifier") }
+                    q
+                },
+                _ => .None,
+            }
+        }
+        if quant is .Some((min, max, after)) {
+            if !quantifiable { fail js_syntax_err(1, 1, if p.nodes[atom.to_u64()] is .Look { .. } { "Invalid quantifier" } else { "Nothing to repeat" }) }
+            if min > max { fail js_syntax_err(1, 1, "numbers out of order in {} quantifier") }
+            let lazy: bool = after < n && p.pat[after] == '?'
+            p.pos = if lazy { after + 1 } else { after }
+            atom = p.add(.Quant { inner: atom, min, max, lazy, g_lo, g_hi })
+        }
+        items.push(atom)
+    }
+    if items.is_empty() { p.add(.Empty) }
+    else if items.len() == 1 { items[0] }
+    else { p.add(.Seq { items }) }
+}
+
+/// `flags` in the order `RegExp.prototype.flags` lists them.
+priv fn regex_flags_in_order(flags: str) -> str {
+    if flags.is_empty() { return "" }
+    if flags.len() == 1u64 && "dgimsuy".contains(flags) { return flags.clone() }
+    let out: str = ""
+    for f in ["d", "g", "i", "m", "s", "u", "y"] {
+        if flags.contains(f) { out.push(f) }
+    }
+    out
+}
+
+/// `RegExp.prototype.source`: a pattern that reads back as the same RegExp between slashes.
+priv fn regex_source(pat: str) -> str {
+    if pat.is_empty() { return "(?:)" }
+    let bytes: [u8] = pat
+    let n: u64 = bytes.len()
+    // Ordinary patterns already have their source spelling. Only the
+    // slash and line terminators can need escapes (including U+2028/9).
+    for b in bytes {
+        if b == '/' || b == '\n' || b == '\r' || b == 0xE2u8 { break }
+    } else { return pat.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8)
+    let in_class: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        // U+2028 and U+2029 are E2 80 A8 and E2 80 A9
+        let wide: bool = b == 0xE2u8 && i + 2 < n && bytes[i + 1] == 0x80u8 && (bytes[i + 2] == 0xA8u8 || bytes[i + 2] == 0xA9u8)
+        if b == '\n' || b == '\r' || wide {
+            if !escaped { out.push_byte('\\') }
+            out.push_str(if b == '\n' { "n" } else if b == '\r' { "r" } else if bytes[i + 2] == 0xA8u8 { "u2028" } else { "u2029" })
+            i += if wide { 3u64 } else { 1u64 }
+            escaped = false
+            continue
+        }
+        if b == '/' && !escaped && !in_class { out.push_byte('\\') }
+        out.push_byte(b)
+        if !escaped && b == '[' { in_class = true } else if !escaped && b == ']' { in_class = false }
+        escaped = !escaped && b == '\\'
+        i += 1
+    }
+    out.to_str() ?? pat.clone()
+}
+
+/// Native stack that compiling `pat` can take: its groups nest.
+priv fn regex_stack(pat: str) -> u64 {
+    let groups: u64 = 0u64
+    let bytes: [u8] = pat
+    for b in bytes { if b == '(' && groups < MAX_RE_PARSE_DEPTH.to_u64() { groups += 1u64 } }
+    (groups + 1u64) * RE_PARSE_FRAME
+}
+
+priv fn bad_regex_flags(flags: str) -> str { "Invalid flags supplied to RegExp constructor '$flags'" }
+
+pub fn regex_compile(pat: str, flags: str) -> Regex fails { JsError } {
+    compiled_regex(pat, flags) catch {
+        JsError.Syntax { msg, line, col } if !msg.starts_with("Invalid flags") => fail js_syntax_err(line, col, "Invalid regular expression: /$pat/$flags: $msg"),
+        e => fail e,
+    }
+}
+
+priv fn compiled_regex(pat: str, flags: str) -> Regex fails { JsError } {
+    if pat.len() > MAX_RE_PATTERN { fail js_syntax_err(1, 1, "RegExp too big") }
+    let fb: [u8] = flags
+    let has_indices: bool = false
+    let global: bool = false
+    let ignore_case: bool = false
+    let multiline: bool = false
+    let dot_all: bool = false
+    let sticky: bool = false
+    let unicode: bool = false
+    for b in fb {
+        if b == 'g' {
+            if global { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            global = true
+        } else if b == 'i' {
+            if ignore_case { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            ignore_case = true
+        } else if b == 'm' {
+            if multiline { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            multiline = true
+        } else if b == 's' {
+            if dot_all { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            dot_all = true
+        } else if b == 'y' {
+            if sticky { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            sticky = true
+        } else if b == 'u' {
+            if unicode { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            unicode = true
+        } else if b == 'd' {
+            if has_indices { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            has_indices = true
+        } else if b == 'v' {
+            if flags.contains("u") { fail js_syntax_err(1, 1, bad_regex_flags(flags)) }
+            fail js_syntax_err(1, 1, "the 'v' flag is not supported in RegExp")
+        } else {
+            fail js_syntax_err(1, 1, bad_regex_flags(flags))
+        }
+    }
+
+    let (group_count, has_names) = re_count_groups(pat)
+    let p: ReParser = ReParser {
+        pat,
+        pos: 0u64,
+        nodes: [],
+        num_groups: 0u32,
+        group_names: [],
+        group_count,
+        has_names,
+        name_refs: [],
+        ignore_case,
+        unicode,
+        depth: 0u32,
+    }
+    let root: u32 = re_parse_alt(mut p)?
+    if p.pos < p.pat.len() {
+        fail js_syntax_err(1, 1, "Unmatched ')'")
+    }
+
+    // Sorted, so that thousands of names don't take quadratic time
+    let names: Vec<(str, u64)> = Vec.with_capacity(p.group_names.len())
+    for g in p.group_names { names.push((g.0.clone(), g.1.to_u64())) }
+    sort_names(mut names)
+    for i in 1u64..names.len() {
+        if names[i].0 == names[i - 1].0 { fail js_syntax_err(1, 1, "Duplicate capture group name") }
+    }
+    for r in p.name_refs {
+        let lo: u64 = 0u64
+        let hi: u64 = names.len()
+        while lo < hi {
+            let mid: u64 = (lo + hi) / 2u64
+            if names[mid].0 < r.1 { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= names.len() || names[lo].0 != r.1 { fail js_syntax_err(1, 1, "Invalid named capture referenced") }
+        p.nodes[r.0.to_u64()] = .Backref { idx: names[lo].1.to_u32() }
+    }
+
+    let sets: Vec<(u64, u64)> = []
+    let lead_wide: bool = false
+    let _ = re_lead(p.nodes.view_of(), root, ignore_case, dot_all, 0u32, mut sets, mut lead_wide)
+    if sets.is_empty() {
+        let (lo, hi, wide, empty) = re_start_set(p.nodes.view_of(), root, ignore_case, dot_all, 0u32)
+        if !empty { sets.push((lo, hi)); lead_wide = wide }
+    }
+    let lead: Vec<LeadSet> = []
+    for q in sets { lead.push(lead_set(q.0, q.1)) }
+    let (req_byte, req_at_start, pre_lo, pre_hi, has_pre_ascii) = re_find_req_byte(p.nodes.view_of(), root, ignore_case)
+
+    let runs: Vec<ReRun> = []
+    let run_steps: u64 = 0u64
+    if p.nodes.len() <= 128u64 {
+        // Include the final dispatch with neither a node nor a continuation.
+        if re_plan(p.nodes.view_of(), root, mut runs, ignore_case, dot_all, 0u32) is .Some(cost) { run_steps = 1u64 + cost }
+        else { runs = [] }
+    }
+    let words: Option<ReWords> = if multiline { .None } else { re_words(p.nodes.view_of(), root, ignore_case) }
+    Regex {
+        stack_bytes: regex_stack(pat),
+        compile_steps: regex_compile_steps(pat, flags),
+        runs,
+        run_steps,
+        words,
+        pattern: pat.clone(),
+        flags: flags.clone(),
+        num_groups: p.num_groups,
+        group_names: p.group_names,
+        has_indices,
+        global,
+        ignore_case,
+        multiline,
+        dot_all,
+        sticky,
+        unicode,
+        nodes: p.nodes,
+        root,
+        lead,
+        lead_wide,
+        min_len: re_min_len(p.nodes.view_of(), root, 0u32),
+        anchored: !multiline && re_anchored(p.nodes.view_of(), root, 0u32),
+        req_byte,
+        req_at_start,
+        pre_lo,
+        pre_hi,
+        has_pre_ascii,
+    }
+}
+
+priv fn set_ascii_bit(lo: u64, hi: u64, b: u8) -> (u64, u64) {
+    let l: u64 = if b < 64u8 { lo | (1u64 << b.to_u64()) } else { lo }
+    let h: u64 = if b >= 64u8 && b < 128u8 { hi | (1u64 << (b - 64u8).to_u64()) } else { hi }
+    (l, h)
+}
+
+/// Compute the set of bytes that may start a match of `nid`: `(ascii_lo, ascii_hi, may_match_non_ascii, nullable)`.
+priv fn re_start_set(nodes: [ReNode], nid: u32, ignore_case: bool, dot_all: bool, depth: u32) -> (u64, u64, bool, bool) {
+    if depth > 64u32 { return (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, true, true) }
+    match nodes[nid.to_u64()] {
+        .Empty | .AnchorStart | .AnchorEnd | .WordBound { .. } | .Look { .. } => (0u64, 0u64, false, true),
+        .Backref { .. } => (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, true, true),
+        .Lit { b } => {
+            let (lo, hi) = set_ascii_bit(0u64, 0u64, b)
+            if ignore_case {
+                let al: u8 = ascii_lower(b)
+                if al >= 'a' && al <= 'z' {
+                    let (l2, h2) = set_ascii_bit(lo, hi, al)
+                    let (l3, h3) = set_ascii_bit(l2, h2, al - 32u8)
+                    return (l3, h3, false, false)
+                }
+            }
+            (lo, hi, false, false)
+        },
+        .LitCp { cp } => {
+            if cp < 128u32 && !ignore_case {
+                let (lo, hi) = set_ascii_bit(0u64, 0u64, cp.to_u8())
+                return (lo, hi, false, false)
+            }
+            (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, true, false)
+        },
+        .Any => {
+            let lo: u64 = if dot_all { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 ^ ((1u64 << 10u64) | (1u64 << 13u64)) }
+            (lo, 0xFFFF_FFFF_FFFF_FFFFu64, true, false)
+        },
+        .Class { neg, chars, ranges, cls_mask, props, lo, hi } => {
+            let non_ascii: bool = neg || ignore_case || !props.is_empty() || (cls_mask & (CLS_S | CLS_NS | CLS_ND | CLS_NW)) != 0u8
+            if !non_ascii {
+                for ch in chars { if ch >= 128u32 { non_ascii = true; break } }
+            }
+            if !non_ascii {
+                for r in ranges { if r.1 >= 128u32 { non_ascii = true; break } }
+            }
+            (lo, hi, non_ascii, false)
+        },
+        .Group { inner, .. } => re_start_set(nodes, inner, ignore_case, dot_all, depth + 1u32),
+        .Quant { inner, min, .. } => {
+            let (lo, hi, na, nu) = re_start_set(nodes, inner, ignore_case, dot_all, depth + 1u32)
+            (lo, hi, na, nu || min == 0u32)
+        },
+        .Seq { items } => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            let na: bool = false
+            for it in items {
+                let (ilo, ihi, ina, inu) = re_start_set(nodes, it, ignore_case, dot_all, depth + 1u32)
+                lo = lo | ilo
+                hi = hi | ihi
+                if ina { na = true }
+                if !inu { return (lo, hi, na, false) }
+            }
+            (lo, hi, na, true)
+        },
+        .Alt { branches } => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            let na: bool = false
+            let nu: bool = false
+            for br in branches {
+                let (blo, bhi, bna, bnu) = re_start_set(nodes, br, ignore_case, dot_all, depth + 1u32)
+                lo = lo | blo
+                hi = hi | bhi
+                if bna { na = true }
+                if bnu { nu = true }
+            }
+            (lo, hi, na, nu)
+        },
+    }
+}
+
+/// Append the sets of the characters `nid` always starts with to `sets`. False when what follows `nid` is at no fixed
+/// place: then nothing more can be appended. Nor can it after a character that may take more than one byte (`wide`).
+priv fn re_lead(nodes: [ReNode], nid: u32, ignore_case: bool, dot_all: bool, depth: u32, mut sets: Vec<(u64, u64)>, mut wide: bool) -> bool {
+    if depth > 32u32 || sets.len() >= MAX_LEAD { return false }
+    match nodes[nid.to_u64()] {
+        .Empty | .AnchorStart | .AnchorEnd | .WordBound { .. } | .Look { .. } => true,
+        .Lit { .. } | .LitCp { .. } | .Any | .Class { .. } => {
+            let (lo, hi, non_ascii, _) = re_start_set(nodes, nid, ignore_case, dot_all, depth)
+            sets.push((lo, hi))
+            wide = non_ascii
+            !non_ascii
+        },
+        .Backref { .. } => false,
+        .Group { inner, .. } => re_lead(nodes, inner, ignore_case, dot_all, depth + 1u32, mut sets, mut wide),
+        .Quant { inner, min, max, .. } => {
+            if min == 0u32 { return false }
+            if !re_lead(nodes, inner, ignore_case, dot_all, depth + 1u32, mut sets, mut wide) { return false }
+            min == 1u32 && max == 1u32
+        },
+        .Seq { items } => {
+            for it in items {
+                if !re_lead(nodes, it, ignore_case, dot_all, depth + 1u32, mut sets, mut wide) { return false }
+            }
+            true
+        },
+        .Alt { branches } => {
+            // Each place of all the branches together, as far as the shortest is certain
+            let at: u64 = sets.len()
+            let all: Vec<(u64, u64)> = []
+            let same: bool = true
+            for i in 0u64..branches.len() {
+                let mine: Vec<(u64, u64)> = []
+                let mine_wide: bool = false
+                if !re_lead(nodes, branches[i], ignore_case, dot_all, depth + 1u32, mut mine, mut mine_wide) { same = false }
+                if i > 0u64 && mine.len() != all.len() { same = false }
+                if i == 0u64 { all = mine.clone() }
+                let short: u64 = std.num.min(all.len(), mine.len())
+                // A wide character counts only if its place is still there
+                if mine_wide && mine.len() == short { wide = true } else if all.len() > short { wide = false }
+                all.truncate(short)
+                for j in 0u64..short { all[j] = (all[j].0 | mine[j].0, all[j].1 | mine[j].1) }
+            }
+            for q in all { if sets.len() < MAX_LEAD { sets.push(q) } else { same = false; wide = false } }
+            same && !wide && sets.len() > at
+        },
+    }
+}
+
+/// Fewest bytes a match of `nid` takes; a character takes at least one.
+priv fn re_min_len(nodes: [ReNode], nid: u32, depth: u32) -> u64 {
+    if depth > 64u32 { return 0u64 }
+    match nodes[nid.to_u64()] {
+        .Empty | .AnchorStart | .AnchorEnd | .WordBound { .. } | .Look { .. } | .Backref { .. } => 0u64,
+        .Lit { .. } | .LitCp { .. } | .Any | .Class { .. } => 1u64,
+        .Group { inner, .. } => re_min_len(nodes, inner, depth + 1u32),
+        // More than a text can have stays more than that
+        .Quant { inner, min, .. } => std.num.min(re_min_len(nodes, inner, depth + 1u32) * min.to_u64(), 0xFFFF_FFFFu64),
+        .Seq { items } => {
+            let n: u64 = 0u64
+            for it in items { n = std.num.min(n + re_min_len(nodes, it, depth + 1u32), 0xFFFF_FFFFu64) }
+            n
+        },
+        .Alt { branches } => {
+            let n: u64 = 0xFFFF_FFFFu64
+            for br in branches { n = std.num.min(n, re_min_len(nodes, br, depth + 1u32)) }
+            n
+        },
+    }
+}
+
+/// Does every match of `nid` start with `^`?
+priv fn re_anchored(nodes: [ReNode], nid: u32, depth: u32) -> bool {
+    if depth > 64u32 { return false }
+    match nodes[nid.to_u64()] {
+        .AnchorStart => true,
+        .Group { inner, .. } => re_anchored(nodes, inner, depth + 1u32),
+        .Seq { items } => !items.is_empty() && re_anchored(nodes, items[0], depth + 1u32),
+        .Alt { branches } => {
+            for br in branches { if !re_anchored(nodes, br, depth + 1u32) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn lead_set(lo: u64, hi: u64) -> LeadSet {
+    let rows: [u8; 16] = [0u8; 16]
+    for b in 0u8..128u8 {
+        if ascii_bit(lo, hi, b) { rows[(b & 15u8).to_u64()] = rows[(b & 15u8).to_u64()] | (1u8 << (b >> 4)) }
+    }
+    LeadSet { lo, hi, rows: std.simd.u8x16.from_array(rows) }
+}
+
+/// If `nid` can ONLY consume pure ASCII bytes without nested quantifiers (no non-ASCII, anchors, lookarounds, or backrefs), returns `(true, lo, hi)`.
+priv fn re_ascii_only_set(nodes: [ReNode], nid: u32, depth: u32, in_quant: bool) -> (bool, u64, u64) {
+    if depth > 32u32 { return (false, 0u64, 0u64) }
+    match nodes[nid.to_u64()] {
+        .Empty => (true, 0u64, 0u64),
+        .Lit { b } => {
+            if b >= 128u8 { return (false, 0u64, 0u64) }
+            let (lo, hi) = set_ascii_bit(0u64, 0u64, b)
+            (true, lo, hi)
+        },
+        .Class { neg, chars, ranges, cls_mask, props, lo, hi } => {
+            if neg || !props.is_empty() || (cls_mask & (CLS_S | CLS_NS | CLS_ND | CLS_NW)) != 0u8 { return (false, 0u64, 0u64) }
+            for ch in chars { if ch >= 128u32 { return (false, 0u64, 0u64) } }
+            for r in ranges { if r.1 >= 128u32 { return (false, 0u64, 0u64) } }
+            (true, lo, hi)
+        },
+        .Group { inner, .. } => re_ascii_only_set(nodes, inner, depth + 1u32, in_quant),
+        .Quant { inner, .. } => {
+            if in_quant { return (false, 0u64, 0u64) }
+            re_ascii_only_set(nodes, inner, depth + 1u32, true)
+        },
+        .Seq { items } => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            for it in items {
+                let (ok, ilo, ihi) = re_ascii_only_set(nodes, it, depth + 1u32, in_quant)
+                if !ok { return (false, 0u64, 0u64) }
+                lo = lo | ilo
+                hi = hi | ihi
+            }
+            (true, lo, hi)
+        },
+        .Alt { branches } => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            for br in branches {
+                let (ok, blo, bhi) = re_ascii_only_set(nodes, br, depth + 1u32, in_quant)
+                if !ok { return (false, 0u64, 0u64) }
+                lo = lo | blo
+                hi = hi | bhi
+            }
+            (true, lo, hi)
+        },
+        _ => (false, 0u64, 0u64),
+    }
+}
+
+/// Find a mandatory ASCII literal byte in a case-sensitive top-level pattern, plus the ASCII prefix set before it.
+priv fn re_find_req_byte(nodes: [ReNode], root: u32, ignore_case: bool) -> (i16, bool, u64, u64, bool) {
+    if ignore_case { return (-1i16, false, 0u64, 0u64, false) }
+    let cur: u32 = root
+    let steps: u32 = 0u32
+    while steps < 16u32 {
+        steps += 1u32
+        match nodes[cur.to_u64()] {
+            .Group { inner, .. } => { cur = inner },
+            .Lit { b } => return if b < 128u8 { (b.to_i16(), true, 0u64, 0u64, false) } else { (-1i16, false, 0u64, 0u64, false) },
+            .Seq { items } => {
+                let pre_lo: u64 = 0u64
+                let pre_hi: u64 = 0u64
+                let pre_ok: bool = true
+                for i in 0u64..items.len() {
+                    let it: u32 = items[i]
+                    let unwrapped: u32 = it
+                    let usteps: u32 = 0u32
+                    while usteps < 8u32 {
+                        usteps += 1u32
+                        if nodes[unwrapped.to_u64()] is .Group { inner, .. } { unwrapped = inner } else { break }
+                    }
+                    if nodes[unwrapped.to_u64()] is .Lit { b } && b < 128u8 {
+                        if i == 0u64 { return (b.to_i16(), true, 0u64, 0u64, false) }
+                        if pre_ok { return (b.to_i16(), false, pre_lo, pre_hi, true) }
+                        return (-1i16, false, 0u64, 0u64, false)
+                    }
+                    if pre_ok {
+                        let (ok, ilo, ihi) = re_ascii_only_set(nodes, it, 0u32, false)
+                        if ok { pre_lo = pre_lo | ilo; pre_hi = pre_hi | ihi } else { pre_ok = false }
+                    }
+                }
+                return (-1i16, false, 0u64, 0u64, false)
+            },
+            _ => return (-1i16, false, 0u64, 0u64, false),
+        }
+    }
+    (-1i16, false, 0u64, 0u64, false)
+}
+
+/// What a match may use, shared by every match of one call.
+@derive(Copy)
+pub struct ReLimits {
+    pub steps: u64        // steps left, not counting `granted`
+    pub deadline_ns: u64  // 0 for none
+    pub clock: fn() -> u64
+    pub max_bytes: u64    // memory for the stacks of the matcher
+    priv granted: u64     // steps to use before looking at the clock again
+}
+
+pub fn ReLimits.of(steps: u64, max_bytes: u64) -> ReLimits { ReLimits { steps, deadline_ns: 0u64, clock: no_clock, max_bytes, granted: 0u64 } }
+
+priv fn no_clock() -> u64 { 0u64 }
+
+pub fn ReLimits.left(l: ReLimits) -> u64 { l.steps + l.granted }
+
+priv fn ReLimits.spend(mut l: ReLimits, n: u64) fails { JsError } {
+    if n <= l.granted {
+        l.granted -= n
+        return
+    }
+    let have: u64 = l.steps + l.granted
+    l.granted = 0u64
+    l.steps = 0u64
+    if have < n { fail JsError.StepBudgetExceeded { limit: 0u64 } }
+    let rest: u64 = have - n
+    l.granted = if rest < RE_CLOCK_STEPS { rest } else { RE_CLOCK_STEPS }
+    l.steps = rest - l.granted
+    if l.deadline_ns > 0u64 {
+        let clock: fn() -> u64 = l.clock
+        if clock() > l.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: 0u64 } }
+    }
+}
+
+priv const RE_CLOCK_STEPS: u64 = 16_384u64
+/// Memory for the stacks when the program has no limit.
+priv const RE_MAX_STACKS: u64 = 268_435_456u64
+
+// Backtracking matcher. What is left to match after the current node is a list of `ReCont` (0 ends it), and the ways not
+// tried yet are a stack of `ReChoice`. An entry of `conts` never changes, so a choice only keeps its place in the list.
+// Nothing here recurses, and trying another way costs what it changes rather than a copy of every group.
+
+@derive(Copy)
+priv enum ReCont {
+    SeqRest { nid: u32, done: u32 }
+    EndGroup { gidx: u32, start: u64 }
+    QuantStep { nid: u32, count: u32, prev_pos: u64 }
+    LookEnd { choices: u32, trail: u32, start: u64, neg: bool, rev: bool }
+}
+
+@derive(Copy)
+priv enum ReWay {
+    Rest                             // go on with `cont`
+    NextBranch { nid: u32, idx: u32 }
+    GiveBack { low: u64 }            // greedy run of single characters: one less, down to `low`
+    TakeMore { inner: u32, left: u32 } // lazy run of single characters: one more
+    Repeat { nid: u32, count: u32 }  // lazy group: another round
+}
+
+@derive(Copy)
+priv struct ReChoice {
+    way: ReWay
+    pos: u64
+    cont: u32
+    conts_len: u32
+    trail_len: u32
+    rev: bool
+}
+
+priv struct ReState {
+    text: [u8]
+    groups: Vec<Option<(u64, u64)>>
+    conts: Vec<(ReCont, u32)>
+    choices: Vec<ReChoice>
+    trail: Vec<(u32, Option<(u64, u64)>)> // groups changed, with the value before
+    node: u32                             // node to match next, or NO_NODE to take the next `cont`
+    cont: u32
+    pos: u64
+    rev: bool                             // right to left, inside a lookbehind
+}
+
+/// Bytes one entry of the stacks may take, with the spare room of a growing `Vec`.
+priv const RE_ENTRY_BYTES: u64 = 96u64
+
+priv fn ReState.check_size(st: ReState, lim: ReLimits) fails { JsError } {
+    let used: u64 = (st.conts.len() + st.choices.len() + st.trail.len()) * RE_ENTRY_BYTES
+    if used > lim.max_bytes { fail JsError.MemoryLimitExceeded { limit: lim.max_bytes, requested: used } }
+}
+
+priv fn ReState.push_cont(mut st: ReState, lim: ReLimits, item: ReCont) fails { JsError } {
+    st.check_size(lim)?
+    st.conts.push((item, st.cont))
+    st.cont = st.conts.len().to_u32()
+}
+
+priv fn ReState.push_choice(mut st: ReState, lim: ReLimits, way: ReWay) fails { JsError } {
+    st.check_size(lim)?
+    st.choices.push(ReChoice { way, pos: st.pos, cont: st.cont, conts_len: st.conts.len().to_u32(), trail_len: st.trail.len().to_u32(), rev: st.rev })
+}
+
+priv fn ReState.set_group(mut st: ReState, g: u32, v: Option<(u64, u64)>) {
+    st.trail.push((g, st.groups[g.to_u64()]))
+    st.groups[g.to_u64()] = v
+}
+
+priv fn ReState.undo_groups(mut st: ReState, len: u64) {
+    let i: u64 = st.trail.len()
+    while i > len {
+        i -= 1
+        let (g, old) = st.trail[i]
+        st.groups[g.to_u64()] = old
+    }
+    st.trail.truncate(len)
+}
+
+priv fn is_word_for(prog: Regex, cp: u32) -> bool {
+    is_re_word_cp(cp) || (prog.ignore_case && prog.unicode && (cp == 0x17Fu32 || cp == 0x212Au32))
+}
+
+priv fn re_match_cp_class(prog: Regex, neg: bool, chars: [u32], ranges: [(u32, u32)], cls_mask: u8, props: [(CharProp, bool)], cp: u32) -> bool {
+    let matched: bool = cls_mask != 0u8 && match_cls_mask_cp(cls_mask, cp, is_word_for(prog, cp))
+    if !matched {
+        let f: u32 = if prog.ignore_case { fold_cp(cp, prog.unicode) } else { cp }
+        for ch in chars {
+            if ch == f { matched = true; break }
+        }
+        if !matched && (!ranges.is_empty() || !props.is_empty()) {
+            matched = in_ranges(ranges, f) || in_props(props, f)
+            if !matched && prog.ignore_case {
+                let other: u32 = unfold_cp(f, prog.unicode)
+                matched = in_ranges(ranges, other) || in_props(props, other)
+            }
+        }
+    }
+    matched != neg
+}
+
+priv fn is_single_unit_atom(prog: Regex, nid: u32) -> bool {
+    match prog.nodes[nid.to_u64()] {
+        .Lit { .. } | .LitCp { .. } | .Any | .Class { .. } => true,
+        _ => false,
+    }
+}
+
+/// Match one character with a node `is_single_unit_atom` accepts, moving past it.
+priv fn re_take(prog: Regex, mut st: ReState, mut lim: ReLimits, nid: u32) -> bool fails { JsError } {
+    lim.spend(1u64)?
+    if if st.rev { st.pos == 0u64 } else { st.pos >= st.text.len() } { return false }
+    let (cp, blen) = if st.rev { decode_utf8_rev(st.text, st.pos) } else { decode_utf8_fwd(st.text, st.pos) }
+    let ok: bool = match prog.nodes[nid.to_u64()] {
+        .Lit { b } => cp == b.to_u32() || (prog.ignore_case && cp < 0x80u32 && ascii_lower(cp.to_u8()) == ascii_lower(b)),
+        .LitCp { cp: want } => want == (if prog.ignore_case { fold_cp(cp, prog.unicode) } else { cp }),
+        .Any => prog.dot_all || !is_line_term_cp(cp),
+        .Class { neg, chars, ranges, cls_mask, props, lo, hi } => {
+            let extra: u64 = (chars.len() + ranges.len()) / 16u64
+            if extra > 0u64 { lim.spend(extra)? }
+            if !props.is_empty() {
+                for p in props { lim.spend(p.0.cost())? }
+            }
+            if cp < 128u32 {
+                ascii_bit(lo, hi, cp.to_u8())
+            } else {
+                re_match_cp_class(prog, neg, chars.view_of(), ranges.view_of(), cls_mask, props.view_of(), cp)
+            }
+        },
+        _ => false,
+    }
+    if ok { st.pos = if st.rev { st.pos - blen } else { st.pos + blen } }
+    ok
+}
+
+/// Match again the text group `span` holds, moving past it.
+priv fn re_take_same(prog: Regex, mut st: ReState, mut lim: ReLimits, span: (u64, u64)) -> bool fails { JsError } {
+    let (from, to) = span
+    if !prog.ignore_case {
+        let len: u64 = to - from
+        lim.spend(len / 16u64)?
+        if if st.rev { st.pos < len } else { st.text.len() - st.pos < len } { return false }
+        let at: u64 = if st.rev { st.pos - len } else { st.pos }
+        for i in 0u64..len {
+            if st.text[at + i] != st.text[from + i] { return false }
+        }
+        st.pos = if st.rev { at } else { at + len }
+        return true
+    }
+    // The two cases of a character may differ in length
+    let pos: u64 = st.pos
+    while from < to {
+        lim.spend(1u64)?
+        if if st.rev { pos == 0u64 } else { pos >= st.text.len() } { return false }
+        let (want, wlen) = if st.rev { decode_utf8_rev(st.text, to) } else { decode_utf8_fwd(st.text, from) }
+        let (cp, blen) = if st.rev { decode_utf8_rev(st.text, pos) } else { decode_utf8_fwd(st.text, pos) }
+        if fold_cp(want, prog.unicode) != fold_cp(cp, prog.unicode) { return false }
+        if st.rev { to -= wlen; pos -= blen } else { from += wlen; pos += blen }
+    }
+    st.pos = pos
+    true
+}
+
+/// Match the items of sequence `nid` after the first `done`.
+priv fn re_run_seq(prog: Regex, mut st: ReState, mut lim: ReLimits, nid: u32, items: [u32], done: u64) -> bool fails { JsError } {
+    let i: u64 = done
+    while i < items.len() {
+        let item: u32 = items[if st.rev { items.len() - 1 - i } else { i }]
+        i += 1
+        if !is_single_unit_atom(prog, item) {
+            if i < items.len() { st.push_cont(lim, .SeqRest { nid, done: i.to_u32() })? }
+            st.node = item
+            return true
+        }
+        if !re_take(prog, mut st, mut lim, item)? { return false }
+    }
+    true
+}
+
+/// Go through the body of quantifier `nid` once more, after `count` rounds.
+priv fn re_repeat(mut st: ReState, mut lim: ReLimits, nid: u32, inner: u32, g_lo: u32, g_hi: u32, count: u32) fails { JsError } {
+    lim.spend((g_hi + 1u32 - g_lo).to_u64() / 8u64)?
+    for g in g_lo..=g_hi {
+        if st.groups[g.to_u64()].is_some() { st.set_group(g, .None) }
+    }
+    st.push_cont(lim, .QuantStep { nid, count: count + 1u32, prev_pos: st.pos })?
+    st.node = inner
+}
+
+/// Match node `nid`. False when it cannot match here.
+priv fn re_run_node(prog: Regex, mut st: ReState, mut lim: ReLimits, nid: u32) -> bool fails { JsError } {
+    st.node = NO_NODE
+    match prog.nodes[nid.to_u64()] {
+        .Empty => true,
+        .Lit { .. } | .LitCp { .. } | .Any | .Class { .. } => re_take(prog, mut st, mut lim, nid)?,
+        .AnchorStart => st.pos == 0 || (prog.multiline && is_line_term_before(st.text, st.pos)),
+        .AnchorEnd => st.pos == st.text.len() || (prog.multiline && is_line_term_at(st.text, st.pos)),
+        .WordBound { neg } => {
+            let left_w: bool = st.pos > 0 && is_word_for(prog, decode_utf8_rev(st.text, st.pos).0)
+            let right_w: bool = st.pos < st.text.len() && is_word_for(prog, decode_utf8_fwd(st.text, st.pos).0)
+            (left_w != right_w) != neg
+        },
+        .Seq { items } => re_run_seq(prog, mut st, mut lim, nid, items.view_of(), 0u64)?,
+        .Alt { branches } => {
+            st.push_choice(lim, .NextBranch { nid, idx: 1u32 })?
+            st.node = branches[0]
+            true
+        },
+        .Group { idx, inner } => {
+            st.push_cont(lim, .EndGroup { gidx: idx, start: st.pos })?
+            st.node = inner
+            true
+        },
+        .Quant { inner, min, max, lazy, .. } => {
+            if !is_single_unit_atom(prog, inner) { return re_run_quant(prog, mut st, mut lim, nid, 0u32)? }
+            // Fast forward ASCII scan for greedy single-atom quantifiers (e.g. [a-z]+, \d*, [a-z0-9.]+)
+            if !lazy && !st.rev {
+                match prog.nodes[inner.to_u64()] {
+                    .Class { chars, ranges, props, lo, hi, .. } if chars.len() + ranges.len() < 16u64 && props.is_empty() => {
+                        let p: u64 = st.pos
+                        let n: u64 = st.text.len()
+                        let cnt: u32 = 0u32
+                        let hit_non_ascii: bool = false
+                        while cnt < max && p < n {
+                            let b: u8 = st.text[p]
+                            if b >= 128u8 { hit_non_ascii = true; break }
+                            if !ascii_bit(lo, hi, b) { break }
+                            p += 1u64
+                            cnt += 1u32
+                        }
+                        if !hit_non_ascii {
+                            lim.spend(cnt.to_u64() + (if cnt < max { 1u64 } else { 0u64 }))?
+                            if cnt < min { return false }
+                            let low: u64 = st.pos + min.to_u64()
+                            st.pos = p
+                            if p != low { st.push_choice(lim, .GiveBack { low })? }
+                            return true
+                        }
+                        if cnt > 0u32 {
+                            lim.spend(cnt.to_u64())?
+                            st.pos = p
+                        }
+                        let rem_min: u32 = if cnt < min { min - cnt } else { 0u32 }
+                        let rem_max: u32 = max - cnt
+                        for _ in 0u32..rem_min {
+                            if !re_take(prog, mut st, mut lim, inner)? { return false }
+                        }
+                        let low: u64 = if cnt < min { st.pos } else { p - (cnt - min).to_u64() }
+                        let more: u32 = rem_max - rem_min
+                        while more > 0u32 && re_take(prog, mut st, mut lim, inner)? { more -= 1u32 }
+                        if st.pos != low { st.push_choice(lim, .GiveBack { low })? }
+                        return true
+                    },
+                    _ => {},
+                }
+            }
+            for _ in 0u32..min {
+                if !re_take(prog, mut st, mut lim, inner)? { return false }
+            }
+            if lazy {
+                if max > min { st.push_choice(lim, .TakeMore { inner, left: max - min })? }
+                return true
+            }
+            let low: u64 = st.pos
+            let more: u32 = max - min
+            while more > 0u32 && re_take(prog, mut st, mut lim, inner)? { more -= 1u32 }
+            if st.pos != low { st.push_choice(lim, .GiveBack { low })? }
+            true
+        },
+        .Look { inner, neg, behind } => {
+            let end: ReCont = .LookEnd { choices: st.choices.len().to_u32(), trail: st.trail.len().to_u32(), start: st.pos, neg, rev: st.rev }
+            if neg { st.push_choice(lim, .Rest)? }
+            st.push_cont(lim, end)?
+            st.node = inner
+            st.rev = behind
+            true
+        },
+        .Backref { idx } => {
+            // A group that has not matched stands for the empty string
+            let .Some(span) = st.groups[idx.to_u64()] else { return true }
+            re_take_same(prog, mut st, mut lim, span)?
+        },
+    }
+}
+
+/// Quantifier `nid` over a group, after `count` rounds.
+priv fn re_run_quant(prog: Regex, mut st: ReState, mut lim: ReLimits, nid: u32, count: u32) -> bool fails { JsError } {
+    let .Quant { inner, min, max, lazy, g_lo, g_hi } = prog.nodes[nid.to_u64()] else { return false }
+    if count >= max { return true }
+    if count >= min {
+        if lazy {
+            st.push_choice(lim, .Repeat { nid, count })?
+            return true
+        }
+        st.push_choice(lim, .Rest)?
+    }
+    re_repeat(mut st, mut lim, nid, inner, g_lo, g_hi, count)?
+    true
+}
+
+/// Take the next entry of the continuation. False when it cannot match here.
+priv fn re_run_cont(prog: Regex, mut st: ReState, mut lim: ReLimits) -> bool fails { JsError } {
+    let (item, next) = st.conts[st.cont.to_u64() - 1]
+    st.cont = next
+    match item {
+        .SeqRest { nid, done } => {
+            let .Seq { items } = prog.nodes[nid.to_u64()] else { return false }
+            re_run_seq(prog, mut st, mut lim, nid, items.view_of(), done.to_u64())?
+        },
+        .EndGroup { gidx, start } => {
+            st.check_size(lim)?
+            st.set_group(gidx, .Some(if st.rev { (st.pos, start) } else { (start, st.pos) }))
+            true
+        },
+        .QuantStep { nid, count, prev_pos } => {
+            let .Quant { min, .. } = prog.nodes[nid.to_u64()] else { return false }
+            // An empty round past the minimum would repeat for ever
+            if count > min && st.pos == prev_pos { return false }
+            re_run_quant(prog, mut st, mut lim, nid, count)?
+        },
+        .LookEnd { choices, trail, start, neg, rev } => {
+            // The first way a lookaround matches is final
+            st.choices.truncate(choices.to_u64())
+            if neg {
+                st.undo_groups(trail.to_u64())
+                return false
+            }
+            st.pos = start
+            st.rev = rev
+            true
+        },
+    }
+}
+
+/// Go back to the last choice and take its next way. False when there is none left.
+priv fn re_backtrack(prog: Regex, mut st: ReState, mut lim: ReLimits) -> bool fails { JsError } {
+    loop {
+        if st.choices.is_empty() {
+            st.undo_groups(0u64)
+            return false
+        }
+        let at: u64 = st.choices.len() - 1
+        let c: ReChoice = st.choices[at]
+        st.undo_groups(c.trail_len.to_u64())
+        st.conts.truncate(c.conts_len.to_u64())
+        st.node = NO_NODE
+        st.cont = c.cont
+        st.pos = c.pos
+        st.rev = c.rev
+        match c.way {
+            .Rest => { st.choices.truncate(at) },
+            .NextBranch { nid, idx } => {
+                let .Alt { branches } = prog.nodes[nid.to_u64()] else { return false }
+                st.node = branches[idx.to_u64()]
+                if idx.to_u64() + 1 == branches.len() { st.choices.truncate(at) } else { st.choices[at].way = .NextBranch { nid, idx: idx + 1u32 } }
+            },
+            .GiveBack { low } => {
+                st.pos = if c.rev { c.pos + decode_utf8_fwd(st.text, c.pos).1 } else { c.pos - decode_utf8_rev(st.text, c.pos).1 }
+                if st.pos == low { st.choices.truncate(at) } else { st.choices[at].pos = st.pos }
+            },
+            .TakeMore { inner, left } => {
+                let ok: bool = re_take(prog, mut st, mut lim, inner)?
+                if !ok || left == 1u32 { st.choices.truncate(at) } else {
+                    st.choices[at].pos = st.pos
+                    st.choices[at].way = .TakeMore { inner, left: left - 1u32 }
+                }
+                if !ok { continue }
+            },
+            .Repeat { nid, count } => {
+                st.choices.truncate(at)
+                let .Quant { inner, g_lo, g_hi, .. } = prog.nodes[nid.to_u64()] else { return false }
+                re_repeat(mut st, mut lim, nid, inner, g_lo, g_hi, count)?
+            },
+        }
+        return true
+    }
+}
+
+/// End of the match starting at `start`.
+priv fn re_match_at(prog: Regex, mut st: ReState, mut lim: ReLimits, start: u64) -> Option<u64> fails { JsError } {
+    st.conts.clear()
+    st.node = prog.root
+    st.cont = 0u32
+    st.pos = start
+    st.rev = false
+    loop {
+        lim.spend(1u64)?
+        let ok: bool = if st.node != NO_NODE { re_run_node(prog, mut st, mut lim, st.node)? }
+            else if st.cont != 0u32 { re_run_cont(prog, mut st, mut lim)? }
+            else { return .Some(st.pos) }
+        if !ok && !re_backtrack(prog, mut st, mut lim)? { return .None }
+    }
+}
+
+// A straight sequence of single-character atoms and greedy runs. Try
+// only the first path. If a quantifier needs to give anything back, the
+// ordinary matcher starts from the original position and empty groups.
+@derive(Copy)
+priv enum ReRun {
+    Start
+    Stop
+    Alternatives { node: u32 }
+    Repeat { size: u32, cost: u32, min: u32, max: u32 }
+    Again { size: u32 }
+    Begin { group: u32 }
+    End { group: u32 }
+    Take { lo: u64, hi: u64, min: u32, max: u32 }
+}
+
+priv fn re_atom_run(nodes: [ReNode], id: u32, min: u32, max: u32, fold: bool, dot: bool) -> Option<ReRun> {
+    match nodes[id.to_u64()] {
+        .Lit { b } if b < 128u8 => {
+            let (lo, hi) = set_ascii_bit(0u64, 0u64, b)
+            if fold && ascii_lower(b) >= 97u8 && ascii_lower(b) <= 122u8 {
+                let (l, h) = set_ascii_bit(lo, hi, b ^ 32u8)
+                lo = l
+                hi = h
+            }
+            .Some(.Take { lo, hi, min, max })
+        },
+        .Any => {
+            // LF and CR are the two ASCII line terminators.
+            let lo: u64 = if dot { std.u64.MAX } else { std.u64.MAX ^ ((1u64 << 10u64) | (1u64 << 13u64)) }
+            .Some(.Take { lo, hi: std.u64.MAX, min, max })
+        },
+        .Class { chars, ranges, props, lo, hi, .. } if chars.len() + ranges.len() < 16u64 && props.is_empty() =>
+            .Some(.Take { lo, hi, min, max }),
+        _ => .None,
+    }
+}
+
+/// Fixed cost of node and continuation dispatch on a successful path.
+/// The character tests of re_take are counted during the scan.
+priv fn re_plan(nodes: [ReNode], id: u32, mut runs: Vec<ReRun>, fold: bool, dot: bool, depth: u32) -> Option<u64> {
+    if depth >= 8u32 { return .None }
+    match nodes[id.to_u64()] {
+        .AnchorStart => { runs.push(.Start); .Some(1u64) },
+        .AnchorEnd => { runs.push(.Stop); .Some(1u64) },
+        .Alt { branches } => {
+            // No captures or choices inside a branch. If the suffix
+            // later needs another branch we retry the whole match.
+            for b in branches {
+                match nodes[b.to_u64()] {
+                    .Lit { b } if b < 128u8 => {},
+                    .Seq { items } => {
+                        for j in items {
+                            let .Lit { b } = nodes[j.to_u64()] else { return .None }
+                            if b >= 128u8 { return .None }
+                        }
+                    },
+                    _ => return .None,
+                }
+            }
+            runs.push(.Alternatives { node: id })
+            .Some(1u64)
+        },
+        .Seq { items } => {
+            let steps: u64 = 1u64
+            for i in 0u64..items.len() {
+                if re_atom_run(nodes, items[i], 1u32, 1u32, fold, dot) is .Some(atom) {
+                    // re_run_seq takes these directly, without dispatch.
+                    runs.push(atom)
+                } else {
+                    let .Some(n) = re_plan(nodes, items[i], mut runs, fold, dot, depth + 1u32) else { return .None }
+                    steps += n
+                    if i + 1u64 < items.len() { steps += 1u64 } // SeqRest
+                }
+            }
+            .Some(steps)
+        },
+        .Group { idx, inner } => {
+            runs.push(.Begin { group: idx })
+            let .Some(steps) = re_plan(nodes, inner, mut runs, fold, dot, depth + 1u32) else { return .None }
+            runs.push(.End { group: idx })
+            .Some(steps + 2u64)
+        },
+        .Quant { inner, min, max, lazy: false, .. } => {
+            if re_atom_run(nodes, inner, min, max, fold, dot) is .Some(atom) {
+                runs.push(atom)
+                return .Some(1u64)
+            }
+            // Only repeat a capture-free sequence that must start with
+            // one character. Its first test can prove the end of a run.
+            let .Seq { items } = nodes[inner.to_u64()] else { return .None }
+            if items.is_empty() || re_atom_run(nodes, items[0], 1u32, 1u32, fold, dot).is_none() { return .None }
+            let at: u64 = runs.len()
+            runs.push(.Start)
+            let .Some(n) = re_plan(nodes, inner, mut runs, fold, dot, depth + 1u32) else { return .None }
+            for i in at + 1u64..runs.len() { if !(runs[i] is .Take { .. }) { return .None } }
+            let size: u32 = (runs.len() - at - 1u64).to_u32()
+            runs[at] = .Repeat { size, cost: n.to_u32() + 1u32, min, max }
+            runs.push(.Again { size })
+            .Some(1u64)
+        },
+        _ => {
+            let .Some(atom) = re_atom_run(nodes, id, 1u32, 1u32, fold, dot) else { return .None }
+            runs.push(atom)
+            .Some(1u64)
+        },
+    }
+}
+
+priv fn re_try_runs(prog: Regex, bytes: [u8], start: u64, mut groups: Vec<Option<(u64, u64)>>) -> Option<(u64, u64)> {
+    let pos: u64 = start
+    let steps: u64 = prog.run_steps
+    let pc: u64 = 0u64
+    let repeats: u32 = 0u32
+    let expanded: u64 = prog.nodes.len()
+    while pc < prog.runs.len() {
+        let op: ReRun = prog.runs[pc]
+        pc += 1u64
+        match op {
+            .Repeat { size, cost, min, max } => {
+                if repeats < max {
+                    let .Take { lo, hi, .. } = prog.runs[pc] else { return .None }
+                    if pos < bytes.len() && bytes[pos] >= 128u8 { return .None }
+                    if pos < bytes.len() && ascii_bit(lo, hi, bytes[pos]) {
+                        // Bound the backtracker's equivalent continuation,
+                        // choice and trail storage by the original plan limit.
+                        expanded += size.to_u64() * 2u64 + 2u64
+                        if expanded > 128u64 { return .None }
+                        steps += cost.to_u64() // sequence and QuantStep
+                        continue
+                    }
+                    if repeats < min { return .None }
+                    steps += 2u64 // dispatch sequence and fail its first test
+                }
+                repeats = 0u32
+                pc += size.to_u64() + 1u64
+            },
+            .Again { size } => {
+                repeats += 1u32
+                pc -= size.to_u64() + 2u64
+            },
+            .Start => { if pos != 0u64 && !(prog.multiline && is_line_term_before(bytes, pos)) { return .None } },
+            .Stop => { if pos != bytes.len() && !(prog.multiline && is_line_term_at(bytes, pos)) { return .None } },
+            .Alternatives { node } => {
+                let .Alt { branches } = prog.nodes[node.to_u64()] else { return .None }
+                let found: bool = false
+                for branch in branches {
+                    steps += 1u64 // dispatch the branch
+                    let n: u64 = if prog.nodes[branch.to_u64()] is .Seq { items } { items.len() } else { 1u64 }
+                    let j: u64 = 0u64
+                    while j < n {
+                        let atom: u32 = if prog.nodes[branch.to_u64()] is .Seq { items } { items[j] } else { branch }
+                        let .Lit { b } = prog.nodes[atom.to_u64()] else { return .None }
+                        if pos + j >= bytes.len() { break }
+                        let c: u8 = bytes[pos + j]
+                        if c >= 128u8 { return .None }
+                        if c != b && !(prog.ignore_case && ascii_lower(b) == ascii_lower(c)) { break }
+                        j += 1u64
+                    }
+                    if j == n { found = true; pos += j; break }
+                    steps += j + 1u64 // failed tests are not in the consumed length
+                }
+                if !found { return .None }
+            },
+            .Begin { group } => { groups[group.to_u64()] = .Some((pos, pos)) },
+            .End { group } => {
+                let .Some((begin, _)) = groups[group.to_u64()] else { return .None }
+                groups[group.to_u64()] = .Some((begin, pos))
+            },
+            .Take { lo, hi, min, max } => {
+                let begin: u64 = pos
+                while pos - begin < max.to_u64() && pos < bytes.len() {
+                    let b: u8 = bytes[pos]
+                    if b >= 128u8 || pos - start >= 4096u64 { return .None }
+                    if !ascii_bit(lo, hi, b) { break }
+                    pos += 1u64
+                }
+                if pos - begin < min.to_u64() { return .None }
+                if pos - begin < max.to_u64() { steps += 1u64 }
+            },
+        }
+    }
+    if pos == start || steps + (pos - start) > 5120u64 { return .None }
+    .Some((pos, steps + (pos - start)))
+}
+
+/// The words of `^(?:one|two)$`, one of which has to be the whole text.
+priv struct ReWords {
+    group: u32          // the capture around them, or 0
+    letters: Vec<u8>    // of one word after the other, in lower case if that does not matter
+    ends: Vec<u32>      // where each word ends there
+    first: Vec<u64>     // for the low five bits of a first letter the words that may begin with it, one bit each
+}
+
+priv const FEW_WORDS: u64 = 8u64
+priv const MANY_WORDS: u64 = 1024u64
+
+priv fn re_words(nodes: [ReNode], root: u32, fold: bool) -> Option<ReWords> {
+    let .Seq { items } = nodes[root.to_u64()] else { return .None }
+    if items.len() != 3u64 || !(nodes[items[0].to_u64()] is .AnchorStart) || !(nodes[items[2].to_u64()] is .AnchorEnd) { return .None }
+    let alt: u32 = items[1]
+    let w: ReWords = ReWords { group: 0u32, letters: [], ends: [], first: [] }
+    if nodes[alt.to_u64()] is .Group { idx, inner } { w.group = idx; alt = inner }
+    let .Alt { branches } = nodes[alt.to_u64()] else { return .None }
+    let n: u64 = branches.len()
+    if n < FEW_WORDS || n > MANY_WORDS { return .None }
+    let row: u64 = (n + 63u64) / 64u64
+    w.first = std.Vec.filled(32u64 * row, 0u64)
+    for i in 0u64..n {
+        let from: u64 = w.letters.len()
+        let one: [u32; 1] = [branches[i]]
+        let atoms: [u32] = if nodes[branches[i].to_u64()] is .Seq { items } { items.view_of() } else { one }
+        for a in atoms {
+            let .Lit { b } = nodes[a.to_u64()] else { return .None }
+            if b >= 128u8 { return .None }
+            w.letters.push(if fold { ascii_lower(b) } else { b })
+        }
+        if w.letters.len() == from { return .None }
+        let at: u64 = (w.letters[from] & 31u8).to_u64() * row + i / 64u64
+        w.first[at] = w.first[at] | (1u64 << (i % 64u64))
+        w.ends.push(w.letters.len().to_u32())
+    }
+    .Some(move w)
+}
+
+/// Is the text one of the words? Also returns the steps that `re_match_at` takes to find that out: two for a word
+/// with another first letter, which nobody has to look at.
+priv fn ReWords.has(w: ReWords, bytes: [u8], fold: bool) -> (bool, u64) {
+    let n: u64 = w.ends.len()
+    let row: u64 = (n + 63u64) / 64u64
+    let group: u64 = if w.group != 0u32 { 1u64 } else { 0u64 }
+    let steps: u64 = 4u64 + group
+    let counted: u64 = 0u64
+    if bytes.len() > 0u64 {
+        let c: u64 = (bytes[0] & 31u8).to_u64()
+        for k in 0u64..row {
+            let set: u64 = w.first[c * row + k]
+            while set != 0u64 {
+                let low: u64 = set & (~set + 1u64)
+                set = set ^ low
+                let i: u64 = k * 64u64 + low.trailing_zeros()
+                steps += 2u64 * (i - counted)
+                counted = i + 1u64
+                let from: u64 = if i == 0u64 { 0u64 } else { w.ends[i - 1u64].to_u64() }
+                let size: u64 = w.ends[i].to_u64() - from
+                let j: u64 = 0u64
+                while j < size && j < bytes.len() && (if fold { ascii_lower(bytes[j]) } else { bytes[j] }) == w.letters[from + j] { j += 1u64 }
+                if j < size { steps += j + 2u64; continue }
+                if j == bytes.len() { return (true, steps + j + 4u64 + group) }
+                // It goes on behind the word
+                steps += j + 3u64 + group
+            }
+        }
+    }
+    (false, steps + 2u64 * (n - counted))
+}
+
+/// Which bytes of `x` are in `set`.
+@inline(always)
+priv fn in_lead(x: simd<u8, 16>, set: LeadSet) -> simd<bool, 16> {
+    let bits: simd<u8, 16> = std.simd.u8x16.from_array([1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let row: simd<u8, 16> = std.simd.u8x16.swizzle(set.rows, x & std.simd.u8x16.splat(15u8))
+    (row & std.simd.u8x16.swizzle(bits, x >> std.simd.u8x16.splat(4u8))) != std.simd.u8x16.splat(0u8)
+}
+
+/// Can the text from `at` on start with the characters `prog` starts with? There are at least that many bytes.
+@inline(always)
+priv fn lead_fits(prog: Regex, bytes: [u8], at: u64) -> bool {
+    // Patterns that are used together often differ in the last of them
+    let i: u64 = prog.lead.len()
+    while i > 0u64 {
+        let wide: bool = prog.lead_wide && i == prog.lead.len()
+        i -= 1u64
+        let b: u8 = bytes[at + i]
+        if if b < 128u8 { !ascii_bit(prog.lead[i].lo, prog.lead[i].hi, b) } else { !wide } { return false }
+    }
+    true
+}
+
+/// First place from `from` to `last` where the first three characters fit, or a place past `last`. `from` is where a character starts.
+priv fn scan_lead(prog: Regex, bytes: [u8], from: u64, last: u64) -> u64 {
+    let k: u64 = std.num.min(prog.lead.len(), 3u64)
+    let n: u64 = bytes.len()
+    let i: u64 = from
+    let a: LeadSet = prog.lead[0]
+    let b: LeadSet = prog.lead[std.num.min(1u64, k - 1u64)]
+    let c: LeadSet = prog.lead[k - 1u64]
+    // Only the last place can hold a wide character. The first byte of one is at least 0xC0.
+    let wide: u8 = if prog.lead_wide && k == prog.lead.len() { 0xC0u8 } else { 0xFFu8 }
+    while i <= last && i + 15u64 + k <= n {
+        let x: simd<u8, 16> = std.simd.u8x16.load_slice(bytes, i + k - 1u64)
+        let fit: simd<bool, 16> = in_lead(x, c) | (x >= std.simd.u8x16.splat(wide))
+        if k > 1u64 { fit = fit & in_lead(std.simd.u8x16.load_slice(bytes, i), a) }
+        if k > 2u64 { fit = fit & in_lead(std.simd.u8x16.load_slice(bytes, i + 1u64), b) }
+        let hits: u32 = std.simd.boolx16.bitmask(fit)
+        if hits != 0u32 { return i + hits.trailing_zeros().to_u64() }
+        i += 16u64
+    }
+    while i <= last {
+        let x: u8 = bytes[i]
+        if if x < 128u8 { ascii_bit(a.lo, a.hi, x) } else { k == 1u64 && x >= wide } { return i }
+        i += 1u64
+    }
+    i
+}
+
+/// Next place from `from` on where a match can start, or None. Pays for the text it reads, before the matcher runs or
+/// anything is allocated.
+priv fn re_next_start(prog: Regex, bytes: [u8], from: u64, mut lim: ReLimits) -> Option<u64> fails { JsError } {
+    let n: u64 = bytes.len()
+    if n < prog.min_len || from > n - prog.min_len || (prog.anchored && from > 0u64) { return .None }
+    if prog.lead.is_empty() { return .Some(from) }
+    if prog.sticky || prog.anchored { return if lead_fits(prog, bytes, from) { .Some(from) } else { .None } }
+    let last: u64 = n - prog.min_len
+    let pos: u64 = from
+    loop {
+        let at: u64 = scan_lead(prog, bytes, pos, last)
+        if at > pos { lim.spend(1u64 + (at - pos) / 16u64)? }
+        if at > last { return .None }
+        if lead_fits(prog, bytes, at) { return .Some(at) }
+        // More than one certain character: this one is ASCII
+        lim.spend(1u64)?
+        pos = at + 1u64
+        if pos > last { return .None }
+    }
+}
+
+/// First byte `b` from `from` on, or the end.
+priv fn find_byte(bytes: [u8], b: u8, from: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = from
+    let want: simd<u8, 16> = std.simd.u8x16.splat(b)
+    while i + 16u64 <= n {
+        let hits: u32 = std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(bytes, i) == want)
+        if hits != 0u32 { return i + hits.trailing_zeros().to_u64() }
+        i += 16u64
+    }
+    while i < n && bytes[i] != b { i += 1u64 }
+    i
+}
+
+/// First match at or after byte `start_pos`.
+priv fn regex_exec_metered(prog: Regex, text: str, start_pos: u64, mut lim: ReLimits) -> Option<ReMatch> fails { JsError } {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    if start_pos > n { return .None }
+    let pos: u64 = start_pos
+    let req_b: i16 = prog.req_byte
+    let req_at: u64 = n + 1u64
+
+    // Too little text left, or not at its start
+    if n - pos < prog.min_len || (prog.anchored && pos > 0u64) { return .None }
+    // Fast prefilter before allocating ReState when non-sticky
+    if !prog.sticky && !prog.anchored {
+        if req_b >= 0i16 {
+            let rb: u8 = req_b.to_u8()
+            let scan: u64 = find_byte(bytes, rb, pos)
+            if scan >= n {
+                lim.spend(1u64 + (n - pos) / 16u64)?
+                return .None
+            }
+            req_at = scan
+            if prog.req_at_start {
+                if scan > pos { lim.spend(1u64 + (scan - pos) / 16u64)? }
+                pos = scan
+            } else if prog.has_pre_ascii {
+                let s: u64 = scan
+                while s > pos {
+                    let pb: u8 = bytes[s - 1u64]
+                    if pb >= 128u8 || !ascii_bit(prog.pre_lo, prog.pre_hi, pb) { break }
+                    s -= 1u64
+                }
+                if s > pos { lim.spend(1u64 + (s - pos) / 16u64)? }
+                pos = s
+            }
+        }
+    }
+
+    let slots: u64 = prog.num_groups.to_u64() + 1
+    lim.spend(slots / 8u64 + prog.group_names.len())?
+    let .Some(first) = re_next_start(prog, bytes, pos, mut lim)? else { return .None }
+    pos = first
+    let groups: Vec<Option<(u64, u64)>> = Vec.with_capacity(slots)
+    for _ in 0u64..slots { groups.push(.None) }
+    // No speculative work under a deadline or a tight step/stack limit.
+    let ample: bool = lim.deadline_ns == 0u64 && lim.left() >= 5120u64 && lim.max_bytes >= 384u64 * RE_ENTRY_BYTES
+    if ample && prog.words is .Some(w) {
+        // The whole text or nothing: `prog.anchored` holds, so no match can begin later
+        let (is_one, work) = w.has(bytes, prog.ignore_case)
+        lim.spend(work)?
+        if !is_one { return .None }
+        groups[0] = .Some((0u64, n))
+        if w.group != 0u32 { groups[w.group.to_u64()] = .Some((0u64, n)) }
+        return .Some(ReMatch { start: 0u64, end: n, groups: move groups, named_groups: prog.group_names.clone(), has_indices: prog.has_indices })
+    }
+    // On a miss no steps are committed and no partial captures survive.
+    if prog.run_steps != 0u64 && ample {
+        if re_try_runs(prog, bytes, pos, mut groups) is .Some((end, work)) {
+            lim.spend(work)?
+            groups[0] = .Some((pos, end))
+            return .Some(ReMatch { start: pos, end, groups: move groups, named_groups: prog.group_names.clone(), has_indices: prog.has_indices })
+        }
+        for i in 1u64..slots { groups[i] = .None }
+    }
+    let st: ReState = ReState { text: bytes, groups, conts: Vec.with_capacity(8u64), choices: Vec.with_capacity(4u64), trail: Vec.with_capacity(4u64), node: NO_NODE, cont: 0u32, pos, rev: false }
+
+    loop {
+        if re_match_at(prog, mut st, mut lim, pos)? is .Some(end_p) {
+            st.groups[0] = .Some((pos, end_p))
+            return .Some(ReMatch { start: pos, end: end_p, groups: st.groups, named_groups: prog.group_names.clone(), has_indices: prog.has_indices })
+        }
+        if prog.sticky || prog.anchored || pos >= n {
+            break
+        }
+        let (_, blen) = decode_utf8_fwd(bytes, pos)
+        pos += blen
+        if req_b >= 0i16 && pos > req_at {
+            let rb: u8 = req_b.to_u8()
+            let scan: u64 = find_byte(bytes, rb, pos)
+            if scan >= n {
+                lim.spend(1u64 + (n - pos) / 16u64)?
+                return .None
+            }
+            req_at = scan
+            if prog.req_at_start {
+                if scan > pos { lim.spend(1u64 + (scan - pos) / 16u64)? }
+                pos = scan
+            } else if prog.has_pre_ascii {
+                let s: u64 = scan
+                while s > pos {
+                    let pb: u8 = bytes[s - 1u64]
+                    if pb >= 128u8 || !ascii_bit(prog.pre_lo, prog.pre_hi, pb) { break }
+                    s -= 1u64
+                }
+                if s > pos { lim.spend(1u64 + (s - pos) / 16u64)? }
+                pos = s
+            }
+        }
+        let .Some(next) = re_next_start(prog, bytes, pos, mut lim)? else { return .None }
+        pos = next
+    }
+    .None
+}
+
+/// Every match of a RegExp in a text, found one at a time so that keeping them never takes memory.
+pub struct RegexScan {
+    prog: Regex
+    pos: u64
+    done: bool
+}
+
+pub fn RegexScan.next(mut sc: RegexScan, text: str, mut lim: ReLimits) -> Option<ReMatch> fails { JsError } {
+    if sc.done { return .None }
+    let .Some(m) = regex_exec_metered(sc.prog, text, sc.pos, mut lim)? else {
+        sc.done = true
+        return .None
+    }
+    sc.done = !sc.prog.global
+    // An empty match moves on by one character, past the end if there is none
+    sc.pos = if m.end > m.start { m.end } else if m.end < text.len() { m.end + decode_utf8_fwd(text, m.end).1 } else { m.end + 1 }
+    .Some(m)
+}
+
+/// Do the ASCII bits of a random class say what the class says for each character?
+@overflow(wrap)
+priv fn class_bits_agree(seed: u64) -> bool {
+    let s: u64 = seed * 0x9E37_79B9_7F4A_7C15u64
+    let next: Vec<u64> = []
+    for _ in 0u64..24u64 { s = (s ^ (s >> 30)) * 0xBF58_476D_1CE4_E5B9u64; s = s ^ (s >> 27); next.push(s >> 8) }
+    let odd: [u32; 8] = ['k', 'S', 'i', 0x17Fu32, 0x212Au32, 0x131u32, 0xDFu32, '_']
+    let chars: Vec<u32> = []
+    for i in 0u64..next[0] % 4u64 { chars.push(if next[1u64 + i] & 1u64 == 0u64 { odd[(next[1u64 + i] >> 1) % 8u64] } else { ((next[1u64 + i] >> 1) % 128u64).to_u32() }) }
+    let ranges: Vec<(u32, u32)> = []
+    for i in 0u64..next[5] % 3u64 {
+        let from: u32 = (next[6u64 + i] % 140u64).to_u32()
+        ranges.push((from, from + (next[9u64 + i] % (if next[12] & 1u64 == 0u64 { 8u64 } else { 400u64 })).to_u32()))
+    }
+    let props: Vec<(CharProp, bool)> = []
+    let names: [str; 6] = ["Lu", "Alphabetic", "Nd", "ASCII_Hex_Digit", "Emoji", "P"]
+    for i in 0u64..next[13] % 3u64 {
+        if char_prop(names[next[14u64 + i] % 6u64], .None) is .Some(p) { props.push((p, next[16u64 + i] & 1u64 == 0u64)) }
+    }
+    let mask: u8 = if next[18] % 3u64 == 0u64 { (next[19] % 64u64).to_u8() } else { 0u8 }
+    let p: ReParser = ReParser {
+        pat: "", pos: 0u64, nodes: [], num_groups: 0u32, group_names: [], group_count: 0u32, has_names: false, name_refs: [],
+        ignore_case: next[20] & 1u64 == 0u64, unicode: next[21] & 1u64 == 0u64, depth: 0u32,
+    }
+    let id: u32 = p.add_class(next[22] & 1u64 == 0u64, move chars, move ranges, mask, move props)
+    let .Class { neg, chars: cs, ranges: rs, cls_mask, props: ps, lo, hi } = p.nodes[id.to_u64()] else { return false }
+    for b in 0u8..128u8 {
+        if ((if b < 64u8 { lo >> b.to_u64() } else { hi >> (b - 64u8).to_u64() }) & 1u64 == 1u64) != re_match_cp_class_flags(p.ignore_case, p.unicode, neg, cs, rs, cls_mask, ps, b.to_u32()) { return false }
+    }
+    true
+}
+
+test "regex classes: the ASCII bits are what the class says for each character" {
+    for seed in 1u64..1_500u64 { assert class_bits_agree(seed) }
+}
+
+test "regex words: matches, captures and step counts are those of the backtracker" {
+    let many: str = "^(?:"
+    for i in 0u64..90u64 { many.push(if i % 3u64 == 0u64 { "x${i}|" } else { "w${i * 7u64 % 90u64}|" }) }
+    many.push("w)$")
+    for pat in ["^(?:in|instanceof|if|do|double|int|i|for|function)$", "^(in|instanceof|if|do|double|int|i|for|function)$",
+        "^(?<w>a|ab|abc|b|bc|c|cab|A|aB)$", "^(?:Break|case|CASE|try|this|typeof|to|_|-)$", many] {
+        for flags in ["", "g", "y", "i", "iu", "d", "m"] {
+            let fast: Regex = regex_compile(pat, flags)?
+            let slow: Regex = regex_compile(pat, flags)?
+            // With both flags, K and S also stand for a letter outside ASCII
+            let wide: bool = flags == "iu" && (pat.contains("s") || pat.contains("S") || pat.contains("k") || pat.contains("K"))
+            assert fast.words.is_some() == (flags != "m" && !wide)
+            slow.words = .None
+            slow.run_steps = 0u64
+            for text in ["", "i", "in", "int", "inst", "instanceof", "instanceofs", "IN", "If", "double", "doubles", "zebra", "é", "iné", "éin", "in\nin",
+                "\nin", "a", "aB", "ab", "abc", "abcd", "cab", "ba", "Break", "break", "bREAK", "Case", "typeof", "_", "-", "--", "K", "x0", "x3", "w7", "w70", "w", "w89", "ww", "x87", "x99", "inſtanceof", "K", "thiſ"] {
+                for from in [0u64, 1u64] {
+                    if from > text.len() || from == 1u64 && text.starts_with("é") { continue }
+                    let a: ReLimits = ReLimits.of(100000u64, RE_MAX_STACKS)
+                    let b: ReLimits = ReLimits.of(100000u64, RE_MAX_STACKS)
+                    let first: Option<ReMatch> = regex_exec_metered(fast, text, from, mut a)?
+                    let second: Option<ReMatch> = regex_exec_metered(slow, text, from, mut b)?
+                    assert a.left() == b.left()
+                    let .Some(x) = first else { assert second.is_none(); continue }
+                    let .Some(y) = second else { assert false; continue }
+                    assert x.groups == y.groups && x.start == y.start && x.end == y.end
+                    assert x.named_groups == y.named_groups && x.has_indices == y.has_indices
+                }
+            }
+        }
+    }
+    // Not of that kind
+    for pat in ["^(?:a|b|c|d|e|f|g|h)", "(?:a|b|c|d|e|f|g|h)$", "^(?:a|b|c|d|e|f|g|h*)$", "^(?:a|b|c|d|e|f|g|)$", "^(?:a|b|c|d|e|f|g|é)$", "^(?:a|b)$"] {
+        assert regex_compile(pat, "")?.words.is_none()
+    }
+}
+
+test "regex runs: greedy captures, fallback and step counts match the backtracker" {
+    for pat in ["(ab+)", "([a-z]+)([0-9]*)", "((a+)(b{1,3}))", "(a*)ab", "(x)?(a+)", "(?<id>[a-z]+):([0-9]+)", "([^:]+):([^;]+)", "([a-z]+)a", "(ab)(c)",
+        "^([a-z]+(?:-[0-9]+)?):(.+)$", "(?:ab)+", "(a(?:b.){0,3})(a?)", "^(?:ab)*ab$", "(?:ab?)+x",
+        "^a+b$", "x.*$", "^[ab]+:(.*)$", "ab|a|c", "^(abc|ab|A)(b+)$", "^a.b$", "b$", "[a-z]+", "[^e]+$", "^x[0-9]{1,3}$"] {
+        for flags in ["g", "dy", "im", "is"] {
+            let fast: Regex = regex_compile(pat, flags)?
+            let slow: Regex = regex_compile(pat, flags)?
+            slow.run_steps = 0u64
+            for text in ["", "foo-12:a", "ababa", "aababx", "a", "ab", "abc", "aba", "aabbb", "xxx:420", "xxx:é", "a:é9", "xaaa", "42aaabbbc", "aa1", "ab123:4;", "ABbb", "a\nb", "y\nAb\n", "X5", "-AB:ab", "x\ry", "cba"] {
+                let a: ReLimits = ReLimits.of(100000u64, RE_MAX_STACKS)
+                let b: ReLimits = ReLimits.of(100000u64, RE_MAX_STACKS)
+                let first: Option<ReMatch> = regex_exec_metered(fast, text, 0u64, mut a)?
+                let second: Option<ReMatch> = regex_exec_metered(slow, text, 0u64, mut b)?
+                assert a.left() == b.left()
+                if first is .Some(x) {
+                    let .Some(y) = second else { assert false; continue }
+                    assert x.groups == y.groups
+                    assert x.start == y.start && x.end == y.end
+                    assert x.named_groups == y.named_groups && x.has_indices == y.has_indices
+                } else { assert second.is_none() }
+            }
+        }
+    }
+    let re: Regex = regex_compile("([a-z]+):([0-9]+)", "g")?
+    assert re.run_steps > 0u64
+}

@@ -1,0 +1,769 @@
+namespace bloodjs
+
+// What the interpreter loop (`vm_exec_frame`) does without leaving it. Everything here runs while the loop
+// holds the registers (`all`) and the function table, so nothing may start a collection, call into a script
+// or fail: each function says instead that the general code has to do the work, and has then changed nothing.
+
+/// Call function `cid` with registers from `to` on, when that takes its arguments and a frame, nothing else.
+/// Returns its place in the function table and how many registers it has; NOT_PLAIN, with nothing changed, for
+/// any other function and when a limit is reached.
+@inline(always)
+@overflow(wrap)
+priv fn enter_plain(mut vm: Vm, protos: [RuntimeProto], mut all: Vec<u64>, cid: u64, to: u64, pc: u64, ret_reg: u8, this_val: u64, args: u64, argc: u64, has_ret: bool) -> (u64, u64) {
+    if cid >= vm.closures.len() || !vm.closures[cid].alive { return (NOT_PLAIN, 0u64) }
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    if pid >= protos.len() || (protos[pid].opt_flags & (PFLAG_PLAIN | PFLAG_TREE | PFLAG_ARR_TREE)) != PFLAG_PLAIN { return (NOT_PLAIN, 0u64) }
+    let end: u64 = to + 256u64
+    if end > all.len() || args + argc > end || args + 4u64 > all.len() || vm.frames.len() >= vm.frame_limit { return (NOT_PLAIN, 0u64) }
+    let (size, params): (u64, u64) = (protos[pid].max_regs.to_u64(), protos[pid].param_count.to_u64())
+    let given: u64 = if argc < params { argc } else { params }
+    // Few functions take more than four: a loop would cost more than the call. A function with fewer registers
+    // does not see the others.
+    let a0: u64 = if given > 0u64 { all[args] } else { VAL_UNDEFINED }
+    let a1: u64 = if given > 1u64 { all[args + 1u64] } else { VAL_UNDEFINED }
+    let a2: u64 = if given > 2u64 { all[args + 2u64] } else { VAL_UNDEFINED }
+    let a3: u64 = if given > 3u64 { all[args + 3u64] } else { VAL_UNDEFINED }
+    if given > 4u64 { copy_regs(mut all.slice_mut(0u64, all.len()), args + 4u64, to + 4u64, given - 4u64) }
+    let r: [u64] = all.slice_mut(to, end)
+    r[0u64] = a0
+    r[1u64] = a1
+    r[2u64] = a2
+    r[3u64] = a3
+    if size > 4u64 { clear_from(mut r, if given > 4u64 { given } else { 4u64 }, size) }
+    push_frame(mut vm, CallFrame {
+        proto_id: pid.to_u32(), closure_id: cid.to_u32(), base: to, pc: 0u64, max_regs: size.to_u8(), ret_reg, has_ret, this_val,
+        try_base: vm.tries.len(), async_pid: NO_PID, is_ctor: false,
+    }, pc)
+    (pid, size)
+}
+
+priv const NOT_PLAIN: u64 = std.u64.MAX
+
+/// Push the frame of a call from the interpreter loop. False, with nothing changed, when the general code
+/// has to do it.
+@inline(never)
+@overflow(wrap)
+priv fn enter_call(
+    mut vm: Vm,
+    protos: [RuntimeProto],
+    mut all: Vec<u64>,
+    cur_proto: u64,
+    cur_closure: u64,
+    base: u64,
+    pc: u64,
+    ret_reg: u8,
+    fn_v: u64,
+    this_val: u64,
+    args: u64,
+    argc: u64,
+    is_ctor: bool,
+    has_ret: bool,
+) -> bool {
+    let cid: u64 = as_id(fn_v).to_u64()
+    if cid >= vm.closures.len() || !vm.closures[cid].alive || vm.frames.len() >= vm.frame_limit { return false }
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    if pid >= protos.len() || ((protos[pid].call_tree || (protos[pid].opt_flags & PFLAG_ARR_TREE) != 0u8) && cid != cur_closure && holds_itself(vm, cid, fn_v)) { return false }
+    let to: u64 = base + protos[cur_proto].max_regs.to_u64()
+    if (protos[pid].opt_flags & PFLAG_PLAIN) != 0u8 {
+        if to + 256u64 > all.len() || args + argc > to + 256u64 { return false }
+        let (size, params): (u64, u64) = (protos[pid].max_regs.to_u64(), protos[pid].param_count.to_u64())
+        let given: u64 = if argc < params { argc } else { params }
+        // Few functions take more than four: a loop would cost more than the call
+        if given > 0u64 { all[to] = all[args] }
+        if given > 1u64 { all[to + 1u64] = all[args + 1u64] }
+        if given > 2u64 { all[to + 2u64] = all[args + 2u64] }
+        if given > 3u64 { copy_regs(mut all.slice_mut(0u64, all.len()), args + 3u64, to + 3u64, given - 3u64) }
+        clear_from(mut all.slice_mut(to, to + 256u64), given, size)
+        push_frame(mut vm, CallFrame {
+            proto_id: pid.to_u32(), closure_id: cid.to_u32(), base: to, pc: 0u64, max_regs: size.to_u8(), ret_reg, has_ret, this_val,
+            try_base: vm.tries.len(), async_pid: NO_PID, is_ctor,
+        }, pc)
+        return true
+    }
+    if protos[pid].is_async { return false }
+    let boxed: u64 = protos[pid].captured_params.len()
+    if to + 256u64 > all.len() || args + argc > all.len() || (boxed > 0u64 && !vm.has_room(boxed * 16u64)) { return false }
+    let size: u64 = protos[pid].max_regs.to_u64()
+    let params: u64 = protos[pid].param_count.to_u64()
+    let i: u64 = 0u64
+    if protos[pid].has_rest && params > 0u64 {
+        let fixed: u64 = params - 1u64
+        let rest: u64 = if argc > fixed { argc - fixed } else { 0u64 }
+        let cost: u64 = 32u64 + rest * 8u64
+        if !vm.has_room(cost + boxed * 16u64) { return false }
+        vm.memory_used += cost
+        let ai: u64 = vm.alloc_arr_charged(rest, cost).to_u64()
+        for k in 0u64..rest { vm.arrays[ai].elems.push(all[args + fixed + k]) }
+        while i < fixed { all[to + i] = if i < argc { all[args + i] } else { VAL_UNDEFINED }; i += 1u64 }
+        all[to + i] = val_arr(ai.to_u32())
+        i += 1u64
+    } else {
+        i = if argc < params { argc } else { params }
+        copy_regs(mut all.slice_mut(0u64, all.len()), args, to, i)
+    }
+    if i < size { clear_regs(mut all.slice_mut(to + i, to + size)) }
+    if boxed > 0u64 {
+        vm.memory_used += boxed * 16u64
+        for k in 0u64..boxed {
+            let r: u64 = to + protos[pid].captured_params[k].to_u64()
+            all[r] = val_cell(vm.take_cell(all[r]))
+        }
+    }
+    push_frame(mut vm, CallFrame {
+        proto_id: pid.to_u32(), closure_id: cid.to_u32(), base: to, pc: 0u64, max_regs: size.to_u8(), ret_reg, has_ret, this_val,
+        try_base: vm.tries.len(), async_pid: NO_PID, is_ctor,
+    }, pc)
+    true
+}
+
+/// `pc`: where the caller goes on.
+@inline(always)
+@overflow(wrap)
+priv fn push_frame(mut vm: Vm, f: CallFrame, pc: u64) {
+    vm.frames[vm.frames.len() - 1u64].pc = pc
+    vm.frames.push(f)
+}
+
+/// Does the function `fn_v`, closure `cid`, call itself? `vm_exec_call_fast` runs those when they are small
+/// (`call_tree`). Entering it for any other call takes longer than the call.
+@inline(never)
+priv fn holds_itself(vm: Vm, cid: u64, fn_v: u64) -> bool {
+    for i in 0u64..std.num.min(vm.closures[cid].upvals.len(), 4u64) {
+        let cell: u64 = vm.closures[cid].upvals[i].to_u64()
+        if cell < vm.cells.len() && vm.cells[cell] == fn_v { return true }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_regs(mut all: [u64], from: u64, to: u64, n: u64) {
+    for i in 0u64..n { all[to + i] = all[from + i] }
+}
+
+/// Set `r[from..to]` to undefined, and up to three after them, which nothing uses yet.
+@inline(always)
+@overflow(wrap)
+priv fn clear_from(mut r: [u64], from: u64, to: u64) {
+    let i: u64 = from
+    while i < to {
+        r[i & 255u64] = VAL_UNDEFINED
+        r[(i + 1u64) & 255u64] = VAL_UNDEFINED
+        r[(i + 2u64) & 255u64] = VAL_UNDEFINED
+        r[(i + 3u64) & 255u64] = VAL_UNDEFINED
+        i += 4u64
+    }
+}
+
+@inline(always)
+priv fn clear_regs(mut rest: [u64]) {
+    for r in mut rest { r = VAL_UNDEFINED }
+}
+
+priv fn array_len(vm: Vm, v: u64) -> u64 { vm.arrays[as_id(v).to_u64()].elems.len() }
+
+/// Steps for a list that the loop made (Object.keys, values or entries) or is about to unpack as arguments; 0 for
+/// any other value. Out of line, and before unpacking: the whole loop gets slower when it has to hold one more
+/// value there. A list too long for the loop is counted again by the general code.
+@inline(never)
+priv fn list_steps(vm: Vm, r: u64) -> u64 { if is_arr(r) { array_len(vm, r) } else { 0u64 } }
+
+/// Set iteration without calls to user code. The whole spread is a
+/// single bytecode, so entries cannot change while being copied.
+/// Tombstones mark deletions. Reinsertions keep their new position.
+priv fn append_set_in_loop(mut vm: Vm, to: u64, from: u64) -> bool {
+    if !is_arr(to) || vm.jit_step_limit() != 0u64 || vm.memory_limit != 0u64 || vm.gc_stress { return false }
+    let (a, b) = (as_id(to).to_u64(), as_id(from).to_u64())
+    if a >= vm.arrays.len() || !vm.arrays[a].alive || vm.arrays[a].level != OPEN || vm.arrays[a].props_oid != NO_PID
+        || b >= vm.sets.len() || !vm.sets[b].alive || vm.sets[b].items.len() > 65536u64
+        || has_side_props(vm, from) || !iterates_as_built_in(mut vm, from) { return false }
+    let n: u64 = vm.sets[b].index.len()
+    let size: u64 = vm.arrays[a].elems.len() + n
+    if size > MAX_NEW_ELEMS || !room_for_elems(mut vm, a, n) { return false }
+    if size > vm.arrays[a].elems.cap() { arr_grow(mut vm, a, size) }
+    for v in vm.sets[b].items { if v != VAL_TDZ { vm.arrays[a].elems.push(v) } }
+    gc_redo_arr(mut vm, a)
+    true
+}
+
+/// Append the elements of an array or Set. False, with nothing done, when the general code has to.
+priv fn append_in_loop(mut vm: Vm, to: u64, from: u64) -> bool {
+    if is_set(from) { return append_set_in_loop(mut vm, to, from) }
+    if !is_arr(to) || !is_arr(from) || !loops_in_place(vm, from) || to == from { return false }
+    let (a, b) = (as_id(to).to_u64(), as_id(from).to_u64())
+    if a >= vm.arrays.len() || b >= vm.arrays.len() || !vm.arrays[a].alive || !vm.arrays[b].alive || vm.arrays[a].level != OPEN || vm.arrays[b].props_oid != NO_PID || vm.fn_objs.known_changed { return false }
+    let n: u64 = vm.arrays[b].elems.len()
+    if n > 256u64 || !room_for_elems(mut vm, a, n) { return false }
+    if vm.arrays[a].elems.cap() < vm.arrays[a].elems.len() + n { arr_grow(mut vm, a, vm.arrays[a].elems.len() + n) }
+    for i in 0u64..n {
+        let ev: u64 = vm.arrays[b].elems[i]
+        arr_push(mut vm, a, if ev == VAL_TDZ { VAL_UNDEFINED } else { ev })
+    }
+    true
+}
+
+/// `l + r` where one is a string: the new string if both are short and are strings or integers, else VAL_TDZ.
+@inline(never)
+priv fn add_text_in_loop(mut vm: Vm, left: u64, right: u64) -> u64 {
+    // A whole number costs the same however it is stored
+    let l: u64 = as_whole(left)
+    let r: u64 = as_whole(right)
+    let l_int: bool = is_int(l)
+    let r_int: bool = is_int(r)
+    if !(l_int || is_str(l)) || !(r_int || is_str(r)) || !vm.has_room(2u64 * LONG_STR) { return VAL_TDZ }
+    let l_len: u64 = if l_int { 11u64 } else { vm.strings[as_id(l).to_u64()].len() }
+    let r_len: u64 = if r_int { 11u64 } else { vm.strings[as_id(r).to_u64()].len() }
+    if !l_int && !r_int && can_fuse_surrogates(vm.strings[as_id(l).to_u64()], vm.strings[as_id(r).to_u64()]) { return VAL_TDZ }
+    let size: u64 = l_len + r_len
+    if size >= LONG_STR || (size >= 128u64 && !count_in_loop(mut vm, size)) { return VAL_TDZ }
+    let out: str = if size <= INLINE_TEXT { "" } else { vm.text_buffer(size) }
+    let units: u64 = 0u64
+    if l_int {
+        std.text.push_i64(mut out, as_i32_raw(l).to_i64())
+        units = out.len()
+    } else {
+        let si: u64 = as_id(l).to_u64()
+        out.push(vm.strings[si])
+        units = vm.str_u16[si].to_u64()
+    }
+    if r_int {
+        let from: u64 = out.len()
+        std.text.push_i64(mut out, as_i32_raw(r).to_i64())
+        units += out.len() - from
+    } else {
+        let si: u64 = as_id(r).to_u64()
+        out.push(vm.strings[si])
+        units += vm.str_u16[si].to_u64()
+    }
+    vm.memory_used += out.len() + 24u64
+    val_str(vm.take_str(move out, units))
+}
+
+/// `this` for `new F()`, or VAL_TDZ.
+priv fn instance_in_loop(mut vm: Vm, cid: u64) -> u64 {
+    if cid >= vm.closures.len() || !vm.closures[cid].alive || !vm.has_room(64u64) { return VAL_TDZ }
+    let props: u64 = vm.closures[cid].props_oid.to_u64()
+    if props >= vm.objects.len() { return VAL_TDZ }
+    let .Some(sl) = slot_of(vm, props, vm.wk.prototype) else { return VAL_TDZ }
+    let proto: u64 = vm.objects[props].slots[sl.to_u64()]
+    if !is_obj(proto) { return VAL_TDZ }
+    vm.memory_used += 64u64
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.objects[oid.to_u64()].proto = as_id(proto)
+    val_obj(oid)
+}
+
+/// Copy the arguments in array `list` to `all[to..]`; how many, or 1000 when the general code has to.
+priv fn unpack_args(vm: Vm, mut all: Vec<u64>, list: u64, to: u64) -> u64 {
+    if !is_arr(list) { return 1000u64 }
+    let ai: u64 = as_id(list).to_u64()
+    if vm.arrays[ai].props_oid != NO_PID || vm.fn_objs.known_changed { return 1000u64 }
+    let n: u64 = vm.arrays[ai].elems.len()
+    if n > 200u64 || to + 256u64 > all.len() { return 1000u64 }
+    for i in 0u64..n {
+        let ev: u64 = vm.arrays[ai].elems[i]
+        all[to + i] = if ev == VAL_TDZ { VAL_UNDEFINED } else { ev }
+    }
+    n
+}
+
+/// A global variable, or VAL_TDZ when it does not exist.
+@inline(always)
+priv fn global_in_loop(mut vm: Vm, sid: u32) -> u64 {
+    if vm.hidden_globals { return VAL_TDZ }
+    let h: u64 = sid.to_u64() & 255u64
+    if h < vm.global_at.len() {
+        let i: u64 = vm.global_at[h].to_u64()
+        if i < vm.globals.keys_view().len() && vm.globals.keys_view()[i] == sid { return vm.globals.values_view()[i] }
+    }
+    find_global(mut vm, sid)
+}
+
+@inline(never)
+priv fn find_global(mut vm: Vm, sid: u32) -> u64 {
+    let .Some(v) = vm.globals.get_cloned(sid) else { return VAL_TDZ }
+    if vm.global_at.is_empty() { vm.global_at = std.Vec.filled(256u64, 0u32) }
+    // Worth a scan once: the position stays the same until something is deleted
+    for i in 0u64..vm.globals.keys_view().len() {
+        if vm.globals.keys_view()[i] == sid { vm.global_at[sid.to_u64() & 255u64] = i.to_u32(); break }
+    }
+    v
+}
+
+/// A numeric built-in function on numbers; VAL_TDZ for any other function or argument.
+@inline(never)
+priv fn number_fn_in_loop(vm: Vm, nid: u32, args: [u64]) -> u64 {
+    if args.len() == 0u64 { return VAL_TDZ }
+    for a in args { if !is_number(a) { return VAL_TDZ } }
+    let x: f64 = val_to_f64(args[0])
+    match nid {
+        NAT_STRING_FROM_CHAR_CODE => {
+            let one: bool = args.len() == 1u64 && x >= 0.0 && x < EMPTY_STR.to_f64() && !vm.tiny_strs.is_empty()
+            return if one { vm.tiny_strs[x.to_u64()] } else { VAL_TDZ }
+        },
+        NAT_MATH_MIN | NAT_MATH_MIN_ES => {
+            for i in 1u64..args.len() { x = js_math_min(x, val_to_f64(args[i])) }
+            return val_whole(x)
+        },
+        NAT_MATH_MAX | NAT_MATH_MAX_ES => {
+            for i in 1u64..args.len() { x = js_math_max(x, val_to_f64(args[i])) }
+            return val_whole(x)
+        },
+        NAT_MATH_IMUL if args.len() == 2u64 => return val_int(vm_u32(vm, args[0]).wrapping_mul(vm_u32(vm, args[1])).to_i32()),
+        NAT_MATH_HYPOT | NAT_MATH_HYPOT_ES => {
+            let vals: [f64; 8] = [0.0; 8]
+            if args.len() > 8u64 { return VAL_TDZ }
+            for i in 0u64..args.len() { vals[i] = val_to_f64(args[i]) }
+            return val_f64(js_math_hypot(vals[0u64..args.len()]))
+        },
+        NAT_MATH_TAN => return val_f64(x.tan()),
+        NAT_MATH_ASIN => return val_f64(x.asin()),
+        NAT_MATH_ACOS => return val_f64(x.acos()),
+        NAT_MATH_ATAN => return val_f64(x.atan()),
+        NAT_MATH_EXP => return val_f64(x.exp()),
+        NAT_MATH_LOG => return val_f64(x.ln()),
+        NAT_MATH_SIN => return val_f64(x.sin()),
+        NAT_MATH_COS => return val_f64(x.cos()),
+        NAT_MATH_ATAN2 | NAT_MATH_ATAN2_ES if args.len() == 2u64 => return val_f64(x.atan2(val_to_f64(args[1]))),
+        NAT_MATH_POW | NAT_MATH_POW_ES if args.len() == 2u64 => return val_f64(js_math_pow(x, val_to_f64(args[1]))),
+        NAT_MATH_SQRT => return val_f64(x.sqrt()),
+        NAT_MATH_ABS => return val_f64(x.abs()),
+        NAT_MATH_ROUND | NAT_MATH_ROUND_ES => return val_f64(js_math_round(x)),
+        NAT_MATH_FLOOR => return whole(x.floor()),
+        NAT_MATH_CEIL => return whole(x.ceil()),
+        NAT_MATH_TRUNC => return whole(x.trunc()),
+        NAT_MATH_SIGN | NAT_MATH_SIGN_ES => return val_f64(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }),
+        NAT_MATH_FROUND => return val_f64(x.to_f32().to_f64()),
+        NAT_IS_NAN | NAT_NUM_IS_NAN => return val_bool(x.is_nan()),
+        NAT_IS_FINITE | NAT_NUM_IS_FINITE => return val_bool(x.is_finite()),
+        NAT_NUM_IS_INTEGER => return val_bool(x.is_finite() && x.trunc() == x),
+        NAT_NUM_IS_SAFE_INTEGER => return val_bool(x.is_finite() && x.trunc() == x && x.abs() <= 9_007_199_254_740_991.0),
+        NAT_CTOR_NUMBER => return args[0],
+        _ => return VAL_TDZ,
+    }
+}
+
+/// A built-in function that needs nothing but its arguments; VAL_TDZ for the rest.
+@inline(always)
+priv fn native_in_loop(mut vm: Vm, nid: u32, args: [u64]) -> u64 {
+    if args.len() == 0u64 { return if nid == NAT_MATH_RANDOM { val_f64(next_random(mut vm)) } else { VAL_TDZ } }
+    if nid == NAT_ARRAY_IS_ARRAY { return if is_proxy_val(vm, args[0]) { VAL_TDZ } else { val_bool(vm.is_array_object(args[0])) } }
+    if is_number(args[0]) { return number_fn_in_loop(vm, nid, args) }
+    other_fn_in_loop(mut vm, nid, args)
+}
+
+@inline(never)
+priv fn other_fn_in_loop(mut vm: Vm, nid: u32, args: [u64]) -> u64 {
+    match nid {
+        NAT_OBJ_KEYS | NAT_OBJ_VALUES | NAT_OBJ_ENTRIES => return list_in_loop(mut vm, args[0], nid),
+        NAT_OBJ_FREEZE | NAT_OBJ_IS_FROZEN => return freeze_in_loop(mut vm, args[0], nid),
+        NAT_OBJ_REST if args.len() == 2u64 => return rest_in_loop(mut vm, args[0], args[1]),
+        NAT_OBJ_HAS_OWN if args.len() > 1u64 && is_str(args[1]) => return own_in_loop(mut vm, args[0], args[1]),
+        NAT_NUM_IS_NAN | NAT_NUM_IS_FINITE | NAT_NUM_IS_INTEGER | NAT_NUM_IS_SAFE_INTEGER => return VAL_FALSE,
+        NAT_CTOR_STRING if is_str(args[0]) => return args[0],
+        NAT_CTOR_BOOLEAN => return val_bool(vm.is_truthy(args[0])),
+        _ => return VAL_TDZ,
+    }
+}
+
+/// Object.freeze and isFrozen of an ordinary object, where no more than its shape says it. VAL_TDZ for the rest.
+priv fn freeze_in_loop(mut vm: Vm, v: u64, nid: u32) -> u64 {
+    if !is_obj(v) || !looks_plain(vm, as_id(v)) { return VAL_TDZ }
+    let oi: u64 = as_id(v).to_u64()
+    let shape: u32 = vm.objects[oi].shape_id
+    let level: u8 = vm.shapes[shape.to_u64()].level
+    if nid == NAT_OBJ_IS_FROZEN { return if level == OPEN || level == FROZEN { val_bool(level == FROZEN) } else { VAL_TDZ } }
+    let next: u32 = if level == FROZEN { shape } else { next_shape(vm, shape, level_key(FROZEN)) }
+    if next == NO_PID { return VAL_TDZ }
+    vm.objects[oi].shape_id = next
+    vm.jit_descs_dirty = true
+    v
+}
+
+/// `{ a, b, ...rest } = src` with the names `taken` for an ordinary object `src`: what `rest` gets, or VAL_TDZ.
+priv fn rest_in_loop(mut vm: Vm, src: u64, taken: u64) -> u64 {
+    let n: u64 = plain_size(mut vm, src)
+    if n > 64u64 || !is_arr(taken) || !vm.has_room(64u64 + n * 8u64) { return VAL_TDZ }
+    let ti: u64 = as_id(taken).to_u64()
+    if vm.arrays[ti].elems.len() > 16u64 { return VAL_TDZ }
+    for t in vm.arrays[ti].elems { if !is_str(t) || !vm.str_is_interned[as_id(t).to_u64()] || !names_itself(vm, as_id(t)) { return VAL_TDZ } }
+    let from: u64 = as_id(src).to_u64()
+    let shape: u64 = vm.objects[from].shape_id.to_u64()
+    let to: u32 = 0u32
+    for k in vm.shapes[shape].keys {
+        if vm.arrays[ti].elems.contains(val_str(k)) { continue }
+        to = next_shape(vm, to, k)
+        if to == NO_PID { return VAL_TDZ }
+    }
+    let count: u64 = vm.shapes[to.to_u64()].keys.len()
+    let cost: u64 = 64u64 + count * 8u64
+    vm.memory_used += cost
+    let oid: u32 = vm.alloc_obj_with_shape_charged(to, 0u64, cost)
+    let oi: u64 = oid.to_u64()
+    if vm.objects[oi].slots.cap() < count { obj_grow(mut vm, oi, count) }
+    for i in 0u64..n {
+        if !vm.arrays[ti].elems.contains(val_str(vm.shapes[shape].keys[i])) { vm.objects[oi].slots.push(vm.objects[from].slots[i]) }
+    }
+    val_obj(oid)
+}
+
+/// Is the text `key` the name of an own property of the ordinary object `v`? VAL_TDZ when that takes more.
+priv fn own_in_loop(mut vm: Vm, v: u64, key: u64) -> u64 {
+    if plain_size(mut vm, v) > 64u64 || !short_or_id(vm, key) { return VAL_TDZ }
+    let .Some(k) = table_key(vm, key) else { return VAL_FALSE }
+    if !names_itself(vm, as_id(k)) { return VAL_TDZ }
+    val_bool(slot_of(vm, as_id(v).to_u64(), as_id(k)).is_some())
+}
+
+/// The string `v` as the name of a property: the permanent string with its text, or VAL_TDZ when there is none yet or
+/// the text means something else.
+@inline(never)
+priv fn key_in_loop(vm: Vm, v: u64) -> u64 {
+    let key: u64 = v
+    if !is_permanent(vm, v) {
+        if is_long(vm, v) { return VAL_TDZ }
+        let .Some(id) = vm.str_intern.get_cloned(vm.strings[as_id(v).to_u64()]) else { return VAL_TDZ }
+        key = val_str(id)
+        if !is_permanent(vm, key) { return VAL_TDZ }
+    }
+    if names_itself(vm, as_id(key)) { key } else { VAL_TDZ }
+}
+
+/// The getter that reading `key` of `v` has to call, or VAL_TDZ.
+@cold
+priv fn getter_in_loop(mut vm: Vm, inline_calls: bool, v: u64, key: u32) -> u64 {
+    if !inline_calls || !is_obj(v) { return VAL_TDZ }
+    let (hit, f) = chain_get(mut vm, as_id(v), key)
+    if hit == CHAIN_GETTER && is_fn(f) && !is_native_fn(f) { f } else { VAL_TDZ }
+}
+
+/// The prototype of `v`, or VAL_TDZ when `object_get_proto` has to find it.
+@inline(never)
+priv fn proto_in_loop(vm: Vm, v: u64) -> u64 {
+    if !is_obj(v) || is_ctor_obj(vm, v) || vm.objects[as_id(v).to_u64()].proto == NO_PID { return VAL_TDZ }
+    let proto: u32 = vm.objects[as_id(v).to_u64()].proto
+    if is_proto_of(vm, proto, "null") { VAL_TDZ } else { val_obj(proto) }
+}
+
+/// Is `key` still the property number `at` of the object `v`? Its names keep their places in a `for`-`in` loop
+/// until one is deleted.
+@inline(always)
+priv fn name_in_place(vm: Vm, key: u64, v: u64, at: u64) -> bool {
+    if !is_obj(v) || !is_int(at) || vm.objects[as_id(v).to_u64()].kind == OBJ_PROXY { return false }
+    let shape: u64 = vm.objects[as_id(v).to_u64()].shape_id.to_u64()
+    let i: u64 = as_i32_raw(at).to_u32().to_u64()
+    i < vm.shapes[shape].keys.len() && val_str(vm.shapes[shape].keys[i]) == key
+}
+
+/// OP_IN: `key in v` for an ordinary object, where `slot` tells that `key` is a slot name, or VAL_TDZ when `op_in_helper` has to tell.
+@inline(never)
+priv fn in_in_loop(mut vm: Vm, key: u64, v: u64, is_loop: bool, slot: bool) -> u64 {
+    if is_loop && !is_obj(v) { return visits_in_loop(vm, key, v) }
+    if !is_str(key) || !is_obj(v) || !short_or_id(vm, key) || !looks_plain(vm, as_id(v)) { return VAL_TDZ }
+    let .Some(k) = table_key(vm, key) else { return VAL_TDZ }
+    if !slot && !names_itself(vm, as_id(k)) { return VAL_TDZ }
+    let (hit, _) = chain_get(mut vm, as_id(v), as_id(k))
+    if hit == CHAIN_MISSING { VAL_FALSE } else if hit == CHAIN_NONE { VAL_TDZ } else { VAL_TRUE }
+}
+
+/// `typeof v` as an interned string, or VAL_TDZ the first time.
+@inline(always)
+priv fn typeof_in_loop(vm: Vm, v: u64) -> u64 {
+    if vm.type_names.is_empty() { return VAL_TDZ }
+    let i: u64 = if v < TAG_BASE || is_int(v) { 0u64 }
+        else if is_str(v) { 1u64 }
+        else if v == VAL_UNDEFINED { 2u64 }
+        else if is_bool(v) { 3u64 }
+        else if is_big(v) { 4u64 }
+        else if is_fn(v) || is_ctor_obj(vm, v) || is_proxy_callable(vm, v) { 5u64 }
+        else if is_symbol(v) { 7u64 }
+        else { 6u64 }
+    vm.type_names[i]
+}
+
+/// Functions of `Number` and `String` that scripts call on hot paths, by name.
+@inline(never)
+priv fn static_in_loop(vm: Vm, ctor: u64, key: u32) -> u32 {
+    if ctor != val_native(NAT_CTOR_NUMBER) && ctor != val_native(NAT_CTOR_STRING) || side_prop(vm, ctor, key).kind != PROP_NONE { return 0u32 }
+    if ctor == val_native(NAT_CTOR_STRING) { return if vm.strings[key.to_u64()] == "fromCharCode" { NAT_STRING_FROM_CHAR_CODE } else { 0u32 } }
+    let name: view str = vm.strings[key.to_u64()]
+    if name == "isNaN" { NAT_NUM_IS_NAN } else if name == "isFinite" { NAT_NUM_IS_FINITE } else if name == "isInteger" { NAT_NUM_IS_INTEGER } else { 0u32 }
+}
+
+/// Property `key` of something that is not an ordinary object: a global, a static member of a class, or a
+/// length or size.
+@inline(never)
+priv fn odd_get(mut vm: Vm, v: u64, key: u32) -> (u8, u64) {
+    if is_obj(v) {
+        if as_id(v) != vm.global_this_oid { return (CHAIN_NONE, 0u64) }
+        let g: u64 = global_in_loop(mut vm, key)
+        return (if g == VAL_TDZ { CHAIN_NONE } else { CHAIN_DATA }, g)
+    }
+    if is_fn(v) {
+        if is_native_fn(v) || key == vm.wk.prototype || key == vm.wk.name || key == vm.wk.length { return (CHAIN_NONE, 0u64) }
+        let ci: u64 = as_id(v).to_u64()
+        if ci >= vm.closures.len() || !vm.closures[ci].alive || vm.closures[ci].props_oid == NO_PID { return (CHAIN_NONE, 0u64) }
+        let (hit, got) = chain_get(mut vm, vm.closures[ci].props_oid, key)
+        return if hit == CHAIN_MISSING { (CHAIN_NONE, 0u64) } else { (hit, got) }
+    }
+    // The loop holds the numbers of the first Float32Array
+    if is_num_ta(v) && key == vm.wk.length && intrinsic_typed_length(mut vm, v) {
+        return (CHAIN_DATA, val_int(ta_len(vm, v).to_i32()))
+    }
+    if has_side_props(vm, v) { return (CHAIN_NONE, 0u64) }
+    let i: u64 = as_id(v).to_u64()
+    if is_map(v) && key == vm.wk.size && i < vm.maps.len() && vm.maps[i].alive { return (CHAIN_DATA, val_int(vm.maps[i].index.len().to_i32())) }
+    if is_set(v) && key == vm.wk.size && i < vm.sets.len() && vm.sets[i].alive { return (CHAIN_DATA, val_int(vm.sets[i].index.len().to_i32())) }
+    (CHAIN_NONE, 0u64)
+}
+
+/// A whole number as an integer when it fits, so that it can index an array directly.
+@inline(always)
+priv fn whole(f: f64) -> u64 {
+    if f >= -2_147_483_648.0 && f <= 2_147_483_647.0 && (f != 0.0 || 1.0 / f > 0.0) { val_int(f.to_i32()) } else { val_f64(f) }
+}
+
+/// A built-in method that only looks something up, or changes nothing but its array; VAL_TDZ for the rest.
+@inline(never)
+priv fn method_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64]) -> u64 {
+    if vm.fn_objs.known_changed { return VAL_TDZ }
+    let id: u64 = as_id(recv).to_u64()
+    if is_arr(recv) {
+        if id >= vm.arrays.len() || !vm.arrays[id].alive || vm.arrays[id].props_oid != NO_PID { return VAL_TDZ }
+        let n: u64 = vm.arrays[id].elems.len()
+        if key == vm.wk.push && args.len() == 1u64 {
+            if vm.arrays[id].level != OPEN || !room_for_elems(mut vm, id, 1u64) { return VAL_TDZ }
+            arr_push(mut vm, id, args[0])
+            return val_int((n + 1u64).to_i32())
+        }
+        if key == vm.wk.pop {
+            if vm.arrays[id].level >= SEALED { return VAL_TDZ }
+            if n == 0u64 { return VAL_UNDEFINED }
+            let v: u64 = vm.arrays[id].elems[n - 1u64]
+            vm.arrays[id].elems.truncate(n - 1u64)
+            return if v == VAL_TDZ { VAL_UNDEFINED } else { v }
+        }
+        if (key == vm.wk.index_of || key == vm.wk.includes) && args.len() == 1u64 && n <= 64u64 && short_or_id(vm, args[0]) {
+            for i in 0u64..n {
+                let ev: u64 = vm.arrays[id].elems[i]
+                if ev == VAL_TDZ {
+                    if key == vm.wk.includes && args[0] == VAL_UNDEFINED { return VAL_TRUE }
+                    continue
+                }
+                if strict_eq(vm, ev, args[0]) { return if key == vm.wk.includes { VAL_TRUE } else { val_int(i.to_i32()) } }
+            }
+            return if key == vm.wk.includes { VAL_FALSE } else { val_int(-1i32) }
+        }
+        if key == vm.wk.slice && args.len() <= 2u64 && (args.len() == 0u64 || is_int(as_whole(args[0]))) && (args.len() < 2u64 || is_int(as_whole(args[1]))) {
+            let from: u64 = if args.len() > 0u64 { clamp_rel_index(val_to_f64(args[0]), n) } else { 0u64 }
+            let to: u64 = if args.len() > 1u64 { clamp_rel_index(val_to_f64(args[1]), n) } else { n }
+            let size: u64 = if from < to { to - from } else { 0u64 }
+            let cost: u64 = 32u64 + size * 8u64
+            // The general path checks species and charges one step per
+            // copied slot. Stay there under a budget, deadline or stress
+            // collection. A plain source can otherwise be copied in place
+            // into fresh, young storage, preserving holes and element kind.
+            if size > 65536u64 || vm.jit_step_limit() != 0u64 || vm.gc_stress || !vm.has_room(cost) { return VAL_TDZ }
+            vm.memory_used += cost
+            let out: u32 = vm.alloc_arr_charged(size, cost)
+            for i in 0u64..size { vm.arrays[out.to_u64()].elems.push(vm.arrays[id].elems[from + i]) }
+            vm.arrays[out.to_u64()].elems_kind = vm.arrays[id].elems_kind
+            return val_arr(out)
+        }
+        if key == vm.wk.at && args.len() == 1u64 && is_int(as_whole(args[0])) {
+            let at: i64 = as_i32_raw(as_whole(args[0])).to_i64()
+            if at < 0i64 { at += n.to_i64() }
+            if at >= 0i64 && at < n.to_i64() {
+                let ev: u64 = vm.arrays[id].elems[at.to_u64()]
+                return if ev == VAL_TDZ { VAL_UNDEFINED } else { ev }
+            }
+            return VAL_UNDEFINED
+        }
+        return VAL_TDZ
+    }
+    if is_str(recv) {
+        if key == vm.wk.starts_with && args.len() == 1u64 && is_str(args[0]) {
+            let nid: u64 = as_id(args[0]).to_u64()
+            let nlen: u64 = vm.strings[nid].len()
+            if nlen < LONG_STR && vm.str_u16[nid].to_u64() == nlen {
+                return val_bool(vm.strings[id].starts_with(vm.strings[nid]))
+            }
+        }
+        let size: u64 = vm.strings[id].len()
+        if key == vm.wk.trim && size < 512u64 {
+            let lo: u64 = trim_start_at(vm.strings[id])
+            let hi: u64 = trim_end_at(vm.strings[id], lo)
+            return if hi - lo == size { recv } else if vm.str_u16[id].to_u64() == size { part_in_loop(mut vm, id, lo, hi) } else { VAL_TDZ }
+        }
+        if (key == vm.wk.index_of || key == vm.wk.includes) && (args.len() == 1u64 || args.len() == 2u64)
+            && is_str(args[0]) && vm.str_u16[id].to_u64() == size {
+            // A position is a UTF-16 index. Only for ASCII is this also a
+            // byte offset. Leave long scans to the metered implementation.
+            if (size >= 512u64 || args.len() != 1u64) && step_limit(vm, vm.steps_used) != 0u64 { return VAL_TDZ }
+            let from: u64 = 0u64
+            if args.len() == 2u64 && args[1] != VAL_UNDEFINED {
+                if !is_number(args[1]) { return VAL_TDZ }
+                let pos: f64 = to_integer_or_inf(vm, args[1])
+                if pos > 0.0 { from = if pos >= size.to_f64() { size } else { pos.to_u64() } }
+            }
+            let at: i32 = str_find_from(vm.strings[id], vm.strings[as_id(args[0]).to_u64()], from)
+            return if key == vm.wk.includes { val_bool(at >= 0i32) } else { val_int(at) }
+        }
+        if key != vm.wk.char_code_at && key != vm.wk.code_point_at {
+            let .Some((lo, hi)) = indexed_part(vm, id, key, args) else { return VAL_TDZ }
+            let ascii: bool = vm.str_u16[id].to_u64() == size
+            if ascii && hi - lo < 128u64 {
+                let part: u64 = part_in_loop(mut vm, id, lo, hi)
+                if part != VAL_TDZ || hi - lo > 1u64 { return part }
+            }
+            // A non-ASCII source still has cheap adjacent ranges. Keep
+            // the memory preflight in bytes and the new size in UTF-16.
+            // Leave split surrogates and metered scans to the VM.
+            if !ascii && size > 131072u64 || hi - lo > 65536u64 || vm.gc_stress || vm.jit_step_limit() != 0u64 || !str_room(vm) { return VAL_TDZ }
+            let (start, end) = if ascii { (lo, hi) } else {
+                let .Some(range) = unicode_range(mut vm, id, lo, hi) else { return VAL_TDZ }
+                range
+            }
+            let n: u64 = end - start
+            if n > 65536u64 || !vm.has_room(n + 24u64) { return VAL_TDZ }
+            vm.memory_used += n + 24u64
+            return val_str(vm.take_str(vm.strings[id][start..end].clone(), hi - lo))
+        }
+        if args.len() != 1u64 || !is_int(as_whole(args[0])) || id >= vm.strings.len() { return VAL_TDZ }
+        let i: i32 = as_i32_raw(as_whole(args[0]))
+        let n: u64 = vm.strings[id].len()
+        if i < 0i32 || i.to_u64() >= vm.str_u16[id].to_u64() {
+            return if key == vm.wk.char_code_at { CANON_NAN } else { VAL_UNDEFINED }
+        }
+        if vm.str_u16[id].to_u64() != n { return VAL_TDZ }
+        return val_int(vm.strings[id].byte(i.to_u64()).to_i32())
+    }
+    VAL_TDZ
+}
+
+/// Resolve `v` to its canonical Map/Set table key using 2-way `vm.key_cache` for short non-interned strings.
+@inline(always)
+@overflow(wrap)
+priv fn table_key_fast(mut vm: Vm, v: u64) -> Option<u64> {
+    if is_str(v) {
+        let sid: u64 = as_id(v).to_u64()
+        if vm.str_is_interned[sid] { return .Some(v) }
+        let s: view str = vm.strings[sid]
+        let n: u64 = s.len()
+        if n <= 16u64 {
+            let h: u32 = 2166136261u32
+            for i in 0u64..n { h = (h ^ s.byte(i).to_u32()) * 16777619u32 }
+            let idx: u64 = (h ^ (h >> 11u32)).to_u64() & (KEY_CACHE_SIZE - 1u64)
+            if !vm.key_cache.is_empty() {
+                let c0: u32 = vm.key_cache[idx]
+                if c0 != NO_PID {
+                    let ci: u64 = c0.to_u64()
+                    if ci < vm.strings.len() && vm.str_alive[ci] && vm.str_is_interned[ci] && vm.strings[ci] == s {
+                        return .Some(val_str(c0))
+                    }
+                }
+                let c1: u32 = vm.key_cache[idx ^ 1u64]
+                if c1 != NO_PID {
+                    let ci: u64 = c1.to_u64()
+                    if ci < vm.strings.len() && vm.str_alive[ci] && vm.str_is_interned[ci] && vm.strings[ci] == s {
+                        vm.key_cache[idx ^ 1u64] = c0
+                        vm.key_cache[idx] = c1
+                        return .Some(val_str(c1))
+                    }
+                }
+            }
+            let .Some(iid) = vm.str_intern.get_cloned(s) else { return .None }
+            if vm.key_cache.is_empty() { vm.key_cache = std.Vec.filled(KEY_CACHE_SIZE, NO_PID) }
+            let old: u32 = vm.key_cache[idx]
+            if old != NO_PID && old != iid { vm.key_cache[idx ^ 1u64] = old }
+            vm.key_cache[idx] = iid
+            return .Some(val_str(iid))
+        }
+        let .Some(iid) = vm.str_intern.get_cloned(s) else { return .None }
+        return .Some(val_str(iid))
+    }
+    if is_big_heap(v) { return big_table_key(vm, v) }
+    .Some(num_key(v))
+}
+
+/// `method_in_loop` for a Map, Set, WeakMap or WeakSet, or another value with a tag of its own.
+@inline(never)
+priv fn table_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64]) -> u64 {
+    if vm.fn_objs.known_changed { return VAL_TDZ }
+    let id: u64 = as_id(recv).to_u64()
+    let kind: u64 = as_ta_kind(recv)
+    let weak: bool = kind >= TA_WEAK_MAP
+    let map: bool = kind == TA_MAP || weak
+    if (!map && kind != TA_SET) || has_side_props(vm, recv) { return VAL_TDZ }
+    if id >= (if map { vm.maps.len() } else { vm.sets.len() }) || !(if map { vm.maps[id].alive } else { vm.sets[id].alive }) { return VAL_TDZ }
+    if key == vm.wk.clear && !weak {
+        clear_table(mut vm, recv)
+        return VAL_UNDEFINED
+    }
+    if args.len() == 0u64 || !short_or_id(vm, args[0]) { return VAL_TDZ }
+    let adds: bool = !map || kind == TA_WEAK_SET
+    if !adds && key == vm.wk.get {
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_UNDEFINED }
+        return vm.maps[id].get(tk) ?? VAL_UNDEFINED
+    }
+    if key == vm.wk.has {
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_FALSE }
+        return val_bool(if map { vm.maps[id].index.contains(tk) } else { vm.sets[id].index.contains(tk) })
+    }
+    if weak && !can_be_weak(vm, args[0]) { return VAL_TDZ }
+    if map && key == (if adds { vm.wk.add } else { vm.wk.set }) && args.len() == (if adds { 1u64 } else { 2u64 }) {
+        let val: u64 = if adds { VAL_TRUE } else { args[1] }
+        // A key that is new to every table may have to be interned first
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_TDZ }
+        if !vm.has_room(MAP_ENTRY_BYTES) {
+            let .Some(at) = vm.maps[id].index.get_cloned(tk) else { return VAL_TDZ }
+            vm.maps[id].vals[at] = val
+        } else if vm.maps[id].put(tk, val) {
+            vm.memory_used += MAP_ENTRY_BYTES
+            vm.maps[id].charged[0] += MAP_ENTRY_BYTES
+            gc_redo_map(mut vm, id)
+            return recv
+        }
+        if gc_is_ref(val) { gc_redo_map(mut vm, id) }
+        return recv
+    }
+    if key == vm.wk.delete {
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_FALSE }
+        let gone: bool = if map { vm.maps[id].del(tk) } else { vm.sets[id].del(tk) }
+        if gone { release_table(mut vm, recv) }
+        return val_bool(gone)
+    }
+    if !map && key == vm.wk.add {
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_TDZ }
+        if !vm.has_room(MAP_ENTRY_BYTES) { return if vm.sets[id].index.contains(tk) { recv } else { VAL_TDZ } }
+        if !vm.sets[id].include(tk) { return recv }
+        vm.memory_used += MAP_ENTRY_BYTES
+        vm.sets[id].charged[0] += MAP_ENTRY_BYTES
+        gc_redo_set(mut vm, id)
+        return recv
+    }
+    VAL_TDZ
+}
+
+/// Can the loop compare `v` or use it as a key: it is not long, and neither NaN nor undefined?
+@inline(always)
+priv fn short_or_id(vm: Vm, v: u64) -> bool {
+    if is_str(v) { return !is_long(vm, v) }
+    v != CANON_NAN && v != VAL_UNDEFINED && !is_big(v)
+}
+
+priv const FORWARD_CALL: u8 = 1u8
+priv const FORWARD_APPLY: u8 = 2u8
+
+/// Is `f.key` the built-in `call` or `apply`? 0 when it is neither.
+@inline(never)
+priv fn forwards_call(vm: Vm, f: u64, key: u32) -> u8 {
+    if vm.fn_objs.known_changed { return 0u8 }
+    let name: view str = vm.strings[key.to_u64()]
+    let how: u8 = if name == "call" { FORWARD_CALL } else if name == "apply" { FORWARD_APPLY } else { return 0u8 }
+    let cid: u64 = as_id(f).to_u64()
+    if cid >= vm.closures.len() || !vm.closures[cid].alive { return 0u8 }
+    let props: u32 = vm.closures[cid].props_oid
+    if props != NO_PID && vm.prop_find(props, key, false).kind != PROP_NONE { return 0u8 }
+    how
+}

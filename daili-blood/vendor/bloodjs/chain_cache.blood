@@ -1,0 +1,634 @@
+namespace bloodjs
+
+// Property lookups that end on a prototype, or add a property, remembered for every object of a shape.
+//
+// An entry holds the shapes of the receiver and of each prototype up to the one that has the property. A
+// shape fixes which keys an object has and where, so an entry whose shapes all still match is right by
+// itself: nothing has to be invalidated when a prototype changes. The value is read from its slot each time.
+// Shapes that belong to one object change in place and are used again, so no entry may hold one.
+
+@derive(Copy, Eq)
+pub struct ChainIc {
+    pub shape: u32
+    pub key: u32       // with CHAIN_SET added for a write
+    pub s1: u32        // shapes of the prototypes, as far as `depth` goes
+    pub s2: u32
+    pub s3: u32
+    pub s4: u32
+    pub slot: u32      // slot of the property, or for CHAIN_ADD* the shape after adding it
+    pub depth: u8      // prototypes to walk
+    pub kind: u8
+    pub proto: u32 = NO_PID   // receiver's immediate prototype when cached
+    pub holder: u32 = NO_PID  // holder object id when `epoch == vm.proto_epoch`
+    pub epoch: u32 = 0u32     // `Vm.proto_epoch` when cached
+}
+
+pub const CHAIN_NONE: u8 = 0u8
+pub const CHAIN_DATA: u8 = 1u8
+pub const CHAIN_GETTER: u8 = 2u8   // for a write: the setter
+/// Adding the property meets no setter; the chain has to end after `depth` prototypes.
+priv const CHAIN_ADD_END: u8 = 3u8
+/// The same, where the last prototype walked has the key as a plain property.
+priv const CHAIN_ADD_OVER: u8 = 4u8
+
+/// No such property: `slot` is the shape of the shared Object.prototype, where the lookup ends.
+pub const CHAIN_MISSING: u8 = 5u8
+
+/// Added to CHAIN_DATA and CHAIN_GETTER: a private member in the holder, an object with shape `s1`, that slot `s2`
+/// refers to.
+priv const CHAIN_BRAND: u8 = 5u8
+
+priv const CHAIN_SET: u32 = 0x8000_0000u32
+priv const CHAIN_MAX_DEPTH: u64 = 4u64
+/// Entries in the table at first, and at most. Most scripts need few, and a full table is more memory than all else in
+/// a new VM. Always a power of 2.
+priv const CHAIN_FIRST: u64 = 64u64
+priv const CHAIN_SIZE: u64 = 4096u64
+priv const CHAIN_GROWTH: u64 = 8u64
+
+/// Place of an entry in the table; past its end while there is no table.
+@inline(always)
+@overflow(wrap)
+priv fn chain_index(vm: Vm, shape: u32, key: u32) -> u64 {
+    let h: u32 = (shape * 0x9E37_79B1u32) ^ (key * 0x85EB_CA6Bu32)
+    ((h ^ (h >> 16u32)) >> 11u32).to_u64() & (vm.chain_ics.len() - 1u64)
+}
+
+/// The object `e` leads to from object `oi`, or None when a shape on the way differs.
+@inline(always)
+priv fn chain_walk(vm: Vm, e: ChainIc, oi: u64) -> Option<u64> {
+    if e.depth == 0u8 { return .Some(oi) }
+    let a: u64 = vm.objects[oi].proto.to_u64()
+    if a >= vm.objects.len() || vm.objects[a].shape_id != e.s1 { return .None }
+    if e.depth == 1u8 { return .Some(a) }
+    let b: u64 = vm.objects[a].proto.to_u64()
+    if b >= vm.objects.len() || vm.objects[b].shape_id != e.s2 { return .None }
+    if e.depth == 2u8 { return .Some(b) }
+    let c: u64 = vm.objects[b].proto.to_u64()
+    if c >= vm.objects.len() || vm.objects[c].shape_id != e.s3 { return .None }
+    if e.depth == 3u8 { return .Some(c) }
+    let d: u64 = vm.objects[c].proto.to_u64()
+    if d >= vm.objects.len() || vm.objects[d].shape_id != e.s4 { return .None }
+    .Some(d)
+}
+
+/// Property `key_id` of the object `oid`, own or inherited: CHAIN_DATA with its value, CHAIN_GETTER with the
+/// getter, or CHAIN_NONE when the general lookup has to decide.
+@inline(never)
+priv fn chain_get(mut vm: Vm, oid: u32, key_id: u32) -> (u8, u64) {
+    let oi: u64 = oid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind == OBJ_PROXY || vm.objects[oi].kind == OBJ_MODULE_NS { return (CHAIN_NONE, 0u64) }
+    let shape: u32 = vm.objects[oi].shape_id
+    let len: u64 = vm.chain_ics.len()
+    if len > 0u64 {
+        let at: u64 = chain_index(vm, shape, key_id)
+        let hit_at: u64 = at
+        let e: ChainIc = vm.chain_ics[at]
+        if e.shape != shape || e.key != key_id {
+            hit_at = at ^ 1u64
+            e = vm.chain_ics[hit_at]
+        }
+        if e.shape == shape && e.key == key_id {
+            if e.depth == 0u8 && e.kind == CHAIN_DATA && e.slot.to_u64() < vm.objects[oi].slots.len() {
+                return (CHAIN_DATA, vm.objects[oi].slots[e.slot.to_u64()])
+            }
+            if e.epoch == vm.proto_epoch && vm.objects[oi].proto == e.proto {
+                if e.kind == CHAIN_MISSING {
+                    if looks_plain(vm, oid) { return (CHAIN_MISSING, VAL_UNDEFINED) }
+                } else if e.kind < CHAIN_MISSING {
+                    // An accessor of its own: the holder is another object of the same shape
+                    let h: u64 = if e.depth == 0u8 { oi } else { e.holder.to_u64() }
+                    if h < vm.objects.len() && vm.objects[h].alive && e.slot.to_u64() < vm.objects[h].slots.len() {
+                        return (e.kind, vm.objects[h].slots[e.slot.to_u64()])
+                    }
+                }
+            }
+            if chain_walk(vm, e, oi) is .Some(h) {
+                if e.kind >= CHAIN_MISSING {
+                    if e.kind != CHAIN_MISSING {
+                        if brand_hit(vm, e, oi) is .Some(r) { return r }
+                    } else if vm.objects[h].proto == NO_PID && e.slot == root_shape(vm) && looks_plain(vm, oid) {
+                        if vm.objects[oi].proto == e.proto { vm.chain_ics[hit_at].epoch = vm.proto_epoch }
+                        return (CHAIN_MISSING, VAL_UNDEFINED)
+                    }
+                } else if e.slot.to_u64() < vm.objects[h].slots.len() {
+                    if vm.objects[oi].proto == e.proto {
+                        vm.chain_ics[hit_at].holder = h.to_u32()
+                        vm.chain_ics[hit_at].epoch = vm.proto_epoch
+                    }
+                    return (e.kind, vm.objects[h].slots[e.slot.to_u64()])
+                }
+            }
+        }
+    }
+    if vm.shapes[shape.to_u64()].owner != NO_PID && oid != vm.global_this_oid && own_slot(mut vm, shape, key_id) is .Some(sl) {
+        return (CHAIN_DATA, vm.objects[oi].slots[sl.to_u64()])
+    }
+    chain_get_fill(mut vm, oid, key_id)
+}
+
+/// In place of the shape in an entry of `own_slot`. No shape has such an id.
+priv const ANY_OWN_SHAPE: u32 = 0xFFFF_FFFEu32
+
+/// The slot of `key_id` in `shape`, which belongs to one object, so no entry can hold it. But objects made the same
+/// way have a name in the same place: an entry for all such shapes tells where it was last.
+priv fn own_slot(mut vm: Vm, shape: u32, key_id: u32) -> Option<u32> {
+    let sl: u32 = NO_PID
+    if !vm.chain_ics.is_empty() {
+        let at: u64 = chain_index(vm, ANY_OWN_SHAPE, key_id)
+        let e: ChainIc = vm.chain_ics[at]
+        if e.shape != ANY_OWN_SHAPE || e.key != key_id { e = vm.chain_ics[at ^ 1u64] }
+        if e.shape == ANY_OWN_SHAPE && e.key == key_id { sl = e.slot }
+    }
+    if sl != NO_PID {
+        if sl.to_u64() < vm.shapes[shape.to_u64()].keys.len() && vm.shapes[shape.to_u64()].keys[sl.to_u64()] == key_id { return .Some(sl) }
+    }
+    sl = vm.shape_find_slot(shape, key_id)?
+    chain_put(mut vm, ChainIc { shape: ANY_OWN_SHAPE, key: key_id, s1: 0u32, s2: 0u32, s3: 0u32, s4: 0u32, slot: sl, depth: 0u8, kind: CHAIN_NONE })
+    .Some(sl)
+}
+
+@cold
+priv fn chain_get_fill(mut vm: Vm, oid: u32, key_id: u32) -> (u8, u64) {
+    if swap_in(mut vm, vm.objects[oid.to_u64()].shape_id, key_id) { return chain_get(mut vm, oid, key_id) }
+    if oid == vm.global_this_oid || key_id >= CHAIN_SET { return (CHAIN_NONE, 0u64) }
+    if is_private_name(vm.strings[key_id.to_u64()]) { return private_chain(mut vm, oid, key_id, false) }
+    let h: PropHit = vm.prop_find(oid, key_id, false)
+    if h.links.to_u64() > FREE_LINKS { return (CHAIN_NONE, 0u64) }
+    if h.kind == PROP_NONE && looks_plain(vm, oid) && !answers_to(vm, key_id) && (vm.lib_protos.is_empty() || vm.prop_find(vm.lib_protos[LIB_OBJECT], key_id, false).kind == PROP_NONE) {
+        let last: u32 = oid
+        for _ in 0u64..CHAIN_MAX_DEPTH + 1u64 {
+            if vm.objects[last.to_u64()].proto != NO_PID { last = vm.objects[last.to_u64()].proto }
+            // A speculative JIT sample can refer to a collected prototype.
+            // prop_find reports no property in that case. It is unsafe to
+            // cache this as an ordinary miss, or inspect the dead shape.
+            if last.to_u64() >= vm.objects.len() || !vm.objects[last.to_u64()].alive { return (CHAIN_NONE, 0u64) }
+            // These have methods or own virtual properties without slots
+            let kind: u8 = vm.objects[last.to_u64()].kind
+            if kind == OBJ_LIB_PROTO || kind == OBJ_BUILTIN_PROTO || kind == OBJ_DATE || kind == OBJ_WRAPPER || kind == OBJ_PROXY || kind == OBJ_MODULE_NS || last == vm.fn_objs.buffer || last == vm.fn_objs.sab || last == vm.fn_objs.view { return (CHAIN_NONE, 0u64) }
+        }
+        if vm.objects[last.to_u64()].proto != NO_PID { return (CHAIN_NONE, 0u64) }
+        // The id of a text that only a Map or Set uses may belong to another text later
+        if !vm.str_is_key[key_id.to_u64()] && (root_shape(vm) == NO_PID || !has_own_shape(vm, vm.lib_protos[LIB_OBJECT])) {
+            chain_store(mut vm, oid, key_id, last, root_shape(vm), CHAIN_MISSING)
+        }
+        return (CHAIN_MISSING, VAL_UNDEFINED)
+    }
+    if h.kind != PROP_DATA && h.kind != PROP_ACCESSOR { return (CHAIN_NONE, 0u64) }
+    let kind: u8 = if h.kind == PROP_DATA { CHAIN_DATA } else { CHAIN_GETTER }
+    chain_store(mut vm, oid, key_id, h.oid, h.slot, kind)
+    (kind, h.val)
+}
+
+/// Does the shape of object `oid` belong to it alone?
+@inline(always)
+priv fn has_own_shape(vm: Vm, oid: u32) -> bool { vm.shapes[vm.objects[oid.to_u64()].shape_id.to_u64()].owner != NO_PID }
+
+/// Remember an entry for the chain from `oid` to `last`, unless it is too long or has an object with its own shape.
+priv fn chain_store(mut vm: Vm, oid: u32, key: u32, last: u32, slot: u32, kind: u8) {
+    if has_own_shape(vm, oid) { return }
+    let recv_proto: u32 = vm.objects[oid.to_u64()].proto
+    let e: ChainIc = ChainIc { shape: vm.objects[oid.to_u64()].shape_id, key, s1: 0u32, s2: 0u32, s3: 0u32, s4: 0u32, slot, depth: 0u8, kind, proto: recv_proto, holder: last, epoch: vm.proto_epoch }
+    let cur: u32 = oid
+    let depth: u64 = 0u64
+    while cur != last {
+        cur = vm.objects[cur.to_u64()].proto
+        depth += 1u64
+        if cur == NO_PID || depth > CHAIN_MAX_DEPTH || has_own_shape(vm, cur) { return }
+        vm.objects[cur.to_u64()].is_proto = true
+        let s: u32 = vm.objects[cur.to_u64()].shape_id
+        match depth { 1u64 => { e.s1 = s }, 2u64 => { e.s2 = s }, 3u64 => { e.s3 = s }, _ => { e.s4 = s } }
+    }
+    e.depth = depth.to_u8()
+    chain_put(mut vm, e)
+}
+
+priv fn chain_put(mut vm: Vm, e: ChainIc) {
+    if vm.chain_ics.is_empty() { vm.chain_ics = no_chains(CHAIN_FIRST) }
+    let at: u64 = chain_index(vm, e.shape, e.key)
+    let old: ChainIc = vm.chain_ics[at]
+    if old.shape != IC_INVALID_SHAPE && (old.shape != e.shape || old.key != e.key) {
+        if vm.chain_ics[at ^ 1u64].shape != IC_INVALID_SHAPE && vm.chain_ics.len() < CHAIN_SIZE {
+            grow_chains(mut vm)
+            chain_put(mut vm, e)
+            return
+        }
+        vm.chain_ics[at ^ 1u64] = old
+    }
+    vm.chain_ics[at] = e
+}
+
+priv fn no_chains(n: u64) -> Vec<ChainIc> {
+    std.Vec.filled(n, ChainIc { shape: IC_INVALID_SHAPE, key: 0u32, s1: 0u32, s2: 0u32, s3: 0u32, s4: 0u32, slot: 0u32, depth: 0u8, kind: CHAIN_NONE })
+}
+
+/// Make the table larger, with the entries it has. Two that still meet are looked up again when needed.
+@cold
+priv fn grow_chains(mut vm: Vm) {
+    let n: u64 = vm.chain_ics.len()
+    let old: Vec<ChainIc> = std.mem.replace(mut vm.chain_ics, no_chains(n * CHAIN_GROWTH))
+    for e in old {
+        if e.shape == IC_INVALID_SHAPE { continue }
+        let at: u64 = chain_index(vm, e.shape, e.key)
+        vm.chain_ics[if vm.chain_ics[at].shape == IC_INVALID_SHAPE { at } else { at ^ 1u64 }] = e
+    }
+}
+
+/// Two entries can belong in the same place. The older one is then next to it: bring it back if it is the one for
+/// `key` of `shape`, because a script that uses both in turn would otherwise look both up again each time.
+priv fn swap_in(mut vm: Vm, shape: u32, key: u32) -> bool {
+    let at: u64 = chain_index(vm, shape, key)
+    if at >= vm.chain_ics.len() { return false }
+    let e: ChainIc = vm.chain_ics[at ^ 1u64]
+    if e.shape != shape || e.key != key { return false }
+    vm.chain_ics[at ^ 1u64] = vm.chain_ics[at]
+    vm.chain_ics[at] = e
+    true
+}
+
+/// The slot where objects of this shape themselves hold `key_id`, as `chain_get` just found it. NO_PID when a
+/// prototype holds it, or nothing does.
+@inline(always)
+priv fn chain_own_slot(vm: Vm, shape: u32, key_id: u32) -> u32 {
+    if vm.chain_ics.is_empty() { return NO_PID }
+    let at: u64 = chain_index(vm, shape, key_id)
+    let e: ChainIc = vm.chain_ics[at]
+    if e.shape != shape || e.key != key_id { e = vm.chain_ics[at ^ 1u64] }
+    if e.shape == shape && e.key == key_id && e.depth == 0u8 && e.kind == CHAIN_DATA { e.slot } else { NO_PID }
+}
+
+/// Look up the `ChainIc` entry that `chain_get` or `chain_set` just populated for `(shape, key_id)`.
+@inline(always)
+priv fn chain_entry_of(vm: Vm, shape: u32, key_id: u32) -> Option<ChainIc> {
+    if vm.chain_ics.is_empty() { return .None }
+    let at: u64 = chain_index(vm, shape, key_id)
+    let e: ChainIc = vm.chain_ics[at]
+    if e.shape != shape || e.key != key_id { e = vm.chain_ics[at ^ 1u64] }
+    if e.shape == shape && e.key == key_id { .Some(e) } else { .None }
+}
+
+/// Write `val` to property `key_id` of the object `oid`. VAL_TRUE when that is done, the setter when there is
+/// one still to be called, and VAL_FALSE when the general write has to do it.
+@inline(never)
+priv fn chain_set(mut vm: Vm, oid: u32, key_id: u32, val: u64) -> u64 {
+    let oi: u64 = oid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive || oid == vm.global_this_oid || vm.objects[oi].kind != OBJ_PLAIN { return VAL_FALSE }
+    let shape: u32 = vm.objects[oi].shape_id
+    let key: u32 = key_id | CHAIN_SET
+    if vm.shapes[shape.to_u64()].owner != NO_PID && !vm.shapes[shape.to_u64()].marked && vm.shapes[shape.to_u64()].level != FROZEN && key_id < CHAIN_SET && !is_private_name(vm.strings[key_id.to_u64()]) {
+        if own_slot(mut vm, shape, key_id) is .Some(sl) {
+            vm.objects[oi].slots[sl.to_u64()] = val; gc_wrote_obj(mut vm, oi, val)
+            return VAL_TRUE
+        }
+    }
+    let at: u64 = if vm.chain_ics.is_empty() { 0u64 } else { chain_index(vm, shape, key) }
+    if vm.chain_ics.is_empty() || vm.chain_ics[at].shape != shape || vm.chain_ics[at].key != key {
+        if !vm.chain_ics.is_empty() && vm.chain_ics[at ^ 1u64].shape == shape && vm.chain_ics[at ^ 1u64].key == key {
+            at = at ^ 1u64
+        } else {
+            if !chain_set_fill(mut vm, oid, key_id) { return VAL_FALSE }
+            at = chain_index(vm, shape, key) // the table may have grown
+        }
+    }
+    let e: ChainIc = vm.chain_ics[at]
+    // NO_PID also terminates a chain whose implicit Object.prototype
+    // has been modified. Only the slow path checks that final setter.
+    if e.kind == CHAIN_ADD_END && vm.fn_objs.known_changed && implicit_property(vm, key_id) { return VAL_FALSE }
+    if e.depth == 0u8 && e.kind == CHAIN_DATA {
+        if e.slot.to_u64() >= vm.objects[oi].slots.len() { return VAL_FALSE }
+        vm.objects[oi].slots[e.slot.to_u64()] = val; gc_wrote_obj(mut vm, oi, val)
+        return VAL_TRUE
+    }
+    if e.epoch == vm.proto_epoch && vm.objects[oi].proto == e.proto && e.kind <= CHAIN_ADD_OVER {
+        let h: u64 = if e.depth == 0u8 && e.kind == CHAIN_GETTER { oi } else { e.holder.to_u64() }
+        if h < vm.objects.len() && vm.objects[h].alive {
+            if e.kind == CHAIN_DATA {
+                if e.slot.to_u64() >= vm.objects[oi].slots.len() { return VAL_FALSE }
+                vm.objects[oi].slots[e.slot.to_u64()] = val; gc_wrote_obj(mut vm, oi, val)
+                return VAL_TRUE
+            }
+            if e.kind == CHAIN_GETTER {
+                return if e.slot.to_u64() < vm.objects[h].slots.len() { vm.objects[h].slots[e.slot.to_u64()] } else { VAL_FALSE }
+            }
+            if e.kind == CHAIN_ADD_END {
+                if vm.objects[h].proto == NO_PID { return val_bool(push_slot(mut vm, oi, e.slot, val)) }
+            } else if e.kind == CHAIN_ADD_OVER && vm.shapes[vm.objects[h].shape_id.to_u64()].level != FROZEN {
+                return val_bool(push_slot(mut vm, oi, e.slot, val))
+            }
+        }
+    }
+    let .Some(h) = chain_walk(vm, e, oi) else {
+        // Another class with the same own properties
+        vm.chain_ics[at].shape = IC_INVALID_SHAPE
+        return VAL_FALSE
+    }
+    if e.kind == CHAIN_DATA {
+        if e.slot.to_u64() >= vm.objects[oi].slots.len() { return VAL_FALSE }
+        vm.objects[oi].slots[e.slot.to_u64()] = val; gc_wrote_obj(mut vm, oi, val)
+        return VAL_TRUE
+    }
+    if e.kind == CHAIN_GETTER {
+        if vm.objects[oi].proto == e.proto { vm.chain_ics[at].holder = h.to_u32(); vm.chain_ics[at].epoch = vm.proto_epoch }
+        return if e.slot.to_u64() < vm.objects[h].slots.len() { vm.objects[h].slots[e.slot.to_u64()] } else { VAL_FALSE }
+    }
+    if e.kind > CHAIN_MISSING { return if brand_hit(vm, e, oi) is .Some((_, f)) { f } else { VAL_FALSE } }
+    if e.kind == CHAIN_ADD_END && vm.objects[h].proto != NO_PID { return VAL_FALSE }
+    if vm.objects[oi].proto == e.proto { vm.chain_ics[at].holder = h.to_u32(); vm.chain_ics[at].epoch = vm.proto_epoch }
+    val_bool(push_slot(mut vm, oi, e.slot, val))
+}
+
+priv const KEY_CACHE_SIZE: u64 = 2048u64
+
+/// Resolve a non-permanent short string to its permanent interned property key id via a 2-way set-associative
+/// cache backed by `vm.str_intern`. Returns `VAL_TDZ` when not yet interned, long, or marked.
+@inline(never)
+@overflow(wrap)
+priv fn intern_key_in_loop(mut vm: Vm, v: u64) -> u64 {
+    if is_long(vm, v) { return VAL_TDZ }
+    let s: view str = vm.strings[as_id(v).to_u64()]
+    let n: u64 = s.len()
+    if n <= 16u64 {
+        let h: u32 = 2166136261u32
+        for i in 0u64..n { h = (h ^ s.byte(i).to_u32()) * 16777619u32 }
+        let idx: u64 = (h ^ (h >> 11u32)).to_u64() & (KEY_CACHE_SIZE - 1u64)
+        if !vm.key_cache.is_empty() {
+            let c0: u32 = vm.key_cache[idx]
+            if c0 != NO_PID {
+                let ci: u64 = c0.to_u64()
+                if ci < vm.strings.len() && vm.str_alive[ci] && vm.str_is_interned[ci] && !vm.str_is_key[ci] && vm.strings[ci] == s {
+                    return if names_itself(vm, c0) { val_str(c0) } else { VAL_TDZ }
+                }
+            }
+            let c1: u32 = vm.key_cache[idx ^ 1u64]
+            if c1 != NO_PID {
+                let ci: u64 = c1.to_u64()
+                if ci < vm.strings.len() && vm.str_alive[ci] && vm.str_is_interned[ci] && !vm.str_is_key[ci] && vm.strings[ci] == s {
+                    vm.key_cache[idx ^ 1u64] = c0
+                    vm.key_cache[idx] = c1
+                    return if names_itself(vm, c1) { val_str(c1) } else { VAL_TDZ }
+                }
+            }
+        }
+        let .Some(id) = vm.str_intern.get_cloned(s) else { return VAL_TDZ }
+        let key: u64 = val_str(id)
+        if !is_permanent(vm, key) { return VAL_TDZ }
+        if vm.key_cache.is_empty() { vm.key_cache = std.Vec.filled(KEY_CACHE_SIZE, NO_PID) }
+        let old: u32 = vm.key_cache[idx]
+        if old != NO_PID && old != id { vm.key_cache[idx ^ 1u64] = old }
+        vm.key_cache[idx] = id
+        return if names_itself(vm, id) { key } else { VAL_TDZ }
+    }
+    let .Some(id) = vm.str_intern.get_cloned(s) else { return VAL_TDZ }
+    let key: u64 = val_str(id)
+    if is_permanent(vm, key) && names_itself(vm, id) { key } else { VAL_TDZ }
+}
+
+/// Give object `oi` one more slot, which makes its shape `next`. False when the memory limit is in the way.
+@inline(always)
+priv fn push_slot(mut vm: Vm, oi: u64, next: u32, val: u64) -> bool {
+    if !vm.has_room(8u64) { return false }
+    vm.memory_used += 8u64
+    vm.objects[oi].charged[0u64] += 8u64
+    vm.objects[oi].shape_id = next
+    maybe_bump_proto_epoch(mut vm, oi)
+    if vm.objects[oi].slots.len() == vm.objects[oi].slots.cap() { obj_grow(mut vm, oi, vm.objects[oi].slots.len() + 1u64) }
+    vm.objects[oi].slots.push(val); gc_wrote_obj(mut vm, oi, val)
+    true
+}
+
+@cold
+priv fn chain_set_fill(mut vm: Vm, oid: u32, key_id: u32) -> bool {
+    let oi: u64 = oid.to_u64()
+    let shape: u32 = vm.objects[oi].shape_id
+    if key_id >= CHAIN_SET { return false }
+    let key: u32 = key_id | CHAIN_SET
+    if swap_in(mut vm, shape, key) { return true }
+    chain_set_miss(mut vm, oid, key_id)
+}
+
+priv fn chain_set_miss(mut vm: Vm, oid: u32, key_id: u32) -> bool {
+    let shape: u32 = vm.objects[oid.to_u64()].shape_id
+    let key: u32 = key_id | CHAIN_SET
+    if is_private_name(vm.strings[key_id.to_u64()]) { return private_chain(mut vm, oid, key_id, true).0 != CHAIN_NONE && set_stored(vm, shape, key) }
+    if vm.shape_find_slot(shape, key_id) is .Some(sl) {
+        if is_readonly(vm, shape, key_id) { return false }
+        chain_store(mut vm, oid, key, oid, sl, CHAIN_DATA)
+        return set_stored(vm, shape, key)
+    }
+    let name: view str = vm.strings[key_id.to_u64()]
+    if name == "__proto__" || is_accessor_name(name) { return false }
+    let h: PropHit = vm.prop_find(oid, key_id, true)
+    if h.links.to_u64() > FREE_LINKS { return false }
+    if h.kind == PROP_ACCESSOR {
+        chain_store(mut vm, oid, key, h.oid, h.slot, CHAIN_GETTER)
+        return set_stored(vm, shape, key)
+    }
+    if vm.shapes[shape.to_u64()].level != OPEN { return false }
+    // The shape with the key added has to exist already: making one can fail
+    let next: u32 = next_shape(vm, shape, key_id)
+    if next == NO_PID { return false }
+    if (h.kind != PROP_NONE && h.kind != PROP_DATA) || inherits_readonly(vm, h, key_id, oid) { return false }
+    let last: u32 = h.oid
+    if h.kind == PROP_NONE {
+        last = oid
+        for _ in 0u64..CHAIN_MAX_DEPTH + 1u64 {
+            if vm.objects[last.to_u64()].proto != NO_PID { last = vm.objects[last.to_u64()].proto }
+            if vm.objects[last.to_u64()].kind == OBJ_WRAPPER || vm.objects[last.to_u64()].kind == OBJ_PROXY || vm.objects[last.to_u64()].kind == OBJ_MODULE_NS { return false }
+        }
+        if vm.objects[last.to_u64()].proto != NO_PID { return false }
+    } else {
+        let cur: u32 = oid
+        while cur != last {
+            cur = vm.objects[cur.to_u64()].proto
+            if cur == NO_PID || vm.objects[cur.to_u64()].kind == OBJ_WRAPPER || vm.objects[cur.to_u64()].kind == OBJ_PROXY || vm.objects[cur.to_u64()].kind == OBJ_MODULE_NS { return false }
+        }
+    }
+    chain_store(mut vm, oid, key, last, next, if h.kind == PROP_DATA { CHAIN_ADD_OVER } else { CHAIN_ADD_END })
+    set_stored(vm, shape, key)
+}
+
+priv fn set_stored(vm: Vm, shape: u32, key: u32) -> bool {
+    let at: u64 = chain_index(vm, shape, key)
+    at < vm.chain_ics.len() && vm.chain_ics[at].shape == shape && vm.chain_ics[at].key == key
+}
+
+/// A plain receiver can inherit through an implicit end of chain.
+@cold
+priv fn implicit_property(vm: Vm, key: u32) -> bool {
+    !vm.lib_protos.is_empty() && vm.prop_find(vm.lib_protos[LIB_OBJECT], key, true).kind != PROP_NONE
+}
+
+/// Shape of the Object.prototype that library code writes to, or NO_PID.
+@inline(always)
+priv fn root_shape(vm: Vm) -> u32 {
+    if vm.lib_protos.is_empty() { NO_PID } else { vm.objects[vm.lib_protos[LIB_OBJECT].to_u64()].shape_id }
+}
+
+/// Is `oid` an object whose properties are only those in its shape and its prototypes'?
+@inline(always)
+priv fn looks_plain(vm: Vm, oid: u32) -> bool {
+    vm.objects[oid.to_u64()].kind == OBJ_PLAIN && oid != vm.global_this_oid && !is_ctor_obj(vm, val_obj(oid))
+}
+
+/// Does every object answer to this name, without a slot for it, or is reading it an error?
+priv fn answers_to(vm: Vm, key_id: u32) -> bool {
+    let name: view str = vm.strings[key_id.to_u64()]
+    key_id == vm.wk.constructor || name == "__proto__" || name == "stack" || name.starts_with("\x01") || in_names(OBJECT_METHODS, name)
+}
+
+// ---------------------------------------------------------------------------
+// Whole objects
+// ---------------------------------------------------------------------------
+
+priv const PLAIN_YES: u8 = 1u8
+priv const PLAIN_NO: u8 = 2u8
+
+/// Are the keys of this shape exactly the enumerable names of its objects, in the order JavaScript lists them?
+/// Not so with accessors, private names and names that are array indices.
+@inline(always)
+priv fn plain_shape(mut vm: Vm, shape: u32) -> bool {
+    let i: u64 = shape.to_u64()
+    if vm.shapes[i].owner != NO_PID { return false }
+    if i < vm.plain_shapes.len() && vm.plain_shapes[i] != 0u8 { return vm.plain_shapes[i] == PLAIN_YES }
+    look_at_shape(mut vm, i)
+}
+
+@cold
+priv fn look_at_shape(mut vm: Vm, i: u64) -> bool {
+    vm.plain_shapes.reserve(i + 1u64 - std.num.min(vm.plain_shapes.len(), i + 1u64))
+    while vm.plain_shapes.len() <= i { vm.plain_shapes.push(0u8) }
+    let odd: bool = for k in vm.shapes[i].keys {
+        let s: view str = vm.strings[k.to_u64()]
+        let b: u8 = if s.is_empty() { 0u8 } else { s.byte(0) }
+        if (b >= '0' && b <= '9') || b == 1u8 || s == "__proto__" { break true }
+    } else { false }
+    vm.plain_shapes[i] = if odd { PLAIN_NO } else { PLAIN_YES }
+    !odd
+}
+
+/// Number of properties of `v` when it is an ordinary object with a few plain ones; else 1000.
+priv fn plain_size(mut vm: Vm, v: u64) -> u64 {
+    if !is_obj(v) { return 1000u64 }
+    let oi: u64 = as_id(v).to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive || !looks_plain(vm, as_id(v)) { return 1000u64 }
+    let shape: u32 = vm.objects[oi].shape_id
+    if !plain_shape(mut vm, shape) { return 1000u64 }
+    let n: u64 = vm.shapes[shape.to_u64()].keys.len()
+    if n > 64u64 || n != vm.objects[oi].slots.len() { 1000u64 } else { n }
+}
+
+/// `{ ...from }` into `to`; returns the number of keys, or 1000 when the general code has to do it (again).
+@inline(never)
+priv fn copy_in_loop(mut vm: Vm, to: u64, from: u64) -> u64 {
+    let n: u64 = plain_size(mut vm, from)
+    if n > 64u64 || to == from || plain_size(mut vm, to) > 64u64 || !vm.has_room(n * 8u64) { return 1000u64 }
+    let (d, s) = (as_id(to).to_u64(), as_id(from).to_u64())
+    let shape: u32 = vm.objects[s].shape_id
+    if vm.shapes[vm.objects[d].shape_id.to_u64()].level != OPEN { return 1000u64 }
+    let empty: bool = vm.objects[d].slots.is_empty() && vm.shapes[shape.to_u64()].level == OPEN
+    if empty {
+        vm.memory_used += n * 8u64
+        vm.objects[d].charged[0u64] += n * 8u64
+        vm.objects[d].shape_id = shape
+        maybe_bump_proto_epoch(mut vm, d)
+        if vm.objects[d].slots.cap() < n { obj_grow(mut vm, d, n) }
+        for i in 0u64..n {
+            let v: u64 = vm.objects[s].slots[i]
+            vm.objects[d].slots.push(v); gc_wrote_obj(mut vm, d, v)
+        }
+        return n
+    }
+    for i in 0u64..n {
+        let k: u32 = vm.shapes[shape.to_u64()].keys[i]
+        let v: u64 = vm.objects[s].slots[i]
+        if slot_of(vm, d, k) is .Some(sl) {
+            vm.objects[d].slots[sl.to_u64()] = v; gc_wrote_obj(mut vm, d, v)
+            continue
+        }
+        let next: u32 = next_shape(vm, vm.objects[d].shape_id, k)
+        if next == NO_PID { return 1000u64 }
+        vm.memory_used += 8u64
+        vm.objects[d].charged[0u64] += 8u64
+        vm.objects[d].shape_id = next
+        maybe_bump_proto_epoch(mut vm, d)
+        if vm.objects[d].slots.len() == vm.objects[d].slots.cap() { obj_grow(mut vm, d, vm.objects[d].slots.len() + 1u64) }
+        vm.objects[d].slots.push(v); gc_wrote_obj(mut vm, d, v)
+    }
+    n
+}
+
+/// Do objects of this shape have no enumerable names? A prototype's `constructor` is not one; false when in doubt.
+priv fn lists_nothing(vm: Vm, shape: u32, is_proto: bool) -> bool {
+    let n: u64 = vm.shapes[shape.to_u64()].keys.len()
+    if n == 0u64 { return true }
+    let last: u32 = vm.shapes[shape.to_u64()].keys[n - 1u64]
+    (n == 1u64 && is_proto && last == vm.wk.constructor) || vm.strings[last.to_u64()] == KEY_HIDDEN_END
+}
+
+/// Number of properties of `v` when it is an ordinary object with at most `cap_n` plain enumerable keys; else std.u64.MAX.
+priv fn plain_list_size(mut vm: Vm, v: u64, cap_n: u64) -> u64 {
+    if !is_obj(v) { return std.u64.MAX }
+    let oi: u64 = as_id(v).to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive || !looks_plain(vm, as_id(v)) { return std.u64.MAX }
+    let shape: u32 = vm.objects[oi].shape_id
+    let si: u64 = shape.to_u64()
+    let n: u64 = vm.shapes[si].keys.len()
+    if n > cap_n || n != vm.objects[oi].slots.len() { return std.u64.MAX }
+    if vm.shapes[si].owner == NO_PID {
+        if !plain_shape(mut vm, shape) { return std.u64.MAX }
+    } else {
+        if vm.shapes[si].marked { return std.u64.MAX }
+        for k in vm.shapes[si].keys {
+            let s: view str = vm.strings[k.to_u64()]
+            let b: u8 = if s.is_empty() { 0u8 } else { s.byte(0) }
+            if (b >= '0' && b <= '9') || b == 1u8 || s == "__proto__" { return std.u64.MAX }
+        }
+    }
+    n
+}
+
+/// Array of the names `for (k in v)` visits, or VAL_TDZ.
+@inline(never)
+priv fn names_in_loop(mut vm: Vm, v: u64) -> u64 {
+    if plain_list_size(mut vm, v, 2048u64) > 2048u64 { return VAL_TDZ }
+    let cur: u32 = vm.objects[as_id(v).to_u64()].proto
+    for i in 0u64..MAX_PROTO_DEPTH {
+        if cur == NO_PID { break }
+        if i == FREE_LINKS { return VAL_TDZ }
+        let ci: u64 = cur.to_u64()
+        let kind: u8 = vm.objects[ci].kind
+        if kind == OBJ_WRAPPER || kind == OBJ_PROXY || kind == OBJ_MODULE_NS || !lists_nothing(vm, vm.objects[ci].shape_id, kind == OBJ_CLASS_PROTO || kind == OBJ_FN_PROTO) { return VAL_TDZ }
+        cur = vm.objects[ci].proto
+    }
+    if !vm.lib_protos.is_empty() && !lists_nothing(vm, root_shape(vm), false) { return VAL_TDZ }
+    list_in_loop(mut vm, v, NAT_OBJ_KEYS)
+}
+
+/// Object.keys / values / entries of an ordinary object, or VAL_TDZ.
+@inline(never)
+priv fn list_in_loop(mut vm: Vm, v: u64, nid: u32) -> u64 {
+    let cap_n: u64 = if nid == NAT_OBJ_ENTRIES { 64u64 } else { 2048u64 }
+    let n: u64 = plain_list_size(mut vm, v, cap_n)
+    if n > cap_n { return VAL_TDZ }
+    let bytes: u64 = 32u64 + n * (if nid == NAT_OBJ_ENTRIES { 56u64 } else { 8u64 })
+    let allocs: u64 = if nid == NAT_OBJ_ENTRIES { n + 1u64 } else { 1u64 }
+    if !vm.has_room(bytes) || vm.allocs_since_gc + allocs >= vm.gc_next { return VAL_TDZ }
+    let oi: u64 = as_id(v).to_u64()
+    let shape: u64 = vm.objects[oi].shape_id.to_u64()
+    let cost: u64 = 32u64 + n * 8u64
+    vm.memory_used += cost
+    let list: u64 = vm.alloc_arr_charged(n, cost).to_u64()
+    for i in 0u64..n {
+        let k: u64 = val_str(vm.shapes[shape].keys[i])
+        let it: u64 = if nid == NAT_OBJ_KEYS { k } else { vm.objects[oi].slots[i] }
+        if nid == NAT_OBJ_ENTRIES {
+            vm.memory_used += 48u64
+            let pair: u64 = vm.alloc_arr_charged(2u64, 48u64).to_u64()
+            vm.arrays[pair].elems.push(k)
+            vm.arrays[pair].elems.push(it)
+            it = val_arr(pair.to_u32())
+        }
+        vm.arrays[list].elems.push(it)
+    }
+    val_arr(list.to_u32())
+}

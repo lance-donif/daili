@@ -287,7 +287,7 @@ pub fn patch_configs(c: MihomoClient, patch_json: str) -> ApiResponse needs { st
 }
 
 pub fn reload_config(c: MihomoClient, path: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
-    let payload = "{\"path\":\"${api_percent_encode(path)}\"}"
+    let payload = "{\"path\":${std.json.encode(path)}}"
     api_request(c, "PUT", "/configs?force=true", payload)?
 }
 
@@ -300,7 +300,7 @@ pub fn fetch_rules_json(c: MihomoClient) -> ApiResponse needs { std.sys.Net } fa
 }
 
 pub fn select_proxy(c: MihomoClient, group: str, target: str) -> ApiResponse needs { std.sys.Net } fails { ApiError } {
-    let body = "{\"name\":\"${api_percent_encode(target)}\"}"
+    let body = "{\"name\":${std.json.encode(target)}}"
     api_request(c, "PUT", api_proxy_path(group), body)?
 }
 

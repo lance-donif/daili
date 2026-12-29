@@ -118,8 +118,8 @@ SRC_TAURI_DOMAINS = [
         ("dep_any", ["jsonrpc"], "ipc-router does not depend on `jsonrpc`"),
         ("src_re", r"http\.Server|listen|ConnectNamedPipe|websocket|WebSocket", "no IPC transport listener in src"),
     ]),
-    ("enhance/", 2, 338, "core/enhance", [
-        ("src_re", r"std\.json\.encode|yaml\.|daili_enhance_engine", "no YAML/JSON bridge into the script engine in src"),
+    ("enhance/", 2, 338, "core/profile", [
+        ("src_re", r"std\.json\.encode|yaml\.|daili_enhance_engine|config_to_json", "no YAML/JSON bridge into the script engine in src"),
     ]),
     ("platform/win32", 0, 0, "platform/win32", [
         ("ffi_all_bound", True, "not all declared Win32 FFI symbols are bound in src"),
@@ -387,7 +387,7 @@ def build_symbol_bfs_reachability(index):
     """Build symbol-level call graph from production sources and run BFS from main()."""
     sym_table = {}  # (ns, fn_name) -> {pkg, file, is_pub, body}
     for rel, info in index.items():
-        if not info.get("present"):
+        if not info.get("present") or rel.startswith("vendor/"):
             continue
         for file_rel, raw_txt in info.get("prod_file_entries", []):
             ns_match = re.search(r"^\s*namespace\s+([A-Za-z0-9_]+)", raw_txt, re.M)
@@ -416,6 +416,14 @@ def build_symbol_bfs_reachability(index):
             target = (ns, m.group(1))
             if target in sym_table and target != (ns, fn_name):
                 call_graph[(ns, fn_name)].add(target)
+        # Function pointers passed as callbacks (e.g. ui.run(..., app_root_draw, app_root_update)).
+        cb_arg_re = re.compile(r"\b(?:ui\.run|runner\.next|runner\.send)\s*\(([^;]*?)\)")
+        ident_re = re.compile(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\b")
+        for cm in cb_arg_re.finditer(body):
+            for im in ident_re.finditer(cm.group(1)):
+                target = (ns, im.group(1))
+                if target in sym_table and target != (ns, fn_name):
+                    call_graph[(ns, fn_name)].add(target)
 
     # Production entry roots: main() in non-test files.
     roots = sorted(sym for sym in sym_table if sym[1] == "main")

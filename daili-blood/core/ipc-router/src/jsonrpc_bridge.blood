@@ -1,6 +1,6 @@
 namespace daili_ipc_router
 
-// Production JSON-RPC 2.0 bridge for the 54 known core routes.
+// Production JSON-RPC 2.0 bridge for the 66 known core routes.
 // Every route returns either a real local-service result or a structured JSON-RPC
 // error (-32001 NotImplemented / -32003 Unavailable). Bare boolean placeholders are
 // forbidden. Token auth accepts a top-level "token" or "params.token" and never
@@ -1739,6 +1739,16 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
         }
         let prev_yaml = daili_config_store.render_verge_settings_yaml(s0)
         let next_yaml = daili_config_store.render_verge_settings_yaml(s1.clone())
+        match param_u64(root.clone(), "expected_rev") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid expected_rev"),
+            .Value { value: req_rev } => {
+                let cur_box = load_settings_draft_box(home.clone(), prev_yaml.clone())
+                if cur_box.committed_rev != req_rev {
+                    return draft_error_result(m, daili_draft.DraftError.RevisionConflict, cur_box.committed_rev)
+                }
+            }
+        }
         let w = write_settings_checked(home.clone(), s1.clone())
         match w {
             .Ok => {}
@@ -1780,7 +1790,16 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
     }
     route_method_not_found(m)
 }
-priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
+priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
     if m == "get_profiles" {
         match load_profiles_checked(home.clone()) {
             .Loaded { store } => route_ok(std.json.encode(store)),
@@ -1935,8 +1954,14 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
         let .Some(pn) = root.get("params") else {
             return route_invalid_params("missing profile params")
         }
-        if !object_has_only(pn, ["name", "kind", "type", "url", "file_path", "token"], false) {
+        if !object_has_only(pn, ["name", "kind", "type", "url", "file_path", "fetch", "token"], false) {
             return route_invalid_params("unknown or malformed create_profile field")
+        }
+        let want_fetch = false
+        match param_bool(root.clone(), "fetch") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid fetch flag"),
+            .Value { value } => want_fetch = value,
         }
         let name: str = match param_str(root.clone(), "name") {
             .Absent => return route_invalid_params("missing profile name"),
@@ -2011,10 +2036,26 @@ priv fn dispatch_profiles(home: str, m: str, root: std.json.DocNode) -> RouteRes
         let .Some(id) = created else {
             return route_invalid_params("invalid profile definition")
         }
+        if kind == .Remote && want_fetch {
+            let outcome = fetch_and_store_remote_profile(home.clone(), mut mut_store, id, now_unix_secs())
+            if !outcome.ok {
+                return route_unavailable("create_profile", outcome.error)
+            }
+            if !save_profiles_checked(home.clone(), mut_store.clone()) {
+                return route_internal("cannot persist profiles.json")
+            }
+            return route_ok("{\"id\":${id},\"fetched\":${fetch_outcome_json(outcome)},\"store\":${std.json.encode(mut_store)}}")
+        }
         if !save_profiles_checked(home.clone(), mut_store.clone()) {
             return route_internal("cannot persist profiles.json")
         }
         return route_ok("{\"id\":${id},\"store\":${std.json.encode(mut_store)}}")
+    } else if m == "write_profile_file" {
+        handle_write_profile_file(home, root)
+    } else if m == "update_profile" {
+        handle_update_profile(home, root)
+    } else if m == "update_all_profiles" {
+        handle_update_all_profiles(home, root)
     } else {
         dispatch_profiles_mutations(home, m, root)
     }
@@ -2278,6 +2319,7 @@ priv fn dispatch_proxy_chain_update(home: str, root: std.json.DocNode, default_p
         return route_invalid_params("nodes must be a JSON array of strings")
     }
     let nodes_json = "["
+    let nodes_vec: Vec<str> = []
     let node_count: u64 = 0u64
     let it = arr_node.elems()
     let more = true
@@ -2294,7 +2336,8 @@ priv fn dispatch_proxy_chain_update(home: str, root: std.json.DocNode, default_p
                 if node_count > 0u64 {
                     nodes_json = "${nodes_json},"
                 }
-                nodes_json = "${nodes_json}${bridge_json_string(trimmed)}"
+                nodes_json = "${nodes_json}${bridge_json_string(trimmed.clone())}"
+                nodes_vec.push(trimmed)
                 node_count += 1u64
             }
             .None => more = false,
@@ -2312,25 +2355,47 @@ priv fn dispatch_proxy_chain_update(home: str, root: std.json.DocNode, default_p
         .InvalidPath => return route_internal("invalid proxy_chain.json path"),
         .IoFailed => return route_internal("cannot persist proxy_chain.json"),
     }
+    let injected = false
     if !cfg_path.is_empty() {
+        let .Some(resolved_cfg) = resolved_path_under_home(home.clone(), cfg_path.clone(), true) else {
+            return route_invalid_params("update_proxy_chain_config_in_runtime: config_path outside app home")
+        }
+        if node_count >= 2u64 {
+            match read_resolved_file(resolved_cfg.clone(), 16_777_216u64) {
+                .Ok { text } => {
+                    let .Some(updated_yaml) = inject_proxy_chain_into_yaml(text, nodes_vec) else {
+                        return route_invalid_params("update_proxy_chain_config_in_runtime: invalid runtime YAML")
+                    }
+                    match write_resolved_file(resolved_cfg.clone(), updated_yaml) {
+                        .Ok => injected = true,
+                        .InvalidPath => return route_invalid_params("update_proxy_chain_config_in_runtime: invalid config_path"),
+                        .IoFailed => return route_internal("update_proxy_chain_config_in_runtime: cannot write runtime YAML"),
+                    }
+                }
+                .Missing => {}
+                .InvalidPath => return route_invalid_params("update_proxy_chain_config_in_runtime: invalid config_path"),
+                .IoFailed => return route_internal("update_proxy_chain_config_in_runtime: cannot read runtime YAML"),
+                .Malformed => return route_internal("update_proxy_chain_config_in_runtime: runtime YAML is not UTF-8"),
+            }
+        }
         match load_controller_config(home, root, default_port, default_secret) {
             .Ready { config } => {
                 let client = daili_proxy_view.mihomo_client(config.port, config.secret)
                 let resp: daili_proxy_view.ApiResponse = try {
-                    daili_proxy_view.reload_config(client, cfg_path)?
+                    daili_proxy_view.reload_config(client, resolved_cfg)?
                 } catch {
                     e => return proxy_api_failure("update_proxy_chain_config_in_runtime", e),
                 }
                 if !daili_proxy_view.api_response_ok(resp.clone()) {
                     return proxy_status_failure("update_proxy_chain_config_in_runtime", resp.status)
                 }
-                return route_ok("{\"name\":${bridge_json_string(chain_name)},\"nodes\":${nodes_json},\"count\":${node_count},\"persisted\":true,\"reloaded\":true}")
+                return route_ok("{\"name\":${bridge_json_string(chain_name)},\"nodes\":${nodes_json},\"count\":${node_count},\"persisted\":true,\"injected\":${bjson(injected)},\"reloaded\":true}")
             }
             .Unavailable { reason: _ } => {}
             .Invalid { reason } => return route_internal("update_proxy_chain_config_in_runtime: ${reason}"),
         }
     }
-    route_ok("{\"name\":${bridge_json_string(chain_name)},\"nodes\":${nodes_json},\"count\":${node_count},\"persisted\":true,\"reloaded\":false}")
+    route_ok("{\"name\":${bridge_json_string(chain_name)},\"nodes\":${nodes_json},\"count\":${node_count},\"persisted\":true,\"injected\":${bjson(injected)},\"reloaded\":false}")
 }
 
 priv fn dispatch_proxy(home: str, m: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
@@ -2597,7 +2662,16 @@ priv fn webdav_err_result(route_name: str, err: daili_webdav_backup.WebDavError)
     route_unavailable(route_name, "webdav request failed: ${err}")
 }
 
-priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
+priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
     if m == "save_webdav_config" {
         let .Some(pn) = root.get("params") else {
             return route_invalid_params("missing webdav config")
@@ -2665,7 +2739,7 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
         let version = daili_backup.latest_version(idx.items.clone()) + 1u64
         let next_idx = daili_backup.add_snapshot(idx, daili_backup.SnapshotMeta {
             id: name.clone(),
-            created_unix: 0u64,
+            created_unix: now_unix_secs(),
             bytes: bytes_len,
             config_version: version,
             note: "local backup".clone(),
@@ -2691,6 +2765,12 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
         }
         return route_ok(local_backups_json(out))
     }
+    if m == "restore_local_backup" {
+        return handle_restore_local_backup(home, root)
+    }
+    if m == "delete_local_backup" {
+        return handle_delete_local_backup(home, root)
+    }
     let .Some(cfg) = load_webdav_config(home.clone()) else {
         return route_unavailable(m, "webdav config not set")
     }
@@ -2714,13 +2794,13 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
         }
         let archive = daili_backup.build_rpc_backup(settings_yaml, profiles_json)
         if archive.is_empty() { return route_internal("backup archive creation failed") }
-        let resp = daili_webdav_backup.webdav_put_loopback(cfg.url, cfg.username, cfg.password, name.clone(), archive, opts) catch {
+        let resp = daili_webdav_backup.webdav_put_auto(cfg.url, cfg.username, cfg.password, name.clone(), archive, opts) catch {
             e => return webdav_err_result(m, e),
         }
         return route_ok("{\"uploaded\":true,\"name\":${bridge_json_string(name)},\"status\":${resp.status}}")
     }
     if m == "list_webdav_backup" {
-        let items = daili_webdav_backup.webdav_propfind_loopback(cfg.url, cfg.username, cfg.password, opts) catch {
+        let items = daili_webdav_backup.webdav_propfind_auto(cfg.url, cfg.username, cfg.password, opts) catch {
             e => return webdav_err_result(m, e),
         }
         let arr = "["
@@ -2742,7 +2822,7 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
         if !safe_backup_filename(name.clone()) {
             return route_invalid_params("unsafe backup filename")
         }
-        let ok = daili_webdav_backup.webdav_delete_loopback(cfg.url, cfg.username, cfg.password, name.clone(), opts)
+        let ok = daili_webdav_backup.webdav_delete_auto(cfg.url, cfg.username, cfg.password, name.clone(), opts)
         if !ok {
             return route_unavailable(m, "webdav delete failed")
         }
@@ -2755,7 +2835,7 @@ priv fn dispatch_backup(home: str, m: str, root: std.json.DocNode) -> RouteResul
         if !safe_backup_filename(name.clone()) {
             return route_invalid_params("unsafe backup filename")
         }
-        let data = daili_webdav_backup.webdav_get_loopback(cfg.url, cfg.username, cfg.password, name.clone(), opts) catch {
+        let data = daili_webdav_backup.webdav_get_auto(cfg.url, cfg.username, cfg.password, name.clone(), opts) catch {
             e => return webdav_err_result(m, e),
         }
         let .Some(pair) = daili_backup.read_rpc_backup(data.view_of()) else {
@@ -2842,7 +2922,30 @@ priv fn dispatch_logging(home: str, m: str, root: std.json.DocNode) -> RouteResu
         }
         let ts = std.time.format_rfc3339(std.sys.Clock.wall())
         let routes_info = routes_list_json()
-        return route_ok("{\"timestamp\":${bridge_json_string(ts)},\"app_dir\":${bridge_json_string(home)},\"routes\":${routes_info}}")
+        let profiles_count: u64 = 0u64
+        let remote_urls = "["
+        let r_i: u64 = 0u64
+        match load_profiles_checked(home.clone()) {
+            .Loaded { store } => {
+                profiles_count = store.entries.len()
+                let k: u64 = 0u64
+                while k < store.entries.len() {
+                    let e = store.entries[k].clone()
+                    if e.kind == .Remote && !e.url.is_empty() {
+                        if r_i > 0u64 {
+                            remote_urls = "${remote_urls},"
+                        }
+                        remote_urls = "${remote_urls}${bridge_json_string(redact_diagnostic_url(e.url))}"
+                        r_i += 1u64
+                    }
+                    k += 1u64
+                }
+            }
+            .Broken { .. } => {}
+        }
+        remote_urls = "${remote_urls}]"
+        let webdav_configured = load_webdav_config(home.clone()) is .Some(_)
+        return route_ok("{\"timestamp\":${bridge_json_string(ts)},\"os\":${bridge_json_string(host_os_name())},\"app_dir\":${bridge_json_string(home)},\"profiles_count\":${profiles_count},\"remote_urls_redacted\":${remote_urls},\"webdav_configured\":${bjson(webdav_configured)},\"routes\":${routes_info}}")
     }
     route_method_not_found(m)
 }
@@ -2850,7 +2953,18 @@ priv fn dispatch_logging(home: str, m: str, root: std.json.DocNode) -> RouteResu
 // ---------------------------------------------------------------------------
 // Media unlock domain.
 
-priv fn dispatch_media(m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Net } {
+priv fn dispatch_media(m: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    if m == "get_exit_ip_info" {
+        return handle_get_exit_ip_info(root)
+    }
     if !params_optional_object(root, ["token"]) {
         return route_invalid_params("${m} takes no parameters")
     }
@@ -2859,19 +2973,19 @@ priv fn dispatch_media(m: str, root: std.json.DocNode) -> RouteResult needs { st
     }
     let opts = daili_media_unlock.default_probe_options()
     if m == "check_media_unlock" {
-        let items = daili_media_unlock.probe_batch_real(daili_media_unlock.all_probe_specs(), opts)
+        let items = daili_media_unlock.probe_batch_auto(daili_media_unlock.all_probe_specs(), opts)
         return route_ok(unlock_items_json(items))
     }
     if m == "check_youtube_unlock" {
-        let items = daili_media_unlock.probe_batch_real([daili_media_unlock.probe_spec(.YouTube)], opts)
+        let items = daili_media_unlock.probe_batch_auto([daili_media_unlock.probe_spec(.YouTube)], opts)
         return route_ok(unlock_items_json(items))
     }
     if m == "check_netflix_unlock" {
-        let items = daili_media_unlock.probe_batch_real([daili_media_unlock.probe_spec(.Netflix)], opts)
+        let items = daili_media_unlock.probe_batch_auto([daili_media_unlock.probe_spec(.Netflix)], opts)
         return route_ok(unlock_items_json(items))
     }
     if m == "check_disney_unlock" {
-        let items = daili_media_unlock.probe_batch_real([daili_media_unlock.probe_spec(.DisneyPlus)], opts)
+        let items = daili_media_unlock.probe_batch_auto([daili_media_unlock.probe_spec(.DisneyPlus)], opts)
         return route_ok(unlock_items_json(items))
     }
     route_method_not_found(m)
@@ -2977,7 +3091,7 @@ priv fn dispatch_ui(home: str, m: str, root: std.json.DocNode) -> RouteResult ne
             return route_invalid_params("get_system_info takes no parameters")
         }
         let ts = std.time.format_rfc3339(std.sys.Clock.wall())
-        return route_ok("{\"app_dir\":${bridge_json_string(home)},\"timestamp\":${bridge_json_string(ts)},\"routes_count\":${all_core_routes().len()}}")
+        return route_ok("{\"app_version\":\"0.1.0\",\"os\":${bridge_json_string(host_os_name())},\"app_dir\":${bridge_json_string(home)},\"timestamp\":${bridge_json_string(ts)},\"routes_count\":${all_core_routes().len()}}")
     }
     if m == "get_pending_notices" {
         if !params_optional_object(root, ["token"]) {
@@ -3015,12 +3129,21 @@ priv fn dispatch_ui(home: str, m: str, root: std.json.DocNode) -> RouteResult ne
         }
     }
     if m == "copy_clash_env" {
+        if !params_optional_object(root.clone(), ["shell", "token"]) {
+            return route_invalid_params("copy_clash_env accepts only shell")
+        }
+        let default_shell = if std.os.target() is .Windows { "powershell".clone() } else { "bash".clone() }
+        let shell = match param_str(root, "shell") {
+            .Absent => default_shell,
+            .Invalid => return route_invalid_params("invalid shell"),
+            .Value { value } => if value.trim().is_empty() { default_shell } else { value.trim() },
+        }
         let settings: daili_config_store.VergeSettings = match load_settings_checked(home) {
             .Loaded { settings: s, raw_state: _ } => s,
             .Broken { message } => return route_internal(message),
         }
-        let env_cmd = "export http_proxy=http://127.0.0.1:${settings.mixed_port} https_proxy=http://127.0.0.1:${settings.mixed_port} all_proxy=socks5://127.0.0.1:${settings.mixed_port}"
-        return route_ok("{\"env\":${bridge_json_string(env_cmd)}}")
+        let env_cmd = copy_clash_env_for_shell(shell.clone(), settings.mixed_port)
+        return route_ok("{\"shell\":${bridge_json_string(shell)},\"env\":${bridge_json_string(env_cmd)}}")
     }
     if m == "update_ui_stage" {
         let .Value { value: stage } = param_str(root, "stage") else {
@@ -3068,7 +3191,16 @@ priv fn dispatch_core(m: str, root: std.json.DocNode) -> RouteResult {
     route_unavailable(m, "managed core daemon shell is not attached to JSON-RPC bridge")
 }
 
-priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
+priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
     if m == "get_sys_proxy" {
         let settings: daili_config_store.VergeSettings = match load_settings_checked(home.clone()) {
             .Loaded { settings: s, raw_state: _ } => s,
@@ -3113,8 +3245,7 @@ priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResul
         return route_ok("{\"native_ui\":true,\"inspector\":\"blood-scene-tree\",\"available\":false,\"note\":\"Pure Blood native UI has no WebView DevTools; use daili-desktop --check or ui_stage diagnostics\"}")
     }
     if m == "check_update" {
-        let _ = root
-        return route_ok("{\"current_version\":\"0.1.0\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":null,\"release_url\":\"https://github.com/lance-donif/daili/releases\"}")
+        return handle_check_update_live(root)
     }
     if m == "open_web_url" {
         let url: str = match param_str(root, "url") {
@@ -3137,11 +3268,15 @@ priv fn dispatch_system(home: str, m: str, root: std.json.DocNode) -> RouteResul
 // ---------------------------------------------------------------------------
 // Top-level route & line dispatchers.
 
-pub fn route_dispatch(home: str, method: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+pub fn route_dispatch(home: str, method: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     route_dispatch_with_controller(home, method, root, 0u16, "".clone())
 }
 
-pub fn route_dispatch_with_controller(home: str, method: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> RouteResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+pub fn route_dispatch_with_controller(home: str, method: str, root: std.json.DocNode, default_port: u16, default_secret: str) -> RouteResult needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     match classify_command(method.clone()) {
         .Config => dispatch_config(home, method, root),
         .Profile => dispatch_profiles(home, method, root),
@@ -3168,11 +3303,15 @@ priv fn extract_auth_token(root: std.json.DocNode) -> Option<str> {
     }
 }
 
-pub fn dispatch_line(home: str, expected_token: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+pub fn dispatch_line(home: str, expected_token: str, line: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     dispatch_line_with_controller(home, expected_token, line, 0u16, "".clone())
 }
 
-pub fn dispatch_line_with_controller(home: str, expected_token: str, line: str, default_port: u16, default_secret: str) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+pub fn dispatch_line_with_controller(home: str, expected_token: str, line: str, default_port: u16, default_secret: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None

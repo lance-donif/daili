@@ -67,8 +67,12 @@ SYSTEM_DLLS = frozenset({
     "version.dll",
     "propsys.dll",
     "msimg32.dll",
-    # Graphics stack used by Blood `ui`
+    # Graphics / UI stack used by Blood `ui` (D3D12 + DirectWrite + DComp + UIA)
     "d3d11.dll",
+    "d3d12.dll",
+    "dwrite.dll",
+    "dcomp.dll",
+    "uiautomationcore.dll",
     "dxgi.dll",
     "d3dcompiler_47.dll",
     "opengl32.dll",
@@ -287,30 +291,30 @@ def validate_executable(path: Path, expected_subsystem: str) -> dict:
     return info
 
 
-README = """Daili · Windows 10/11 x64 本地未签名构建包
+README = """Daili · Windows 10/11 x64 绿色便携版（未签名）
 
-本包由仓库脚本使用本机 Blood 0.0.25 工具链构建，未做代码签名。
+本包由仓库脚本使用 Blood 0.0.26 工具链构建，未做代码签名。
 
 daili-cli.exe      命令行程序（CUI）。
   .\\daili-cli.exe self-check
   .\\daili-cli.exe --help
-daili-desktop.exe  桌面壳（GUI）。
+daili-desktop.exe  桌面端（GUI，官方 pkg/ui D3D12 + DirectWrite）。
   .\\daili-desktop.exe --check   无窗口自检，打印 ok 后退出
-  直接运行会打开桌面窗口；不会自动启动代理内核，也不会修改系统代理或注册表。
+  直接运行会打开桌面窗口（含 .portable 标记时数据保存在同目录 config/）。
 
-包内容与限制：
-- 这是本地未签名构建包，不包含 Mihomo、Xray 代理内核，不包含 TUN / Wintun 驱动，
-  也没有内置任何代理节点或订阅；相关内核控制能力需另行提供外置内核。
-- 当前桌面界面仅覆盖部分功能，完整功能以源码实际实现为准。
-- 运行需要 Windows 10/11 x64，并已安装 Microsoft Visual C++ 2015-2022 x64 运行库
-  （VCRUNTIME140.dll）与系统自带的 UCRT。
-- SHA256SUMS 列出包内每个文件的 SHA-256；可在 PowerShell 用
-  Get-FileHash -Algorithm SHA256 <文件> 或 certutil -hashfile <文件> SHA256 核对。
+包内容说明：
+- 本包为绿色便携 ZIP；若构建时传入 --core-dir，则已内置 mihomo.exe、wintun.dll（及可选 xray.exe）。
+- 未内置任何代理节点或订阅。
+- 运行需要 Windows 10/11 x64 与系统自带 UCRT / VCRUNTIME140.dll。
+- SHA256SUMS 列出包内每个文件的 SHA-256。
 - licenses/ 目录仅在打包时提供了许可证目录才会出现。
 """
 
 
-def build_file_map(stage: Path, licenses: Path | None):
+BUNDLED_CORE_FILES = ("mihomo.exe", "verge-mihomo.exe", "verge-mihomo-alpha.exe", "xray.exe", "wintun.dll")
+
+
+def build_file_map(stage: Path, licenses: Path | None, core_dir: Path | None = None, portable: bool = False):
     if not stage.is_dir():
         raise BundleError(f"staging directory not found: {stage}")
     files = {}
@@ -319,6 +323,18 @@ def build_file_map(stage: Path, licenses: Path | None):
         info = validate_executable(exe, subsystem)
         print(f"{exe.name} {subsystem} {info['imports']}")
         files[exe.name] = exe.read_bytes()
+    if core_dir is not None:
+        if not core_dir.is_dir():
+            raise BundleError(f"core-dir not found: {core_dir}")
+        bundled = []
+        for fname in BUNDLED_CORE_FILES:
+            fpath = core_dir / fname
+            if fpath.is_file():
+                files[fname] = fpath.read_bytes()
+                bundled.append(fname)
+        print(f"core-dir: bundled {bundled}")
+    if portable:
+        files[".portable"] = b"1\n"
     files["README.txt"] = README.replace("\n", "\r\n").encode("utf-8-sig")
     if licenses is not None and licenses.is_dir():
         for path in sorted(licenses.iterdir()):
@@ -368,6 +384,8 @@ def parse_cli(argv):
     p.add_argument("stage", type=Path, help="directory containing daili-cli.exe and daili-desktop.exe")
     p.add_argument("rest", nargs="*", type=Path, help="OUT, or legacy LICENSES OUT")
     p.add_argument("--licenses", type=Path, default=None, help="optional licenses directory")
+    p.add_argument("--core-dir", type=Path, default=None, help="optional directory containing mihomo.exe/wintun.dll/xray.exe to bundle")
+    p.add_argument("--portable", action="store_true", help="include .portable marker for green portable ZIP")
     p.add_argument("--out", type=Path, default=None, help="output directory (default: ./dist)")
     args = p.parse_args(argv)
     licenses = args.licenses
@@ -383,13 +401,13 @@ def parse_cli(argv):
         out = Path("dist")
     else:
         raise SystemExit("windows-bundle.py: expected OUT, or LICENSES OUT")
-    return args.stage, licenses, out
+    return args.stage, licenses, out, args.core_dir, args.portable
 
 
 def main(argv=None) -> int:
-    stage, licenses, out = parse_cli(sys.argv[1:] if argv is None else argv)
+    stage, licenses, out, core_dir, portable = parse_cli(sys.argv[1:] if argv is None else argv)
     try:
-        files = build_file_map(stage, licenses)
+        files = build_file_map(stage, licenses, core_dir=core_dir, portable=portable)
         archive = write_archive(out, files)
     except BundleError as exc:
         print(f"windows-bundle.py: error: {exc}", file=sys.stderr)

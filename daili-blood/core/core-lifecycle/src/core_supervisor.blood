@@ -267,6 +267,45 @@ pub fn wait_core(move child: std.sys.IoChild) -> CoreExit needs { std.sys.Proces
     exit_from_std(exit)
 }
 
+// Drains piped stdout/stderr while waiting so chatty child processes cannot deadlock on full pipes.
+pub fn wait_core_draining(move child: std.sys.IoChild) -> CoreExit needs { std.sys.Process, std.sys.Clock } fails { CoreLaunchError } {
+    let cur = move child
+    let done = false
+    let reaped = CoreExit { code: -1i32, signal: 0i32 }
+    while !done {
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        let n = cur.read_stdout_within(mut out_buf, 0u64) catch { _ => 0u64 }
+        let m = cur.read_stderr_within(mut err_buf, 0u64) catch { _ => 0u64 }
+        let st = cur.try_wait() catch { _ => .None }
+        match st {
+            .Some(raw_exit) => {
+                reaped = exit_from_std(raw_exit)
+                done = true
+            }
+            .None => {
+                if n == 0u64 && m == 0u64 {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+        }
+    }
+    // Final drain to release pipe buffers cleanly.
+    let rounds = 0u64
+    while rounds < 16u64 {
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        let n = cur.read_stdout_within(mut out_buf, 0u64) catch { _ => 0u64 }
+        let m = cur.read_stderr_within(mut err_buf, 0u64) catch { _ => 0u64 }
+        if n == 0u64 && m == 0u64 { break }
+        rounds += 1u64
+    }
+    let final_exit = cur.close_exit() catch {
+        std.sys.IoError { .. } => return reaped
+    }
+    exit_from_std(final_exit)
+}
+
 @derive(Eq, Show)
 pub struct CoreSupervisionReport {
     pub state: CoreState
@@ -331,7 +370,7 @@ pub fn supervise_bounded(plan: CoreLaunchPlan, policy: SupervisorPolicy, max_spa
                 stop = true
             } else {
                 let exit: CoreExit = match child_opt {
-                    .Some(child) => wait_core(child) catch {
+                    .Some(child) => wait_core_draining(child) catch {
                         CoreLaunchError.WaitFailed => {
                             launch_err = "wait_failed"
                             CoreExit { code: -1i32, signal: 0i32 }

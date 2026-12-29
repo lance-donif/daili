@@ -1,30 +1,15 @@
 namespace daili_i18n_v2
 
+// Simplified Chinese-only locale configuration per product decision.
+// Any language tag resolves to "zh" so existing callers remain valid.
+
 pub fn supported_locales() -> Vec<str> {
-    let out: Vec<str> = []
-    out.push("ar")
-    out.push("de")
-    out.push("en")
-    out.push("es")
-    out.push("fa")
-    out.push("id")
-    out.push("jp")
-    out.push("ko")
-    out.push("pt")
-    out.push("ru")
-    out.push("tr")
-    out.push("tt")
-    out.push("vi")
-    out.push("zh")
-    out.push("zhtw")
-    out
+    ["zh"]
 }
 
 pub fn locale_alias(tag: str) -> Option<str> {
     match tag {
-        "ja" | "ja-jp" | "jp" => .Some("jp")
-        "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "zh-my" | "zh-chs" => .Some("zh")
-        "zh-tw" | "zh-hk" | "zh-hant" | "zh-mo" | "zh-cht" => .Some("zhtw")
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "zh-my" | "zh-chs" | "zh-tw" | "zh-hk" | "zh-hant" | "zh-mo" | "zh-cht" => .Some("zh")
         _ => .None
     }
 }
@@ -66,10 +51,7 @@ priv fn normalize_tag(tag: str) -> str {
 }
 
 priv fn is_supported_locale(tag: str) -> bool {
-    match tag {
-        "ar" | "de" | "en" | "es" | "fa" | "id" | "jp" | "ko" | "pt" | "ru" | "tr" | "tt" | "vi" | "zh" | "zhtw" => true
-        _ => false
-    }
+    tag == "zh"
 }
 
 priv fn last_hyphen_index(s: str) -> Option<u64> {
@@ -132,11 +114,8 @@ pub fn resolve_supported_language(tag: str) -> Option<str> {
     result
 }
 
-pub fn current_language(opt_tag: str) -> str {
-    match resolve_supported_language(opt_tag) {
-        .Some(lang) => lang.clone()
-        .None => "zh"
-    }
+pub fn current_language(_opt_tag: str) -> str {
+    "zh"
 }
 
 priv fn matches_placeholder_at(tpl: str, pos: u64, key: str) -> bool {
@@ -183,14 +162,9 @@ pub fn format_template(tpl: str, key: str, val: str) -> str {
     out.to_str() ?? ""
 }
 
-pub fn translate(locale: str, key: str) -> str {
-    let lang: str = current_language(locale)
-    let hit: Option<str> = translate_locale(lang, key.clone())
-    match hit {
-        .Some(val) => val.clone()
-        .None => match translate_locale("zh", key.clone()) {
-            .Some(zh_val) => zh_val.clone()
-            .None => key.clone()
-        }
+pub fn translate(_locale: str, key: str) -> str {
+    match translate_locale("zh", key.clone()) {
+        .Some(zh_val) => zh_val.clone()
+        .None => key.clone()
     }
 }

@@ -1,0 +1,403 @@
+namespace bloodjs
+
+priv const DEFAULT_CLI_MAX_STEPS: u64 = 10_000_000u64
+priv const DEFAULT_CLI_MAX_MEM: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { JsError } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => fail js_runtime_err("failed writing stdout")
+    }
+}
+
+/// `performance.now()`, which only the command line gives to scripts: a fine clock helps timing attacks.
+pub fn add_performance(mut vm: Vm) {
+    let perf: u32 = vm.alloc_obj()
+    vm.set_global("performance", val_obj(perf))
+    vm.obj_set_str(perf, "now", val_native(NAT_HOST_NOW_MS))
+}
+
+priv fn parse_cli_u64(flag: str, raw: str) -> u64 fails { JsError } {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail js_runtime_err("invalid integer for $flag: $raw"),
+        std.Overflow { .. } => fail js_runtime_err("integer overflow for $flag: $raw"),
+    }
+}
+
+/// The host that runs scripts given on the command line.
+priv fn script_host(step_budget: u64, memory_limit: u64, deadline_ms: u64, gc_stress: bool, no_fast_paths: bool = false) -> SandboxHost needs { std.sys.Random, std.sys.Clock } fails { JsError } {
+    let h: SandboxHost = SandboxHost.new_random(SandboxOptions { step_budget, memory_limit, deadline_ms, max_call_depth: DEFAULT_CALL_DEPTH })?
+    prepare_host(mut h)
+    add_performance(mut h.vm)
+    h.vm.no_fast_paths = no_fast_paths
+    if gc_stress { h.vm.stress_gc() }
+    h
+}
+
+/// What a snapshot does not hold.
+priv fn prepare_host(mut h: SandboxHost) needs { std.sys.Clock } {
+    h.vm.set_wall_clock((std.time.wall_ns() / 1_000_000i64).to_f64())
+}
+
+/// For `--gc-stress`: fail when something in use was freed, or memory is charged for something that is gone.
+priv fn check_heap(mut vm: Vm) fails { JsError } {
+    let bad: u64 = gc_check(mut vm)
+    if bad > 0u64 { fail js_runtime_err("heap check: ${bad} found, ${vm.memory_used} bytes charged, ${vm.count_memory()} counted") }
+}
+
+/// For `--gc-stress`: check the heap and go on with a restored copy of it. Values keep their ids.
+priv fn stress_restore(mut h: SandboxHost) needs { std.sys.Random, std.sys.Clock } fails { JsError } {
+    check_heap(mut h.vm)?
+    let next: SandboxHost = SandboxHost.from_bytes_random(h.to_bytes()?.view_of())?
+    gc_full(mut next.vm, true)
+    check_heap(mut next.vm)?
+    next.vm.native_stack = h.vm.native_stack
+    prepare_host(mut next)
+    next.vm.deadline_ns = h.vm.deadline_ns
+    next.vm.no_fast_paths = h.vm.no_fast_paths
+    next.vm.stress_gc()
+    let SandboxHost { vm, root_promise_id } = move next
+    h.vm = move vm
+    h.root_promise_id = root_promise_id
+}
+
+/// For `--gc-stress`: what `Vm.drain_microtasks` does, with a save and restore in front of each job and after the last.
+/// As with collections, a large heap has them less often.
+priv fn stress_jobs(mut h: SandboxHost) needs { std.sys.Random, std.sys.Clock } fails { JsError } {
+    stress_restore(mut h)?
+    let since: u64 = 0u64
+    while !h.vm.microtasks.is_empty() {
+        let mt: Microtask = h.vm.microtasks[0u64]
+        charge_steps(mut h.vm, job_steps(mt))?
+        h.vm.microtasks = h.vm.microtasks.slice(1u64, h.vm.microtasks.len())
+        h.vm.draining = true
+        run_job(mut h.vm, mt)?
+        h.vm.draining = false
+        since += 1u64
+        let things: u64 = 0u64
+        for kind in 0u64..GC_KINDS { things += gc_kind_len(h.vm, kind) }
+        if since < stress_pause(things) && !h.vm.microtasks.is_empty() { continue }
+        stress_restore(mut h)?
+        since = 0u64
+    }
+}
+
+/// Run a script given on the command line, print what it logged, also when it fails, and return its result. As in
+/// Node, it has failed if it left a rejected promise that nobody handles.
+pub fn run_and_print(mut h: SandboxHost, name: str, src: str, async_mode: bool) -> u64 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { JsError } {
+    run_and_print_with(mut h, name, src, async_mode, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+/// `run_and_print` with `exec` as in `SandboxHost.eval_sync_with`. It is not used with `--gc-stress`, which goes on in
+/// other engines.
+pub fn run_and_print_with(mut h: SandboxHost, name: str, src: str, async_mode: bool, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u64 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { JsError } {
+    let r: Result<u64, JsError> = try run_script_with(mut h, name, src, async_mode, how, exec)
+    for line in h.vm.take_console() { write_stdout("${line}\n")? }
+    let v: u64 = r?
+    for e in h.vm.take_unhandled_rejections() { fail js_runtime_err("unhandled promise rejection: ${e.formatted}") }
+    v
+}
+
+/// Run a script in `h`. With `--gc-stress`, `h` is another engine afterwards, which holds the same.
+priv fn run_script(mut h: SandboxHost, name: str, src: str, async_mode: bool) -> u64 needs { std.sys.Random, std.sys.Clock } fails { JsError } {
+    run_script_with(mut h, name, src, async_mode, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
+}
+
+priv fn run_script_with(mut h: SandboxHost, name: str, src: str, async_mode: bool, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u64 needs { std.sys.Random, std.sys.Clock } fails { JsError } {
+    let v: u64 = if async_mode {
+        if h.vm.gc_stress {
+            let _ = begin_async(mut h, name, src)?
+            stress_jobs(mut h)?
+        } else {
+            let _ = h.start_async_with(name, src, how, exec)?
+        }
+        match h.pump_with(how, exec)? {
+            .Some(.Ok(rv)) => rv,
+            .Some(.Err(ev)) => fail js_runtime_err("unhandled promise rejection: ${thrown_text(h.vm, ev)}"),
+            .None => fail js_runtime_err("top-level promise did not settle"),
+        }
+    } else if h.vm.gc_stress {
+        start_clock(mut h.vm)
+        let r: u64 = eval_source(mut h.vm, name, src, false)?
+        h.vm.pin_root(r)
+        stress_jobs(mut h)?
+        r
+    } else {
+        h.eval_sync_with(name, src, how, exec)?
+    }
+    if h.vm.gc_stress {
+        h.vm.pin_root(v)
+        stress_restore(mut h)?
+    }
+    v
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    cli { h, name, src, async_mode => try run_and_print(mut h, name, src, async_mode) }
+}
+
+pub fn print_jit_stats(s: JitStats) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("jit attempted ${s.attempted} compiled ${s.compiled} hits ${s.hits} iterations ${s.iterations} bailouts ${s.bailouts} calls ${s.calls} units ${s.units} entries ${s.entries}")
+}
+
+pub fn cli(run: (mut SandboxHost, str, str, bool) -> Result<u64, JsError> from {}) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    cli_with_stack(DEFAULT_NATIVE_STACK, run)
+}
+
+/// The native CLI can supply the available stack of its main thread.
+/// The portable entry point uses the same conservative limit as embedders.
+pub fn cli_with_stack(native_stack: u64, run: (mut SandboxHost, str, str, bool) -> Result<u64, JsError> from {}) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let quick: bool = false
+    let aot_mode: bool = false
+    let async_mode: bool = false
+    let esm_host: bool = false
+    let gc_stress: bool = false
+    let emit_aot_suite: bool = false
+    let emit_library: bool = false
+    let out_path: Option<str> = .None
+    let aot_prefix: str = ""
+    let aot_wide: bool = false
+    let suite: str = "all"
+    let eval_code: Option<str> = .None
+    let file_path: Option<str> = .None
+    let max_steps: u64 = DEFAULT_CLI_MAX_STEPS
+    let max_mem: u64 = DEFAULT_CLI_MAX_MEM
+    let deadline_ms: u64 = 0u64
+    let show_help: bool = false
+    let no_fast_paths: bool = false
+    let show_stats: bool = false
+    let show_jit_stats: bool = false
+    let jitless: bool = false
+    let explain: bool = false
+    let fail_guard: FailGuard = FailGuard {}
+    let no_units: bool = false
+
+    let res: Result<(), JsError> = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a: view str = args[i]
+            if a == "-h" || a == "--help" {
+                show_help = true
+            } else if a == "--quick" {
+                quick = true
+            } else if a == "--aot" {
+                aot_mode = true
+            } else if a == "--aot-wide" {
+                // For the tests in conformance/aot
+                aot_wide = true
+            } else if a == "--async" {
+                async_mode = true
+            } else if a == "--esm-host" {
+                esm_host = true
+            } else if a == "--gc-stress" {
+                gc_stress = true
+            } else if a == "--no-fast-paths" {
+                // For conformance/vm_fuzz.mjs, like --stats
+                no_fast_paths = true
+            } else if a == "--jitless" {
+                jitless = true
+            } else if a == "--no-units" {
+                // For conformance/jit_loops.mjs: machine code only for loops and call trees, not for whole functions
+                no_units = true
+            } else if a == "--jit-stats" {
+                show_jit_stats = true
+            } else if a == "--jit-explain" {
+                explain = true
+            } else if a == "--jit-fail-guard" {
+                // For conformance/fail_guards.mjs: NUMBER or NUMBER:PASS
+                if i + 1 >= args.len() { fail js_runtime_err("--jit-fail-guard requires a value") }
+                i += 1
+                let parts: Vec<str> = args[i].split(":")
+                fail_guard = FailGuard { at: (parse_cli_u64("--jit-fail-guard", parts[0])? & 0x7FFF_FFFFu64).to_u32(), pass: if parts.len() > 1u64 { parse_cli_u64("--jit-fail-guard", parts[1])? } else { 0u64 } }
+            } else if a == "--stats" {
+                show_stats = true
+                no_units = true
+            } else if a == "--unlimited" {
+                max_steps = 0u64
+            } else if a == "--deadline-ms" {
+                if i + 1 >= args.len() { fail js_runtime_err("--deadline-ms requires a value") }
+                i += 1
+                deadline_ms = parse_cli_u64("--deadline-ms", args[i])?
+            } else if a == "--max-steps" {
+                if i + 1 >= args.len() { fail js_runtime_err("--max-steps requires a value") }
+                i += 1
+                max_steps = parse_cli_u64("--max-steps", args[i])?
+                // Whole functions in machine code count the steps of loops and calls, but not those of the slow parts of
+                // single instructions. Who names a number, or asks for it, gets the one that the interpreter counts
+                no_units = true
+            } else if a == "--max-mem" {
+                if i + 1 >= args.len() { fail js_runtime_err("--max-mem requires a value") }
+                i += 1
+                max_mem = parse_cli_u64("--max-mem", args[i])?
+            } else if a == "--emit-aot-kernels" {
+                if i + 1 >= args.len() { fail js_runtime_err("--emit-aot-kernels requires an output path") }
+                i += 1
+                aot_mode = true
+                emit_aot_suite = true
+                out_path = .Some(args[i].clone())
+            } else if a == "--emit-library" {
+                if i + 1 >= args.len() { fail js_runtime_err("--emit-library requires an output path") }
+                i += 1
+                aot_mode = true
+                emit_library = true
+                out_path = .Some(args[i].clone())
+            } else if a == "-o" {
+                if i + 1 >= args.len() { fail js_runtime_err("-o requires an output path") }
+                i += 1
+                out_path = .Some(args[i].clone())
+            } else if a == "--prefix" {
+                if i + 1 >= args.len() { fail js_runtime_err("--prefix requires a name") }
+                i += 1
+                aot_prefix = args[i].clone()
+            } else if a == "--suite" {
+                if i + 1 >= args.len() { fail js_runtime_err("--suite requires a suite name") }
+                i += 1
+                let s: str = args[i].clone()
+                if s != "all" && s != "script" && s != "gameplay" && s != "aot" && s != "sandbox" {
+                    fail js_runtime_err("unknown benchmark suite '$s' (expected all|script|gameplay|aot|sandbox)")
+                }
+                suite = s
+            } else if a == "-e" {
+                if i + 1 >= args.len() { fail js_runtime_err("-e requires a JavaScript expression") }
+                i += 1
+                eval_code = .Some(args[i].clone())
+            } else if a.starts_with("-") {
+                fail js_runtime_err("unknown flag: $a")
+            } else {
+                if file_path.is_some() {
+                    fail js_runtime_err("unexpected extra positional argument: $a")
+                }
+                file_path = .Some(a.to_owned())
+            }
+            i += 1
+        }
+
+        if show_help {
+            write_stdout("usage: bloodjs [--quick] [--suite all|script|gameplay|aot]\n       bloodjs [--async] [-e <code> | <file.js>] [--max-steps N] [--max-mem BYTES] [--deadline-ms MS] [--unlimited] [--gc-stress] [--jitless] [--jit-stats] [--jit-explain]\n       bloodjs --aot <script.js> [-o out.blood] [--prefix NAME]\n")?
+        } else if aot_mode {
+            if eval_code.is_some() {
+                fail js_runtime_err("--aot cannot be combined with -e")
+            }
+            let gen_code: str = if emit_aot_suite {
+                generate_aot_zomi_kernels()?
+            } else if emit_library {
+                library_code_source()?
+            } else {
+                let .Some(path) = file_path else {
+                    fail js_runtime_err("usage: bloodjs --aot <script.js> [-o out.blood]")
+                }
+                if out_path is .Some(op) && op == path {
+                    fail js_runtime_err("refusing to overwrite input file with -o")
+                }
+                let src: str = std.sys.Fs.read_text(path) catch {
+                    std.sys.IoError { .. } => fail js_runtime_err("failed to read file $path"),
+                    std.Malformed { .. } => fail js_runtime_err("invalid UTF-8 in $path"),
+                }
+                if src.len() > MAX_SOURCE_BYTES {
+                    fail js_runtime_err("source file exceeds maximum allowed size")
+                }
+                "${aot_runtime_preamble("bloodjs_aot")}${compile_aot_wide(src, AotCompileOptions { mod_name: path, ns_name: "", prefix: aot_prefix }, aot_wide)?}"
+            }
+            if out_path is .Some(op) {
+                std.sys.write_text(op, gen_code) catch {
+                    std.sys.IoError { .. } => fail js_runtime_err("failed writing $op")
+                }
+            } else {
+                write_stdout(gen_code)?
+            }
+        } else if eval_code is .Some(code) {
+            if file_path.is_some() {
+                fail js_runtime_err("-e cannot be combined with a positional file path")
+            }
+            let h: SandboxHost = script_host(max_steps, max_mem, deadline_ms, gc_stress, no_fast_paths)?
+            h.vm.native_stack = native_stack
+            if esm_host {
+                h.vm.install_module_host_fns("__pulse_module_compile", "__pulse_module_op", "__pulse_module_callbacks")
+                h.vm.install_vm_context_host_fns("__pulse_v8_create_context", "__pulse_v8_compile_script")
+                h.vm.install_async_hooks_host_fns(AsyncHooksHostNames {
+                    set_promise_hooks: "__pulse_set_promise_hooks",
+                    get_continuation: "__pulse_get_continuation",
+                    set_continuation: "__pulse_set_continuation",
+                    enqueue_microtask: "__pulse_enqueue_microtask",
+                })
+                h.vm.install_heap_host_fn("__pulse_heap")
+                h.vm.install_context_policy_host_fn("__pulse_context_policy")
+            }
+            if no_units { h.vm.jit_threshold = 0u32 }
+            if explain { h.vm.watch_start() }
+            if fail_guard.at != 0xFFFF_FFFFu32 { h.vm.fail_guard = fail_guard; if h.vm.jit_threshold != 0u32 { h.vm.jit_threshold = 2u32 } }
+            let value: Result<u64, JsError> = if jitless || gc_stress || no_fast_paths {
+                try run_and_print(mut h, "<eval>", code, async_mode)
+            } else { run(mut h, "<eval>", code, async_mode) }
+            if show_jit_stats { print_jit_stats(h.vm.jit_stats) }
+            if fail_guard.at != 0xFFFF_FFFFu32 { std.sys.Stdio.eprintln("jit-fail-guard: guards ${h.vm.fail_guard.guards} forced ${h.vm.fail_guard.forced}") }
+            if explain { std.sys.Stdio.eprintln(if h.vm.watch.report.is_empty() { "jit-explain: machine code was turned off for this run" } else { h.vm.watch.report }) }
+            let v: u64 = value?
+            write_stdout("${h.val_to_str(v)}\n")?
+        } else if file_path is .Some(path) {
+            let src: str = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail js_runtime_err("failed to read file $path"),
+                std.Malformed { .. } => fail js_runtime_err("invalid UTF-8 in $path"),
+            }
+            if src.len() > MAX_SOURCE_BYTES {
+                fail js_runtime_err("source file exceeds maximum allowed size")
+            }
+            let h: SandboxHost = script_host(max_steps, max_mem, deadline_ms, gc_stress, no_fast_paths)?
+            h.vm.native_stack = native_stack
+            if esm_host {
+                h.vm.install_module_host_fns("__pulse_module_compile", "__pulse_module_op", "__pulse_module_callbacks")
+                h.vm.install_vm_context_host_fns("__pulse_v8_create_context", "__pulse_v8_compile_script")
+                h.vm.install_async_hooks_host_fns(AsyncHooksHostNames {
+                    set_promise_hooks: "__pulse_set_promise_hooks",
+                    get_continuation: "__pulse_get_continuation",
+                    set_continuation: "__pulse_set_continuation",
+                    enqueue_microtask: "__pulse_enqueue_microtask",
+                })
+                h.vm.install_heap_host_fn("__pulse_heap")
+                h.vm.install_context_policy_host_fn("__pulse_context_policy")
+            }
+            if no_units { h.vm.jit_threshold = 0u32 }
+            if explain { h.vm.watch_start() }
+            if fail_guard.at != 0xFFFF_FFFFu32 { h.vm.fail_guard = fail_guard; if h.vm.jit_threshold != 0u32 { h.vm.jit_threshold = 2u32 } }
+            let value: Result<u64, JsError> = if jitless || gc_stress || no_fast_paths {
+                try run_and_print(mut h, path, src, async_mode)
+            } else { run(mut h, path, src, async_mode) }
+            if show_jit_stats { print_jit_stats(h.vm.jit_stats) }
+            if fail_guard.at != 0xFFFF_FFFFu32 { std.sys.Stdio.eprintln("jit-fail-guard: guards ${h.vm.fail_guard.guards} forced ${h.vm.fail_guard.forced}") }
+            if explain { std.sys.Stdio.eprintln(if h.vm.watch.report.is_empty() { "jit-explain: machine code was turned off for this run" } else { h.vm.watch.report }) }
+            let v: u64 = value?
+            if v != VAL_UNDEFINED {
+                write_stdout("${h.val_to_str(v)}\n")?
+            }
+            if show_stats { std.sys.Stdio.eprintln("steps ${h.vm.steps_used} memory ${h.vm.memory_used}") }
+        } else {
+            let rows: Vec<BenchRow> = []
+            if suite == "sandbox" {
+                let rs: Vec<BenchRow> = run_sandbox_suite(quick)?
+                Vec.append_move(mut rows, move rs)
+            }
+            if suite == "all" || suite == "script" {
+                let r1: Vec<BenchRow> = run_zomi_script_suite(quick)?
+                Vec.append_move(mut rows, move r1)
+            }
+            if suite == "all" || suite == "gameplay" {
+                let r2: Vec<BenchRow> = run_zomi_gameplay_suite(quick)?
+                Vec.append_move(mut rows, move r2)
+            }
+            if suite == "all" || suite == "aot" {
+                let r3: Vec<BenchRow> = run_zomi_aot_suite(quick)
+                Vec.append_move(mut rows, move r3)
+            }
+            let table: str = format_bench_table(rows.view_of())
+            write_stdout(table)?
+        }
+    }
+
+    match res {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bloodjs error: $e")
+            1u8
+        },
+    }
+}

@@ -68,7 +68,9 @@ priv fn ft_dispatch_logging(home: str, method: str, req_json: str) -> RouteResul
     dispatch_logging(home, method, doc.root())
 }
 
-priv fn ft_dispatch_backup(home: str, method: str, req_json: str) -> RouteResult needs { std.sys.Fs, std.sys.Net } {
+priv fn ft_dispatch_backup(home: str, method: str, req_json: str) -> RouteResult needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks,
+} {
     let doc = std.json.Doc.parse(req_json) catch { std.json.Bad { .. } => return route_internal("bad test json") }
     dispatch_backup(home, method, doc.root())
 }
@@ -376,7 +378,7 @@ test "fault import_profile write failure when target path is a directory" { prov
 }
 }
 
-test "fault restore_webdav_backup missing config and unsafe filenames rejected" { provide { std.sys.MemFs, std.sys.Net.Live } {
+test "fault restore_webdav_backup missing config and unsafe filenames rejected" { provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
     let home = "/tmp/daili_ft_restore_webdav"
     ft_reset_home(home.clone())
 

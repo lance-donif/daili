@@ -176,7 +176,7 @@ test "app mode, theme, locale updates and response byte limit guard" {
     let _ = apply_shell_msg(mut st, .SetTheme { theme: .Dark })
     assert st.theme == .Dark
     let _ = apply_shell_msg(mut st, .SetLocale { locale: "en_US" })
-    assert st.locale == "en"
+    assert st.locale == "zh"
 
     // Build an oversized response payload (> IPC_MAX_FRAME_BYTES) and verify rejection.
     let buf = std.bytes.Bytes.new()

@@ -520,10 +520,12 @@ pub fn dispatch(args: [str]) -> CliOutput {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     let args = std.os.args()
     let out = if args.len() > 0 && daili_cli_extra.is_extra_command(args[0].clone()) {
-        let r = daili_cli_extra.run_extra_command(args)
+        let r = provide { std.tasks.PoolTasks } {
+            daili_cli_extra.run_extra_command(args)
+        }
         CliOutput { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code }
     } else {
         match daili_runtime.local_command(args) {

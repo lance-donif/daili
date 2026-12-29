@@ -1,15 +1,16 @@
 # Daili
 
-Blood 0.0.25 编写的 Windows x64 代理控制端。代理内核（mihomo/xray）作为独立进程运行，仓库不含内核或驱动二进制。构建和验证可在本机 Windows 直接进行，也可在 Linux 上通过离线 SDK 交叉打包，详见 [Windows 构建与打包](WINDOWS.md)。
+Blood `0.0.26` 编写的 Windows x64 代理控制端（简体中文界面）。支持通过 `--core-dir` 在绿色版 ZIP 中内置外置代理内核与驱动（`mihomo.exe`、`xray.exe`、`wintun.dll`），Git 仓库本身保持纯净不提交内核二进制。构建和验证可在本机 Windows 直接进行，也可在 Linux 上通过离线 SDK 交叉打包，详见 [Windows 构建与打包](WINDOWS.md)。
 
 ## 仓库结构
 
-- `daili-blood/`：Blood 工作区（`workspace.blood`、`package.lock` 与各成员包）。
-  - `core/*`：配置、订阅、备份、代理视图、DNS 策略、i18n、日志、可观测性、IPC 路由、平台动作等模块。
+- `daili-blood/`：Blood 工作区（`workspace.blood`、`package.lock`、`vendor/bloodjs` 与各成员包）。
+  - `core/*`：配置、订阅（TLS 1.3 官方 `http`+`tls` + 自研加固 TLS 1.2）、备份、代理视图、DNS 策略、简体中文 `i18n-v2`、日志、可观测性、IPC 路由（66 条）、平台动作等模块。
   - `platform/win32`：最小 Win32 FFI 封装（只声明真实导出名与导入库）。
-  - `ui/desktop`：桌面壳。当前为只读配置预览；完整的原生交互界面与内核控制仍在开发中。
-  - `cli/daili-cli`：命令行入口。
-- `scripts/`：门禁（`check_parity_and_purity.py`）、GitHub REST 同步客户端（`github_https.py`）、Linux 工具链与交叉打包脚本。
+  - `ui/desktop`：官方 Blood `pkg/ui`（D3D12 + DirectWrite）原生桌面壳，无裸 Win32 兜底窗口；已接入全部 8 个页面与 14 个弹窗视图（Linux 无图形会话下仅支持 `--check` 与测试，最终 GUI 实机验收需 Windows 10/11）。
+  - `cli/daili-cli`：命令行入口与 `ipc-serve` 守护服务。
+- `skills/blood/`：内嵌的 Blood `v0.0.26` 官方 skills。
+- `scripts/`：门禁（`check_parity_and_purity.py`）、功能清单/E2E（`ui_feature_inventory.py`、`ui_e2e_harness.py`）、GitHub REST 同步客户端（`github_https.py`）、Linux 工具链与绿色版 ZIP 打包脚本（`windows-bundle.py`）。
 - `tests/`：本地端到端与存储测试脚本（`e2e-xray`、`e2e-mihomo-xray`、`local_store.py`）。
 
 仓库不含任何上游 Rust/TypeScript/前端源码，也没有 GitHub Actions workflow。

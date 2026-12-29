@@ -1,0 +1,736 @@
+namespace daili_ipc_router
+
+// Extended backend handlers and helpers for IPC routes added during M2–M4:
+// - Remote subscription fetch/update (`update_profile`, `update_all_profiles`)
+// - Profile editor persistence (`write_profile_file`)
+// - Local backup restore/delete (`restore_local_backup`, `delete_local_backup`)
+// - Real proxy-chain `dialer-proxy` injection into Mihomo YAML
+// - Exit IP probe (`get_exit_ip_info`) via `daili_media_unlock.probe_exit_ip`
+// - Shell-aware `copy_clash_env` (PowerShell / CMD / Bash)
+// - Live `check_update` via official Blood `http` (TLS 1.3) with honest offline fallback
+// - Real wall-clock Unix seconds helper and redacted diagnostics helper
+
+pub fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0i64 {
+        (ns / 1_000_000_000i64).to_u64()
+    } else {
+        0u64
+    }
+}
+
+pub fn host_os_name() -> str {
+    if std.os.target() is .Windows {
+        "windows"
+    } else if std.os.target() is .MacOs {
+        "macos"
+    } else if std.os.target() is .Linux {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+priv enum HomeBytesRead {
+    Ok { data: Vec<u8> }
+    Missing
+    InvalidPath
+    IoFailed
+}
+
+priv fn read_home_bytes(home: str, rel: str, max_bytes: u64) -> HomeBytesRead needs { std.sys.Fs } {
+    let .Some(path) = resolved_path_under_home(home, rel, false) else {
+        return .InvalidPath
+    }
+    let exists = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => return .IoFailed }
+    if !exists {
+        return .Missing
+    }
+    let st = std.sys.Fs.stat(path.clone()) catch { std.sys.IoError { .. } => return .IoFailed }
+    match st.kind {
+        .File => {}
+        _ => return .InvalidPath,
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        std.sys.IoError { .. } => return .IoFailed,
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        out.push(bytes.byte(i))
+        i += 1u64
+    }
+    .Ok { data: out }
+}
+
+priv fn profile_ext_is_js(path: str) -> bool {
+    let lower = trim_lower(path)
+    lower.ends_with(".js") || lower.ends_with(".cjs")
+}
+
+priv fn profile_ext_is_yaml(path: str) -> bool {
+    let lower = trim_lower(path)
+    lower.ends_with(".yaml") || lower.ends_with(".yml")
+}
+
+priv fn write_home_file_atomic(home: str, rel: str, content: str) -> HomeWrite needs { std.sys.Fs } {
+    let .Some(target) = resolved_path_under_home(home.clone(), rel.clone(), false) else {
+        return .InvalidPath
+    }
+    let tmp_rel = "${rel}.tmp"
+    match write_home_file(home.clone(), tmp_rel.clone(), false, content.clone()) {
+        .Ok => {}
+        .InvalidPath => return .InvalidPath,
+        .IoFailed => return .IoFailed,
+    }
+    let .Some(tmp_path) = resolved_path_under_home(home.clone(), tmp_rel.clone(), false) else {
+        return .InvalidPath
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp_path.clone(), target.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !renamed {
+        // Windows rename does not overwrite existing files on all runtimes; fall back to direct write + cleanup.
+        let _ = remove_home_file(home.clone(), tmp_rel)
+        return write_home_file(home, rel, false, content)
+    }
+    .Ok
+}
+
+// ---------------------------------------------------------------------------
+// write_profile_file
+
+priv fn handle_write_profile_file(home: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
+    let .Some(pn) = root.get("params") else {
+        return route_invalid_params("missing write_profile_file params")
+    }
+    if !object_has_only(pn, ["id", "file_path", "content", "token"], false) {
+        return route_invalid_params("unknown or malformed write_profile_file field")
+    }
+    let content: str = match param_str(root.clone(), "content") {
+        .Absent => return route_invalid_params("missing profile content"),
+        .Invalid => return route_invalid_params("invalid profile content"),
+        .Value { value } => value,
+    }
+    if content.len() > 16_777_216u64 {
+        return route_invalid_params("profile content exceeds 16 MiB limit")
+    }
+    let id_opt: Option<u64> = match param_u64(root.clone(), "id") {
+        .Absent => .None,
+        .Invalid => return route_invalid_params("invalid profile id"),
+        .Value { value } => .Some(value),
+    }
+    let path_opt: Option<str> = match param_str(root.clone(), "file_path") {
+        .Absent => .None,
+        .Invalid => return route_invalid_params("invalid profile file_path"),
+        .Value { value } => .Some(value),
+    }
+    if id_opt is .Some(_) && path_opt is .Some(_) {
+        return route_invalid_params("provide either id or file_path, not both")
+    }
+    let rel = ""
+    let is_script = false
+    if id_opt is .Some(id) {
+        let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+            .Loaded { store: s } => s,
+            .Broken { message } => return route_internal(message),
+        }
+        let .Some(entry) = daili_profile.find_profile(store, id) else {
+            return route_invalid_params("profile ${id} not found")
+        }
+        if entry.file_path.trim().is_empty() {
+            return route_invalid_params("profile ${id} has no local file")
+        }
+        rel = entry.file_path.clone()
+        is_script = entry.kind == .Script || profile_ext_is_js(rel.clone())
+    } else if path_opt is .Some(raw_p) {
+        if raw_p.trim().is_empty() {
+            return route_invalid_params("missing profile file_path")
+        }
+        let clean = daili_sysinfo_paths.validate_relative_path(raw_p) catch {
+            _ => return route_invalid_params("unsafe profile file_path"),
+        }
+        rel = clean
+        is_script = profile_ext_is_js(rel.clone())
+    } else {
+        return route_invalid_params("missing profile id or file_path")
+    }
+    if is_script {
+        if !daili_enhance_engine.is_safe_script_source(content.clone()) {
+            return route_invalid_params("script rejected by safety policy")
+        }
+    } else if profile_ext_is_yaml(rel.clone()) || !rel.is_empty() {
+        if !profile_yaml_valid(content.clone()) {
+            return route_invalid_params("invalid or forbidden profile YAML")
+        }
+    }
+    match write_home_file_atomic(home, rel.clone(), content.clone()) {
+        .Ok => route_ok("{\"written\":true,\"file_path\":${bridge_json_string(rel)},\"bytes\":${content.len()}}"),
+        .InvalidPath => route_invalid_params("invalid profile file_path"),
+        .IoFailed => route_internal("cannot write profile file"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote profile fetch & update (TLS 1.3 HTTPS + loopback HTTP)
+
+priv struct ProfileFetchOutcome {
+    ok: bool
+    id: u64
+    name: str
+    file_path: str
+    bytes: u64
+    format: str
+    proxy_count: u64
+    group_count: u64
+    rule_count: u64
+    userinfo: daili_subscription.SubscriptionInfo
+    update_interval_hours: u64
+    error: str
+}
+
+priv fn parse_update_interval_hours(resp: daili_subscription.HttpResponse) -> u64 {
+    match daili_subscription.http_response_header(resp, "profile-update-interval") {
+        .Some(raw) => std.num.parse_u64(raw.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn subscription_format_name(f: daili_subscription.SubscriptionFormat) -> str {
+    match f {
+        .Clash => "clash"
+        .V2Ray => "v2ray"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn fetch_and_store_remote_profile(
+    home: str,
+    mut store: daili_profile.ProfileStore,
+    id: u64,
+    now_ts: u64,
+) -> ProfileFetchOutcome needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let entry_opt = daili_profile.find_profile(store.clone(), id)
+    let .Some(entry) = entry_opt else {
+        return ProfileFetchOutcome {
+            ok: false, id: id, name: "", file_path: "", bytes: 0u64,
+            format: "", proxy_count: 0u64, group_count: 0u64, rule_count: 0u64,
+            userinfo: daili_subscription.empty_info(), update_interval_hours: 0u64,
+            error: "profile not found",
+        }
+    }
+    if entry.kind != .Remote {
+        return ProfileFetchOutcome {
+            ok: false, id: id, name: entry.name.clone(), file_path: entry.file_path.clone(), bytes: 0u64,
+            format: "", proxy_count: 0u64, group_count: 0u64, rule_count: 0u64,
+            userinfo: daili_subscription.empty_info(), update_interval_hours: 0u64,
+            error: "profile is not remote",
+        }
+    }
+    let opts = daili_subscription.default_fetch_options()
+    let resp = try {
+        daili_subscription.fetch_subscription_auto(entry.url.clone(), opts)?
+    } catch {
+        e => {
+            return ProfileFetchOutcome {
+                ok: false, id: id, name: entry.name.clone(), file_path: entry.file_path.clone(), bytes: 0u64,
+                format: "", proxy_count: 0u64, group_count: 0u64, rule_count: 0u64,
+                userinfo: daili_subscription.empty_info(), update_interval_hours: 0u64,
+                error: "fetch failed: ${e}",
+            }
+        }
+    }
+    let info = daili_subscription.userinfo_from_response(resp.clone())
+    let interval_h = parse_update_interval_hours(resp.clone())
+    let doc = try {
+        daili_subscription.parse_subscription_body(resp.body.clone())?
+    } catch {
+        e => {
+            return ProfileFetchOutcome {
+                ok: false, id: id, name: entry.name.clone(), file_path: entry.file_path.clone(), bytes: 0u64,
+                format: "", proxy_count: 0u64, group_count: 0u64, rule_count: 0u64,
+                userinfo: info, update_interval_hours: interval_h,
+                error: "parse failed: ${e}",
+            }
+        }
+    }
+    if !profile_yaml_valid(doc.yaml_text.clone()) {
+        return ProfileFetchOutcome {
+            ok: false, id: id, name: entry.name.clone(), file_path: entry.file_path.clone(), bytes: 0u64,
+            format: subscription_format_name(doc.format), proxy_count: doc.proxy_count,
+            group_count: doc.group_count, rule_count: doc.rule_count,
+            userinfo: info, update_interval_hours: interval_h,
+            error: "parsed subscription failed YAML safety validation",
+        }
+    }
+    let rel_path = if entry.file_path.trim().is_empty() {
+        "profiles/remote-${id}.yaml"
+    } else {
+        daili_sysinfo_paths.validate_relative_path(entry.file_path.clone()) catch {
+            _ => "profiles/remote-${id}.yaml",
+        }
+    }
+    match write_home_file_atomic(home, rel_path.clone(), doc.yaml_text.clone()) {
+        .Ok => {}
+        .InvalidPath => {
+            return ProfileFetchOutcome {
+                ok: false, id: id, name: entry.name.clone(), file_path: rel_path, bytes: 0u64,
+                format: subscription_format_name(doc.format), proxy_count: doc.proxy_count,
+                group_count: doc.group_count, rule_count: doc.rule_count,
+                userinfo: info, update_interval_hours: interval_h,
+                error: "invalid destination file path",
+            }
+        }
+        .IoFailed => {
+            return ProfileFetchOutcome {
+                ok: false, id: id, name: entry.name.clone(), file_path: rel_path, bytes: 0u64,
+                format: subscription_format_name(doc.format), proxy_count: doc.proxy_count,
+                group_count: doc.group_count, rule_count: doc.rule_count,
+                userinfo: info, update_interval_hours: interval_h,
+                error: "cannot persist subscription YAML",
+            }
+        }
+    }
+    let next_entries: Vec<daili_profile.ProfileEntry> = []
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        let cur = store.entries[i].clone()
+        if cur.id == id {
+            next_entries.push(daili_profile.ProfileEntry {
+                id: cur.id,
+                name: cur.name,
+                kind: cur.kind,
+                url: cur.url,
+                file_path: rel_path.clone(),
+                updated_unix: now_ts,
+                active: cur.active,
+            })
+        } else {
+            next_entries.push(cur)
+        }
+        i += 1u64
+    }
+    store = daili_profile.ProfileStore {
+        active_id: store.active_id,
+        entries: next_entries,
+        next_id: store.next_id,
+    }
+    ProfileFetchOutcome {
+        ok: true,
+        id: id,
+        name: entry.name,
+        file_path: rel_path,
+        bytes: doc.yaml_text.len(),
+        format: subscription_format_name(doc.format),
+        proxy_count: doc.proxy_count,
+        group_count: doc.group_count,
+        rule_count: doc.rule_count,
+        userinfo: info,
+        update_interval_hours: interval_h,
+        error: "",
+    }
+}
+
+priv fn fetch_outcome_json(o: ProfileFetchOutcome) -> str {
+    let ui = "{\"upload\":${o.userinfo.upload},\"download\":${o.userinfo.download},\"total\":${o.userinfo.total},\"expire\":${o.userinfo.expire}}"
+    "{\"ok\":${bjson(o.ok)},\"id\":${o.id},\"name\":${bridge_json_string(o.name)},\"file_path\":${bridge_json_string(o.file_path)},\"bytes\":${o.bytes},\"format\":${bridge_json_string(o.format)},\"proxy_count\":${o.proxy_count},\"group_count\":${o.group_count},\"rule_count\":${o.rule_count},\"update_interval_hours\":${o.update_interval_hours},\"userinfo\":${ui},\"error\":${bridge_json_string(o.error)}}"
+}
+
+priv fn handle_update_profile(home: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let .Some(pn) = root.get("params") else {
+        return route_invalid_params("missing update_profile params")
+    }
+    if !object_has_only(pn, ["id", "token"], false) {
+        return route_invalid_params("update_profile accepts only id")
+    }
+    let id: u64 = match param_u64(root, "id") {
+        .Value { value } => value,
+        _ => return route_invalid_params("missing or invalid profile id"),
+    }
+    let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+        .Loaded { store: s } => s,
+        .Broken { message } => return route_internal(message),
+    }
+    let now_ts = now_unix_secs()
+    let outcome = fetch_and_store_remote_profile(home.clone(), mut store, id, now_ts)
+    if !outcome.ok {
+        return route_unavailable("update_profile", outcome.error)
+    }
+    if !save_profiles_checked(home, store.clone()) {
+        return route_internal("cannot persist profiles.json")
+    }
+    route_ok("{\"updated\":${fetch_outcome_json(outcome)},\"store\":${std.json.encode(store)}}")
+}
+
+priv fn handle_update_all_profiles(home: str, root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    if !params_optional_object(root, ["token"]) {
+        return route_invalid_params("update_all_profiles takes no parameters")
+    }
+    let store: daili_profile.ProfileStore = match load_profiles_checked(home.clone()) {
+        .Loaded { store: s } => s,
+        .Broken { message } => return route_internal(message),
+    }
+    let ids: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].kind == .Remote {
+            ids.push(store.entries[i].id)
+        }
+        i += 1u64
+    }
+    let now_ts = now_unix_secs()
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    let arr = "["
+    let k: u64 = 0u64
+    while k < ids.len() {
+        if k > 0u64 {
+            arr = "${arr},"
+        }
+        let outcome = fetch_and_store_remote_profile(home.clone(), mut store, ids[k], now_ts)
+        if outcome.ok {
+            succeeded += 1u64
+        } else {
+            failed += 1u64
+        }
+        arr = "${arr}${fetch_outcome_json(outcome)}"
+        k += 1u64
+    }
+    arr = "${arr}]"
+    if succeeded > 0u64 && !save_profiles_checked(home, store.clone()) {
+        return route_internal("cannot persist profiles.json")
+    }
+    route_ok("{\"total\":${ids.len()},\"succeeded\":${succeeded},\"failed\":${failed},\"results\":${arr},\"store\":${std.json.encode(store)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Local backup restore & delete
+
+priv fn handle_restore_local_backup(home: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(pn) = root.get("params") else {
+        return route_invalid_params("missing restore_local_backup params")
+    }
+    if !object_has_only(pn, ["name", "token"], false) {
+        return route_invalid_params("restore_local_backup accepts only name")
+    }
+    let .Value { value: name } = param_str(root, "name") else {
+        return route_invalid_params("missing or invalid backup name")
+    }
+    if !safe_backup_filename(name.clone()) {
+        return route_invalid_params("unsafe backup filename")
+    }
+    let archive_bytes: Vec<u8> = match read_home_bytes(home.clone(), "backups/${name}", 17_825_792u64) {
+        .Ok { data } => data,
+        .Missing => return route_invalid_params("backup ${name} not found"),
+        .InvalidPath => return route_invalid_params("unsafe backup filename"),
+        .IoFailed => return route_internal("cannot read backup archive"),
+    }
+    let .Some(pair) = daili_backup.read_rpc_backup(archive_bytes.view_of()) else {
+        return route_invalid_params("invalid or unsafe backup archive")
+    }
+    let settings_text = pair.0
+    let profiles_text = pair.1
+    let prev_settings = read_home_file(home.clone(), "settings.yaml", false, 65_536u64)
+    let prev_profiles = read_home_file(home.clone(), "profiles.json", false, 16_777_216u64)
+    let cur_settings: str = match prev_settings {
+        .Ok { text } => text,
+        _ => "".clone(),
+    }
+    let cur_profiles: str = match prev_profiles {
+        .Ok { text } => text,
+        _ => "".clone(),
+    }
+    let snap_ts = now_unix_secs()
+    let pre_name = "pre-restore-${snap_ts}.zip"
+    let pre_archive = daili_backup.build_rpc_backup(cur_settings, cur_profiles)
+    if !pre_archive.is_empty() {
+        let _ = write_home_bytes(home.clone(), "backups/${pre_name}", pre_archive)
+    }
+    if !settings_text.is_empty() {
+        if daili_config_store.checked_settings(settings_text.clone()) is .None {
+            return route_invalid_params("backup settings.yaml failed validation")
+        }
+        match write_home_file_atomic(home.clone(), "settings.yaml", settings_text.clone()) {
+            .Ok => {}
+            .InvalidPath => return route_internal("invalid settings.yaml path"),
+            .IoFailed => return route_internal("cannot restore settings.yaml"),
+        }
+    }
+    if !profiles_text.is_empty() {
+        match write_home_file_atomic(home.clone(), "profiles.json", profiles_text) {
+            .Ok => {}
+            .InvalidPath => {
+                if !settings_text.is_empty() {
+                    let _ = restore_home_text(home, "settings.yaml", prev_settings)
+                }
+                return route_internal("invalid profiles.json path")
+            }
+            .IoFailed => {
+                if !settings_text.is_empty() {
+                    let _ = restore_home_text(home, "settings.yaml", prev_settings)
+                }
+                return route_internal("cannot restore profiles.json")
+            }
+        }
+    }
+    route_ok("{\"restored\":true,\"name\":${bridge_json_string(name)},\"pre_restore_snapshot\":${bridge_json_string("backups/${pre_name}")}}")
+}
+
+priv fn handle_delete_local_backup(home: str, root: std.json.DocNode) -> RouteResult needs { std.sys.Fs } {
+    let .Some(pn) = root.get("params") else {
+        return route_invalid_params("missing delete_local_backup params")
+    }
+    if !object_has_only(pn, ["name", "token"], false) {
+        return route_invalid_params("delete_local_backup accepts only name")
+    }
+    let .Value { value: name } = param_str(root, "name") else {
+        return route_invalid_params("missing or invalid backup name")
+    }
+    if !safe_backup_filename(name.clone()) {
+        return route_invalid_params("unsafe backup filename")
+    }
+    let removed = remove_home_file(home.clone(), "backups/${name}")
+    let idx = load_backup_index(home.clone())
+    let kept: Vec<daili_backup.SnapshotMeta> = []
+    let i: u64 = 0u64
+    let found_in_index = false
+    while i < idx.items.len() {
+        let item = idx.items[i].clone()
+        if item.id == name {
+            found_in_index = true
+        } else {
+            kept.push(item)
+        }
+        i += 1u64
+    }
+    if found_in_index {
+        let next_idx = daili_backup.BackupIndex {
+            version: idx.version,
+            max_keep: idx.max_keep,
+            items: kept,
+        }
+        match write_home_file(home, "backups/index.json", false, daili_backup.encode_index(next_idx)) {
+            .Ok => {}
+            .InvalidPath => return route_internal("invalid backups/index.json path"),
+            .IoFailed => return route_internal("cannot update backups/index.json"),
+        }
+    }
+    if !removed && !found_in_index {
+        return route_invalid_params("backup ${name} not found")
+    }
+    route_ok("{\"deleted\":true,\"name\":${bridge_json_string(name)},\"file_removed\":${bjson(removed)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Proxy chain YAML `dialer-proxy` injection
+
+priv fn index_of_str(items: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Applies Mihomo `dialer-proxy` chaining to matching nodes in `proxies:`.
+// For `nodes = [hop1, hop2, exit]`, `hop2.dialer-proxy = hop1` and `exit.dialer-proxy = hop2`.
+// Passing an empty `nodes` list clears `dialer-proxy` from nothing (safe no-op).
+pub fn inject_proxy_chain_into_yaml(yaml_text: str, nodes: Vec<str>) -> Option<str> {
+    if nodes.len() < 2u64 {
+        return .Some(yaml_text.clone())
+    }
+    let root = daili_config_render.parse_yaml_value(yaml_text) catch { _ => return .None }
+    let .Some(proxies_val) = daili_config_render.config_map_get(root.clone(), "proxies") else {
+        return .Some(daili_config_render.emit_yaml_value(root) catch { _ => return .None })
+    }
+    let items: Vec<daili_config_render.ConfigValue> = match proxies_val {
+        .Seq { items: xs } => xs,
+        _ => return .None,
+    }
+    let updated_items: Vec<daili_config_render.ConfigValue> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i].clone()
+        let next_item = match daili_config_render.config_map_get(item.clone(), "name") {
+            .Some(daili_config_render.ConfigValue.Str { value: node_name }) => match index_of_str(nodes.clone(), node_name) {
+                .Some(pos) => if pos > 0u64 {
+                    daili_config_render.config_map_set(item, "dialer-proxy", daili_config_render.config_str(nodes[pos - 1u64].clone()))
+                } else {
+                    daili_config_render.config_map_remove(item, "dialer-proxy")
+                },
+                .None => item,
+            },
+            _ => item,
+        }
+        updated_items.push(next_item)
+        i += 1u64
+    }
+    let next_root = daili_config_render.config_map_set(root, "proxies", daili_config_render.config_seq(move updated_items))
+    .Some(daili_config_render.emit_yaml_value(next_root) catch { _ => return .None })
+}
+
+// ---------------------------------------------------------------------------
+// Exit IP probe, shell-aware clash env, redacted diagnostics, check_update
+
+priv fn handle_get_exit_ip_info(root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    if !params_optional_object(root.clone(), ["endpoint", "timeout_ms", "token"]) {
+        return route_invalid_params("get_exit_ip_info accepts only endpoint and timeout_ms")
+    }
+    let endpoint: str = match param_str(root.clone(), "endpoint") {
+        .Absent => "https://api.ipify.org?format=json".clone(),
+        .Invalid => return route_invalid_params("invalid endpoint"),
+        .Value { value } => value,
+    }
+    let timeout_ms: u64 = match param_u64(root, "timeout_ms") {
+        .Absent => 5000u64,
+        .Invalid => return route_invalid_params("invalid timeout_ms"),
+        .Value { value } => if value < 100u64 { 100u64 } else if value > 30000u64 { 30000u64 } else { value },
+    }
+    let res = daili_media_unlock.probe_exit_ip(endpoint.clone(), timeout_ms)
+    if !res.error.is_empty() || res.status < 200u64 || res.status >= 300u64 {
+        return route_unavailable("get_exit_ip_info", "probe failed: ${res.error} (http=${res.status})")
+    }
+    route_ok("{\"ok\":true,\"endpoint\":${bridge_json_string(endpoint)},\"http_status\":${res.status},\"body\":${bridge_json_string(res.body)}}")
+}
+
+pub fn copy_clash_env_for_shell(shell: str, mixed_port: u64) -> str {
+    let s = trim_lower(shell)
+    if s == "powershell" || s == "pwsh" || s == "ps" {
+        "$$env:HTTP_PROXY=\"http://127.0.0.1:${mixed_port}\"; $$env:HTTPS_PROXY=\"http://127.0.0.1:${mixed_port}\"; $$env:ALL_PROXY=\"socks5://127.0.0.1:${mixed_port}\""
+    } else if s == "cmd" || s == "bat" {
+        "set http_proxy=http://127.0.0.1:${mixed_port} & set https_proxy=http://127.0.0.1:${mixed_port} & set all_proxy=socks5://127.0.0.1:${mixed_port}"
+    } else {
+        "export http_proxy=http://127.0.0.1:${mixed_port} https_proxy=http://127.0.0.1:${mixed_port} all_proxy=socks5://127.0.0.1:${mixed_port}"
+    }
+}
+
+pub fn redact_diagnostic_url(url: str) -> str {
+    daili_subscription.redact_url_for_log(url)
+}
+
+priv fn handle_check_update_live(root: std.json.DocNode) -> RouteResult needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let current = "0.1.0"
+    let release_url = "https://github.com/lance-donif/daili/releases"
+    let offline = match param_bool(root, "offline") {
+        .Value { value } => value,
+        _ => false,
+    }
+    if offline {
+        return route_ok("{\"current_version\":\"${current}\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":null,\"release_url\":\"${release_url}\"}")
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: 3000u64,
+        headers_ms: 3000u64,
+        total_ms: 5000u64,
+        idle_ms: 3000u64,
+    }
+    let req = http.ClientRequest.get("https://api.github.com/repos/lance-donif/daili/releases/latest")
+        .with_header("User-Agent", "daili/${current}") catch {
+            _ => return route_ok("{\"current_version\":\"${current}\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":null,\"release_url\":\"${release_url}\"}"),
+        }
+    let req = req.with_header("Accept", "application/vnd.github+json") catch {
+        _ => return route_ok("{\"current_version\":\"${current}\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":null,\"release_url\":\"${release_url}\"}"),
+    }
+    let req = req.with_timeout(timeout).with_max_response_bytes(262_144u64)
+    let fetched: Option<(u64, str)> = try {
+        let resp = provide { http.DnsLookup, http.Client.Live } {
+            http.Client.execute(req)?
+        }
+        let body = resp.text()?
+        .Some((resp.status.to_u64(), body))
+    } catch {
+        _ => .None,
+    }
+    let .Some((status, body)) = fetched else {
+        return route_ok("{\"current_version\":\"${current}\",\"channel\":\"pure-blood\",\"remote_checked\":false,\"up_to_date\":null,\"release_url\":\"${release_url}\"}")
+    }
+    if status < 200u64 || status >= 300u64 {
+        return route_ok("{\"current_version\":\"${current}\",\"channel\":\"pure-blood\",\"remote_checked\":true,\"http_status\":${status},\"up_to_date\":null,\"release_url\":\"${release_url}\"}")
+    }
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return route_ok("{\"current_version\":\"${current}\",\"channel\":\"pure-blood\",\"remote_checked\":true,\"up_to_date\":null,\"release_url\":\"${release_url}\"}"),
+    }
+    let latest = match object_str(doc.root(), "tag_name") {
+        .Value { value } => value,
+        _ => "".clone(),
+    }
+    let html_url = match object_str(doc.root(), "html_url") {
+        .Value { value } => value,
+        _ => release_url.clone(),
+    }
+    let normalized = if latest.starts_with("v") { latest[1..latest.len()].clone() } else { latest.clone() }
+    let up_to_date_json = if normalized.is_empty() { "null" } else if normalized == current { "true" } else { "false" }
+    route_ok("{\"current_version\":\"${current}\",\"latest_version\":${bridge_json_string(latest)},\"channel\":\"pure-blood\",\"remote_checked\":true,\"up_to_date\":${up_to_date_json},\"release_url\":${bridge_json_string(html_url)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for extended bridge helpers
+
+test "copy_clash_env_for_shell formats powershell cmd and bash" {
+    let ps = copy_clash_env_for_shell("powershell", 7897u64)
+    assert ps.contains("$$env:HTTP_PROXY=\"http://127.0.0.1:7897\"")
+    let cmd = copy_clash_env_for_shell("cmd", 7897u64)
+    assert cmd.contains("set http_proxy=http://127.0.0.1:7897")
+    let sh = copy_clash_env_for_shell("bash", 7897u64)
+    assert sh.contains("export http_proxy=http://127.0.0.1:7897")
+}
+
+test "inject_proxy_chain_into_yaml wires dialer-proxy across hops" {
+    let yaml_in = "proxies:\n  - name: hop1\n    type: ss\n    server: 127.0.0.1\n    port: 1001\n  - name: hop2\n    type: ss\n    server: 127.0.0.1\n    port: 1002\n  - name: exit\n    type: ss\n    server: 127.0.0.1\n    port: 1003\n"
+    let nodes: Vec<str> = ["hop1", "hop2", "exit"]
+    let .Some(out) = inject_proxy_chain_into_yaml(yaml_in, nodes) else {
+        assert false
+        return
+    }
+    assert out.contains("dialer-proxy: hop1") || out.contains("dialer-proxy: \"hop1\"")
+    assert out.contains("dialer-proxy: hop2") || out.contains("dialer-proxy: \"hop2\"")
+}

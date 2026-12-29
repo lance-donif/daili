@@ -1,0 +1,5 @@
+Package {
+    name: "bloodjs"
+    version: "0.5.1"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

@@ -1,0 +1,294 @@
+namespace daili_webdav_backup
+
+// Real HTTPS/TLS 1.3 WebDAV transport backed by Blood's official `http`, `tls`, and `tls.io`
+// packages. `PUT`/`GET`/`DELETE` run through `http.Client.Live`; `PROPFIND` (outside
+// `http.Method`) runs raw HTTP/1.1 over a verified `tls.io.Stream` using system roots.
+
+fn wd_is_https(url: str) -> bool {
+    let raw = trim_ascii(url)
+    raw.len() > 8 && wd_lower(raw[0..8].clone()) == "https://"
+}
+
+fn wd_auth_header_value(username: str, password: str) -> str {
+    let creds = "${username}:${password}"
+    let token = std.enc.base64_str(std.bytes.of_str(creds), .Standard)
+    "Basic ${token}"
+}
+
+fn wd_join_url(base_url: str, rel_path: str) -> str {
+    let raw = trim_ascii(base_url)
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 47 {
+        end -= 1
+    }
+    if rel_path.is_empty() {
+        "${raw[0..end]}/"
+    } else {
+        "${raw[0..end]}/${rel_path}"
+    }
+}
+
+pub fn webdav_resolve_https(base_url: str) -> (str, u16, str) fails { WebDavError } {
+    let raw = trim_ascii(base_url)
+    if raw.len() <= 8 || wd_lower(raw[0..8].clone()) != "https://" {
+        fail .UnsupportedScheme
+    }
+    let rest = raw[8..raw.len()]
+    let slash = wd_find_byte(rest.clone(), 47, 0)
+    let authority: str = if slash >= 0 { rest[0..slash.to_u64()].clone() } else { rest.clone() }
+    let path: str = if slash >= 0 { rest[slash.to_u64()..rest.len()].clone() } else { "/".clone() }
+    if authority.is_empty() {
+        fail .UnsupportedHost
+    }
+    let colon = wd_find_byte(authority.clone(), 58, 0)
+    let host: str = if colon >= 0 { authority[0..colon.to_u64()].clone() } else { authority.clone() }
+    let port: u16 = 443u16
+    if colon >= 0 {
+        let .Some(p) = wd_parse_port(authority[(colon.to_u64() + 1)..authority.len()].clone()) else {
+            fail .UnsupportedHost
+        }
+        port = p
+    }
+    if host.is_empty() {
+        fail .UnsupportedHost
+    }
+    (host, port, path)
+}
+
+fn wd_map_http_err(err: http.ClientError) -> WebDavError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Tls { .. } => .TlsUnavailable,
+            http.RequestError.Connect { .. } => .ConnectFailed,
+            http.RequestError.Dns { .. } => .ConnectFailed,
+            http.RequestError.Timeout { .. } => .RecvFailed,
+            http.RequestError.InvalidUrl { .. } => .UnsupportedScheme,
+            _ => .RecvFailed,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => .HttpStatus { status: status.to_u64() },
+            http.ResponseError.BodyTooLarge { .. } => .TooLarge,
+            _ => .BadResponse,
+        },
+    }
+}
+
+fn wd_timeout(ms: u64) -> http.ClientTimeout {
+    let tmo = if ms < 1u64 { 1u64 } else if ms > 60000u64 { 60000u64 } else { ms }
+    http.ClientTimeout { connect_ms: tmo, headers_ms: tmo, total_ms: tmo, idle_ms: tmo }
+}
+
+fn wd_random_seed32() -> [u8; 32] needs { std.sys.Random } fails { WebDavError } {
+    let raw = std.sys.Random.bytes(32u64) catch {
+        _ => fail .TlsUnavailable,
+    }
+    if raw.len() != 32u64 {
+        fail .TlsUnavailable
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        seed[i] = raw[i]
+        i += 1u64
+    }
+    seed
+}
+
+fn wd_connect_tcp_host(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { WebDavError } {
+    let addrs = std.sys.Dns.resolve(host) catch {
+        _ => fail .ConnectFailed,
+    }
+    if addrs.is_empty() {
+        fail .ConnectFailed
+    }
+    let ip_txt = addrs[0].clone()
+    let ip = std.sys.IpAddr.parse(ip_txt) catch {
+        _ => fail .ConnectFailed,
+    }
+    let sa: std.sys.SocketAddr = match ip {
+        std.sys.IpAddr.V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port },
+        std.sys.IpAddr.V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: port, scope_id: 0u32 },
+    }
+    let tmo = if timeout_ms < 1u64 { 1u64 } else if timeout_ms > 60000u64 { 60000u64 } else { timeout_ms }
+    let ts = std.sys.poll_timespec(.Some(tmo * 1_000_000u64))
+    std.sys.Net.connect(sa, ts) catch {
+        std.sys.IoError { .. } => fail .ConnectFailed,
+    }
+}
+
+// Performs an HTTPS/TLS 1.3 WebDAV PROPFIND using `tls.io.Stream` with system roots.
+pub fn webdav_propfind_https_with_roots(
+    base_url: str,
+    username: str,
+    password: str,
+    move roots: tls.TrustStore,
+    options: WebDavOptions,
+) -> Vec<RemoteBackup> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { WebDavError } {
+    let (host, port, base_path) = webdav_resolve_https(base_url)?
+    let sn = tls.ServerName.parse(host.clone()) catch {
+        _ => fail .UnsupportedHost,
+    }
+    let now = std.sys.Clock.wall()
+    let now_ms: u64 = std.perf.now_ns() / 1_000_000u64
+    let seed = wd_random_seed32()?
+    let fd = wd_connect_tcp_host(host.clone(), port, options.timeout_ms)?
+    let cfg = tls.ClientConfig {
+        server_name: sn,
+        roots: move roots,
+    }
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, options.timeout_ms)
+    let stream: tls.io.Stream = loop (cur = move hs) {
+        let cur_ms = std.perf.now_ns() / 1_000_000u64
+        match cur.drive(cur_ms) catch { _ => fail .TlsUnavailable } {
+            tls.io.Drive.Open { stream } => break move stream,
+            tls.io.Drive.Waiting { hs: next } => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue(move next)
+            }
+        }
+    }
+    let prefix_end = base_path.len()
+    while prefix_end > 0 && base_path.byte(prefix_end - 1) == 47 {
+        prefix_end -= 1
+    }
+    let full_path = "${base_path[0..prefix_end]}/"
+    let host_header = if port == 443u16 { host.clone() } else { "${host}:${port}" }
+    let hdr = build_webdav_headers("PROPFIND", host_header, full_path, username, password, 0u64, "application/xml; charset=utf-8")
+    let hdr_bytes = std.bytes.of_str(hdr)
+    let (stream2, _wflow) = stream.write(hdr_bytes.view_of())
+    let cur_stream = move stream2
+    let _ = cur_stream.flush()
+    let raw = std.bytes.Bytes.new()
+    let deadline_ms = (std.perf.now_ns() / 1_000_000u64) + options.timeout_ms
+    let reading = true
+    while reading && raw.len() <= options.max_bytes + 65_536u64 {
+        let chunk = std.bytes.Bytes.new()
+        let (next_s, flow) = cur_stream.read(mut chunk)
+        cur_stream = move next_s
+        if chunk.len() > 0u64 {
+            raw.push_bytes(chunk.view_of())
+        }
+        match flow {
+            tls.io.Flow.Ended => reading = false,
+            tls.io.Flow.Failed { .. } => {
+                if raw.len() == 0u64 {
+                    cur_stream.close()
+                    fail .RecvFailed
+                }
+                reading = false
+            }
+            tls.io.Flow.Blocked => {
+                if (std.perf.now_ns() / 1_000_000u64) >= deadline_ms {
+                    cur_stream.close()
+                    fail .RecvFailed
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            tls.io.Flow.Moved { .. } => {
+                if (std.perf.now_ns() / 1_000_000u64) >= deadline_ms {
+                    cur_stream.close()
+                    fail .RecvFailed
+                }
+            }
+        }
+    }
+    cur_stream.close()
+    let resp = parse_webdav_response(raw.view_of(), options.max_bytes)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status }
+    }
+    let xml = std.text.from_utf8(resp.body) catch {
+        std.Malformed { .. } => fail .BadResponse,
+    }
+    parse_propfind_backups(xml)
+}
+
+pub fn webdav_put_auto(base_url: str, username: str, password: str, filename: str, data: Vec<u8>, options: WebDavOptions) -> WebDavResponse needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks
+} fails { WebDavError } {
+    if !is_valid_backup_filename(filename.clone()) {
+        fail .InvalidFilename
+    }
+    if wd_is_https(base_url.clone()) {
+        let url = wd_join_url(base_url, filename)
+        let auth = wd_auth_header_value(username, password)
+        let req = http.ClientRequest.put(url)
+            .with_header("Authorization", auth) catch { _ => fail .BadResponse }
+        let req = req.with_header("Content-Type", "application/zip") catch { _ => fail .BadResponse }
+        let req = req.with_bytes_body(data.clone())
+            .with_timeout(wd_timeout(options.timeout_ms))
+            .with_max_response_bytes(options.max_bytes)
+        let resp = provide { http.DnsLookup, http.Client.Live } {
+            http.Client.execute(req) catch { e => fail wd_map_http_err(e) }
+        }
+        let status = resp.status.to_u64()
+        if status < 200 || status >= 300 {
+            fail .HttpStatus { status: status }
+        }
+        let empty_hdrs: Vec<WebDavHeader> = []
+        return WebDavResponse { status: status, headers: empty_hdrs, body: resp.bytes().to_vec() }
+    }
+    webdav_put_loopback(base_url, username, password, filename, data, options)?
+}
+
+pub fn webdav_get_auto(base_url: str, username: str, password: str, filename: str, options: WebDavOptions) -> Vec<u8> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks
+} fails { WebDavError } {
+    if !is_valid_backup_filename(filename.clone()) {
+        fail .InvalidFilename
+    }
+    if wd_is_https(base_url.clone()) {
+        let url = wd_join_url(base_url, filename)
+        let auth = wd_auth_header_value(username, password)
+        let req = http.ClientRequest.get(url)
+            .with_header("Authorization", auth) catch { _ => fail .BadResponse }
+        let req = req.with_timeout(wd_timeout(options.timeout_ms))
+            .with_max_response_bytes(options.max_bytes)
+        let resp = provide { http.DnsLookup, http.Client.Live } {
+            http.Client.execute(req) catch { e => fail wd_map_http_err(e) }
+        }
+        let status = resp.status.to_u64()
+        if status < 200 || status >= 300 {
+            fail .HttpStatus { status: status }
+        }
+        return resp.bytes().to_vec()
+    }
+    webdav_get_loopback(base_url, username, password, filename, options)?
+}
+
+pub fn webdav_delete_auto(base_url: str, username: str, password: str, filename: str, options: WebDavOptions) -> bool needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks
+} {
+    if !is_valid_backup_filename(filename.clone()) {
+        return false
+    }
+    if wd_is_https(base_url.clone()) {
+        let r = try {
+            let url = wd_join_url(base_url, filename)
+            let auth = wd_auth_header_value(username, password)
+            let req = http.ClientRequest.delete(url)
+                .with_header("Authorization", auth) catch { _ => fail WebDavError.BadResponse }
+            let req = req.with_timeout(wd_timeout(options.timeout_ms))
+                .with_max_response_bytes(options.max_bytes)
+            let resp = provide { http.DnsLookup, http.Client.Live } {
+                http.Client.execute(req) catch { e => fail wd_map_http_err(e) }
+            }
+            let status = resp.status.to_u64()
+            status >= 200 && status < 300
+        } catch {
+            _ => false,
+        }
+        return r
+    }
+    webdav_delete_loopback(base_url, username, password, filename, options)
+}
+
+pub fn webdav_propfind_auto(base_url: str, username: str, password: str, options: WebDavOptions) -> Vec<RemoteBackup> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns
+} fails { WebDavError } {
+    if wd_is_https(base_url.clone()) {
+        let roots = tls.TrustStore.system() catch { _ => fail .TlsUnavailable }
+        return webdav_propfind_https_with_roots(base_url, username, password, move roots, options)?
+    }
+    webdav_propfind_loopback(base_url, username, password, options)?
+}

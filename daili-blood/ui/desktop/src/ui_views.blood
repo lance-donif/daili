@@ -38,14 +38,14 @@ pub fn active_token_theme(mode: ThemeMode) -> ui.tokens.Theme {
 
 pub fn page_display_title(page: DesktopPage) -> str {
     match page {
-        .Home => "Home"
-        .Proxies => "Proxies"
-        .Profiles => "Profiles"
-        .Connections => "Connections"
-        .Rules => "Rules"
-        .Logs => "Logs"
-        .Tests => "Tests"
-        .Settings => "Settings"
+        .Home => daili_i18n_v2.translate("zh", "nav.home")
+        .Proxies => daili_i18n_v2.translate("zh", "nav.proxies")
+        .Profiles => daili_i18n_v2.translate("zh", "nav.profiles")
+        .Connections => daili_i18n_v2.translate("zh", "nav.connections")
+        .Rules => daili_i18n_v2.translate("zh", "nav.rules")
+        .Logs => daili_i18n_v2.translate("zh", "nav.logs")
+        .Tests => daili_i18n_v2.translate("zh", "nav.tests")
+        .Settings => daili_i18n_v2.translate("zh", "nav.settings")
     }
 }
 
@@ -486,26 +486,26 @@ pub enum AppRootMsg {
 
 pub fn core_modal_title(kind: CoreModalKind) -> str {
     match kind {
-        .ProfileEdit => "Edit Profile"
-        .ScriptYamlEditor => "Script / YAML Editor"
-        .QrCode => "Node QR Code"
-        .CoreSelector => "Clash Core Selector"
-        .SysProxyTun => "System Proxy & TUN"
-        .DnsConfig => "DNS Configuration"
-        .NetworkPorts => "Network & Ports"
+        .ProfileEdit => daili_i18n_v2.translate("zh", "modal.profileEdit")
+        .ScriptYamlEditor => daili_i18n_v2.translate("zh", "modal.scriptYamlEditor")
+        .QrCode => daili_i18n_v2.translate("zh", "modal.qrCode")
+        .CoreSelector => daili_i18n_v2.translate("zh", "modal.coreSelector")
+        .SysProxyTun => daili_i18n_v2.translate("zh", "modal.sysProxyTun")
+        .DnsConfig => daili_i18n_v2.translate("zh", "modal.dnsConfig")
+        .NetworkPorts => daili_i18n_v2.translate("zh", "modal.networkPorts")
     }
 }
 
 pub fn aux_modal_title(kind: AuxModalKind) -> str {
     match kind {
         .None => ""
-        .WebdavBackup => "WebDAV Backup"
-        .LocalBackup => "Local Backup"
-        .HotkeyRecorder => "Hotkey Recorder"
-        .ThemeLayoutMisc => "Theme & Layout"
-        .ConnectionDetail => "Connection Detail"
-        .AboutDiagnostics => "About & Diagnostics"
-        .ConfirmDanger => "Confirm Action"
+        .WebdavBackup => daili_i18n_v2.translate("zh", "modal.webdavBackup")
+        .LocalBackup => daili_i18n_v2.translate("zh", "modal.localBackup")
+        .HotkeyRecorder => daili_i18n_v2.translate("zh", "modal.hotkeyRecorder")
+        .ThemeLayoutMisc => daili_i18n_v2.translate("zh", "modal.themeLayoutMisc")
+        .ConnectionDetail => daili_i18n_v2.translate("zh", "modal.connectionDetail")
+        .AboutDiagnostics => daili_i18n_v2.translate("zh", "modal.aboutDiagnostics")
+        .ConfirmDanger => daili_i18n_v2.translate("zh", "modal.confirmDanger")
     }
 }
 
@@ -628,8 +628,8 @@ priv fn draw_root_sidebar(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, m
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 6.0, style: sidebar_st }) { mut v =>
         v.col("brand", ui.Box { gap: 2.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
-            v.text("brand_title", "Daili", brand_st)
-            v.text("brand_sub", "Pure Blood Desktop", sub_st)
+            v.text("brand_title", daili_i18n_v2.translate("zh", "app.title"), brand_st)
+            v.text("brand_sub", daili_i18n_v2.translate("zh", "app.subtitle"), sub_st)
         }
         v.spacer("brand_gap", .Fixed { pt: 0.0 }, .Fixed { pt: 6.0 })
 
@@ -644,7 +644,7 @@ priv fn draw_root_sidebar(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, m
                 v.on_click(.Nav { page: p })
                 v.text("lbl", page_display_title(p), txt_st)
                 if !is_avail {
-                    ui.kit.badge(mut v, "gate", "N/A", .Warn, tok)
+                    ui.kit.badge(mut v, "gate", "待连", .Warn, tok)
                 }
             }
         }
@@ -652,8 +652,8 @@ priv fn draw_root_sidebar(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, m
         v.space()
 
         v.col("sidebar_actions", ui.Box { gap: 6.0 }) { mut v =>
-            ui.kit.button(mut v, "btn_theme", "Theme: ${theme_mode_label(st.shell.theme)}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, tok, .ToggleTheme)
-            let lw_lbl = if st.shell.app_mode == .Lightweight { "Exit Lightweight" } else { "Lightweight Mode" }
+            ui.kit.button(mut v, "btn_theme", "主题: ${theme_mode_label(st.shell.theme)}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, tok, .ToggleTheme)
+            let lw_lbl = if st.shell.app_mode == .Lightweight { daili_i18n_v2.translate("zh", "common.exitLightweight") } else { daili_i18n_v2.translate("zh", "common.lightweight") }
             ui.kit.button(mut v, "btn_lightweight", lw_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true }, tok, .ToggleLightweight)
         }
     }
@@ -670,124 +670,104 @@ priv fn draw_root_page(st: AppRootState, t: ui.Theme, tok: ui.tokens.Theme, mut 
     let warn_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.08)), border: .Some(t.accent.with_alpha(0.35)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(16.0) })
     let h2_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.text) })
 
     v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: main_st }) { mut v =>
         v.row("header", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             v.text("page_title", page_display_title(page), title_st)
             if avail {
-                ui.kit.badge(mut v, "avail_badge", "Available", .Ok, tok)
+                ui.kit.badge(mut v, "avail_badge", daili_i18n_v2.translate("zh", "common.available"), .Ok, tok)
             } else {
-                ui.kit.badge(mut v, "avail_badge", "Unavailable", .Warn, tok)
+                ui.kit.badge(mut v, "avail_badge", daili_i18n_v2.translate("zh", "common.unavailable"), .Warn, tok)
             }
             if st.shell.app_mode == .Lightweight {
-                ui.kit.badge(mut v, "mode_badge", "Lightweight", .Link, tok)
+                ui.kit.badge(mut v, "mode_badge", daili_i18n_v2.translate("zh", "common.lightweight"), .Link, tok)
             }
             v.space()
-            ui.kit.badge(mut v, "locale_badge", st.shell.locale.clone(), .Neutral, tok)
+            ui.kit.badge(mut v, "locale_badge", "中文", .Neutral, tok)
         }
 
         if !avail {
             v.col("unavailable_banner", ui.Box { w: .Fill, gap: 4.0, style: warn_st }) { mut v =>
-                v.text("unavail_title", "Backend IPC capability not ready", h2_st)
-                v.text("unavail_reason", "Reason: ${reason}. No synthetic rows are shown.", body_st)
+                v.text("unavail_title", "后端 IPC 能力尚未就绪", h2_st)
+                v.text("unavail_reason", "原因：${reason}。未显示模拟数据。", body_st)
             }
         }
 
         match page {
             .Home => {
-                v.col("home_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("home_hdr", "Proxy Overview", h2_st)
-                    v.text("home_meta", "Mode: ${st.home.mode} | Profile: ${st.home.active_profile_name} | Proxy: ${st.home.active_proxy_name}", mono_st)
-                    v.text("home_flags", "Core: ${st.home.core_running} | SysProxy: ${st.home.sysproxy_enabled} | TUN: ${st.home.tun_enabled}", mono_st)
+                v.scope("home_view", |move m| AppRootMsg.Home { msg: move m }, |mut cv| {
+                    draw_home_page(st.home.clone(), st.shell.caps.clone(), t, tok, mut cv)
+                })
+                v.col("home_panel", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
                     v.row("home_modes", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_rule", "Rule", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Home { msg: .SetModeRule })
-                        ui.kit.button(mut v, "btn_global", "Global", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Home { msg: .SetModeGlobal })
-                        ui.kit.button(mut v, "btn_direct", "Direct", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Home { msg: .SetModeDirect })
-                        ui.kit.button(mut v, "btn_core_sel", "Core Selector", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .CoreSelector })
-                        ui.kit.button(mut v, "btn_sys_tun", "SysProxy/TUN", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .SysProxyTun })
+                        ui.kit.button(mut v, "btn_core_sel", "内核选择", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .CoreSelector })
+                        ui.kit.button(mut v, "btn_sys_tun", "系统代理 / TUN", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .SysProxyTun })
                     }
                 }
             }
             .Proxies => {
-                v.col("proxies_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("proxies_hdr", "Proxies (${st.proxies.groups.len()} groups)", h2_st)
-                    v.text("proxies_meta", "Mode: ${st.proxies.mode} | Sort: ${proxy_sort_mode_label(st.proxies.sort_mode)} | Selected: ${st.proxies.selected_group}", mono_st)
+                v.scope("proxies_view", |move m| AppRootMsg.Proxies { msg: move m }, |mut cv| {
+                    draw_proxies_page(st.proxies.clone(), t, tok, mut cv)
+                })
+                v.col("proxies_panel", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
                     v.row("proxies_actions", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_sort_default", "Sort Default", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Proxies { msg: .SetSortMode { sort_mode: .Default } })
-                        ui.kit.button(mut v, "btn_sort_delay", "Sort Delay", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Proxies { msg: .SetSortMode { sort_mode: .DelayAsc } })
-                        ui.kit.button(mut v, "btn_hide_unavail", "Hide Unavail", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Proxies { msg: .ToggleHideUnavailable })
-                        ui.kit.button(mut v, "btn_qr", "QR Code", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .QrCode })
+                        ui.kit.button(mut v, "btn_qr", "节点二维码", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .QrCode })
                     }
                 }
             }
             .Profiles => {
-                v.col("profiles_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("profiles_hdr", "Profiles (${st.profiles.slice.items.len()} items)", h2_st)
-                    v.text("profiles_meta", "Active ID: ${st.profiles.slice.active_id} | Updating: ${st.profiles.slice.updating}", mono_st)
+                v.scope("profiles_view", |move m| AppRootMsg.Profiles { msg: move m }, |mut cv| {
+                    draw_profiles_page(st.profiles.clone(), mut cv)
+                })
+                v.col("profiles_panel", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
                     v.row("profiles_actions", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "act_edit", "Edit Profile", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .OpenCoreModal { kind: .ProfileEdit })
-                        ui.kit.button(mut v, "act_script", "Script/YAML", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .ScriptYamlEditor })
-                        ui.kit.button(mut v, "act_qr", "Share QR", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .QrCode })
-                        ui.kit.button(mut v, "act_del", "Delete Confirm", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .OpenAuxModal { kind: .ConfirmDanger })
+                        ui.kit.button(mut v, "act_edit", "编辑订阅", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .OpenCoreModal { kind: .ProfileEdit })
+                        ui.kit.button(mut v, "act_script", "脚本 / YAML", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .ScriptYamlEditor })
+                        ui.kit.button(mut v, "act_qr", "分享二维码", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenCoreModal { kind: .QrCode })
+                        ui.kit.button(mut v, "act_del", "删除确认", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .OpenAuxModal { kind: .ConfirmDanger })
                     }
                 }
             }
             .Connections => {
-                v.col("conn_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("conn_hdr", "Connections (${st.connections.items.len()} items)", h2_st)
-                    v.text("conn_meta", "Paused: ${st.connections.paused} | Show Closed: ${st.connections.show_closed}", mono_st)
+                v.scope("conn_view", |move m| AppRootMsg.Connections { msg: move m }, |mut cv| {
+                    draw_connections_page(st.connections.clone(), st.shell.caps.clone(), t, tok, mut cv)
+                })
+                v.col("conn_panel", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
                     v.row("conn_actions", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_conn_pause", "Pause/Resume", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Connections { msg: .SetPaused { paused: !st.connections.paused } })
-                        ui.kit.button(mut v, "btn_conn_detail", "Detail Modal", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .ConnectionDetail })
+                        ui.kit.button(mut v, "btn_conn_detail", "连接详情", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .ConnectionDetail })
                     }
                 }
             }
             .Rules => {
-                v.col("rules_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("rules_hdr", "Rules (${st.rules.items.len()} items)", h2_st)
-                    v.text("rules_meta", "Filter: ${rule_filter_label(st.rules.type_filter)} | Providers: ${st.rules.provider_count}", mono_st)
-                    v.row("rules_actions", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_rf_all", "All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Rules { msg: .SetTypeFilter { rule_type: "" } })
-                        ui.kit.button(mut v, "btn_rf_domain", "DOMAIN", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Rules { msg: .SetTypeFilter { rule_type: "DOMAIN-SUFFIX" } })
-                        ui.kit.button(mut v, "btn_rf_ip", "IP-CIDR", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Rules { msg: .SetTypeFilter { rule_type: "IP-CIDR" } })
-                    }
-                }
+                v.scope("rules_view", |move m| AppRootMsg.Rules { msg: move m }, |mut cv| {
+                    draw_rules_page(st.rules.clone(), st.shell.caps.clone(), t, tok, mut cv)
+                })
             }
             .Logs => {
-                v.col("logs_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("logs_hdr", "Logs (${st.logs.lines.len()} / ${st.logs.max_lines})", h2_st)
-                    v.text("logs_meta", "Filter: ${logs_filter_level_label(st.logs.level_filter)} | Paused: ${st.logs.paused}", mono_st)
-                    v.row("logs_actions", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_log_pause", "Pause/Resume", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .Logs { msg: .TogglePause })
-                        ui.kit.button(mut v, "btn_log_clear", "Clear", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, tok, .Logs { msg: .ClearLogs })
-                    }
-                }
+                v.scope("logs_view", |move m| AppRootMsg.Logs { msg: move m }, |mut cv| {
+                    draw_logs_page(st.logs.clone(), t, tok, mut cv)
+                })
             }
             .Tests => {
-                v.col("tests_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("tests_hdr", "Unlock Tests (${st.tests.items.len()} targets)", h2_st)
-                    v.text("tests_meta", "Custom URL: ${st.tests.custom_url}", mono_st)
-                    v.row("tests_actions", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_test_all", "Run All", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .Tests { msg: .RunAll })
-                        ui.kit.button(mut v, "btn_test_reset", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .Tests { msg: .ResetAll })
-                    }
-                }
+                v.scope("tests_view", |move m| AppRootMsg.Tests { msg: move m }, |mut cv| {
+                    draw_tests_page(st.tests.clone(), st.shell.caps.clone(), t, tok, mut cv)
+                })
             }
             .Settings => {
-                v.col("settings_panel", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                    v.text("settings_hdr", "Settings", h2_st)
-                    v.text("settings_meta", "Mixed Port: ${st.settings.mixed_port} | IPC Port: ${st.settings.ipc_port} | Log: ${st.settings.log_level}", mono_st)
+                v.scope("settings_view", |move m| AppRootMsg.Settings { msg: move m }, |mut cv| {
+                    draw_settings_page(st.settings.clone(), t, tok, mut cv)
+                })
+                v.col("settings_panel", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
                     v.row("settings_actions_1", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_dns", "DNS Config", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .DnsConfig })
-                        ui.kit.button(mut v, "btn_ports", "Ports", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .NetworkPorts })
-                        ui.kit.button(mut v, "btn_webdav", "WebDAV", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .WebdavBackup })
-                        ui.kit.button(mut v, "btn_backup", "Local Backup", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .LocalBackup })
+                        ui.kit.button(mut v, "btn_dns", "DNS 配置", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .DnsConfig })
+                        ui.kit.button(mut v, "btn_ports", "网络与端口", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenCoreModal { kind: .NetworkPorts })
+                        ui.kit.button(mut v, "btn_webdav", "WebDAV 备份", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .WebdavBackup })
+                        ui.kit.button(mut v, "btn_backup", "本地备份", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .LocalBackup })
                     }
                     v.row("settings_actions_2", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "act_hotkey", "Hotkey Recorder", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .OpenAuxModal { kind: .HotkeyRecorder })
-                        ui.kit.button(mut v, "btn_theme_misc", "Theme & Layout", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenAuxModal { kind: .ThemeLayoutMisc })
-                        ui.kit.button(mut v, "btn_about", "About", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .AboutDiagnostics })
+                        ui.kit.button(mut v, "act_hotkey", "全局快捷键", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .OpenAuxModal { kind: .HotkeyRecorder })
+                        ui.kit.button(mut v, "btn_theme_misc", "主题与杂项", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tok, .OpenAuxModal { kind: .ThemeLayoutMisc })
+                        ui.kit.button(mut v, "btn_about", "关于与诊断", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .OpenAuxModal { kind: .AboutDiagnostics })
                     }
                 }
             }
@@ -817,29 +797,44 @@ priv fn draw_root_modal_overlay(st: AppRootState, t: ui.Theme, tok: ui.tokens.Th
         pad: ui.Insets.all(20.0)
     })
     let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
-    let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
 
     v.col("modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
-        v.col("modal_card", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: dialog_st }) { mut v =>
+        v.col("modal_card", ui.Box { w: .Hug, h: .Hug, gap: 12.0, style: dialog_st }) { mut v =>
             match core_opt {
                 .Some(ck) => {
                     v.text("modal_title", core_modal_title(ck), title_st)
-                    v.text("modal_desc", "Core modal active — ESC or Close to dismiss.", body_st)
+                    v.scope("core_modal_body", |move m| AppRootMsg.CoreModal { msg: move m }, |mut cv| {
+                        match ck {
+                            .ProfileEdit => draw_profile_edit_modal(st.core_modals.profile_edit.clone(), t, tok, mut cv)
+                            .ScriptYamlEditor => draw_script_yaml_editor_modal(st.core_modals.script_yaml.clone(), t, tok, mut cv)
+                            .QrCode => draw_qr_code_modal(st.core_modals.qr_code.clone(), t, tok, mut cv)
+                            .CoreSelector => draw_core_selector_modal(st.core_modals.core_selector.clone(), t, tok, mut cv)
+                            .SysProxyTun => draw_sys_proxy_tun_modal(st.core_modals.sys_proxy_tun.clone(), t, tok, mut cv)
+                            .DnsConfig => draw_dns_config_modal(st.core_modals.dns_config.clone(), t, tok, mut cv)
+                            .NetworkPorts => draw_network_ports_modal(st.core_modals.network_ports.clone(), t, tok, mut cv)
+                        }
+                    })
                     v.row("modal_footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "modal_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseCoreModal)
+                        ui.kit.button(mut v, "modal_close", "关闭", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseCoreModal)
                     }
                 }
                 .None => {
                     v.text("modal_title", aux_modal_title(aux_kind), title_st)
-                    let hint = if aux_kind == .HotkeyRecorder && st.aux_modals.hotkey.listening {
-                        "Listening for shortcut... Press ESC to stop listening."
-                    } else {
-                        "Auxiliary modal active — ESC or Close to dismiss."
-                    }
-                    v.text("modal_desc", hint, body_st)
+                    v.scope("aux_modal_body", |move m| AppRootMsg.AuxModal { msg: move m }, |mut cv| {
+                        match aux_kind {
+                            .None => {}
+                            .WebdavBackup => draw_webdav_backup_modal(st.aux_modals.webdav.clone(), t, tok, mut cv)
+                            .LocalBackup => draw_local_backup_modal(st.aux_modals.local_backup.clone(), t, tok, mut cv)
+                            .HotkeyRecorder => draw_hotkey_recorder_modal(st.aux_modals.hotkey.clone(), t, tok, mut cv)
+                            .ThemeLayoutMisc => draw_theme_layout_misc_modal(st.aux_modals.theme_layout.clone(), t, tok, mut cv)
+                            .ConnectionDetail => draw_connection_detail_modal(st.aux_modals.conn_detail.clone(), t, tok, mut cv)
+                            .AboutDiagnostics => draw_about_diagnostics_modal(st.aux_modals.about_diag.clone(), t, tok, mut cv)
+                            .ConfirmDanger => draw_confirm_danger_modal(st.aux_modals.confirm_danger.clone(), t, tok, mut cv)
+                        }
+                    })
                     v.row("modal_footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
                         ui.kit.button(mut v, "modal_esc", "ESC", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tok, .PressEscape)
-                        ui.kit.button(mut v, "modal_close", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseAuxModal)
+                        ui.kit.button(mut v, "modal_close", "关闭", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tok, .CloseAuxModal)
                     }
                 }
             }

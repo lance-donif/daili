@@ -1,9 +1,6 @@
 namespace daili_i18n_v2
 
-// Formal bounded model-checking proofs and property-based tests using official Blood `pkg/verify`.
-// Exhaustively explores locale selection/fallback resolution via `verify.spec.explore`
-// and verifies algebraic invariants over `resolve_supported_language`, `current_language`,
-// `locale_alias`, `format_template`, and `translate`.
+// Formal bounded model-checking proofs and property-based tests for zh-only i18n-v2.
 
 @derive(Copy, Eq, Show)
 pub enum I18nModelAct {
@@ -11,7 +8,6 @@ pub enum I18nModelAct {
     SelectZh
     SelectZhHantHk
     SelectJaJp
-    SelectTrWhitespace
     SelectUnsupported
     SelectEmpty
     ToggleKeyKind
@@ -36,8 +32,6 @@ fn input_id_to_tag(id: u64) -> str {
     } else if id == 3u64 {
         "ja_JP"
     } else if id == 4u64 {
-        "  tr_TR  "
-    } else if id == 5u64 {
         "fr-FR"
     } else {
         ""
@@ -45,24 +39,7 @@ fn input_id_to_tag(id: u64) -> str {
 }
 
 fn lang_to_id(lang: str) -> u64 {
-    match lang {
-        "ar" => 0u64
-        "de" => 1u64
-        "en" => 2u64
-        "es" => 3u64
-        "fa" => 4u64
-        "id" => 5u64
-        "jp" => 6u64
-        "ko" => 7u64
-        "pt" => 8u64
-        "ru" => 9u64
-        "tr" => 10u64
-        "tt" => 11u64
-        "vi" => 12u64
-        "zh" => 13u64
-        "zhtw" => 14u64
-        _ => 99u64
-    }
+    if lang == "zh" { 0u64 } else { 99u64 }
 }
 
 fn key_kind_to_str(kind: u64) -> str {
@@ -106,7 +83,6 @@ impl verify.Model<I18nModelState, I18nModelAct> for I18nResolutionModel {
         out.push(I18nModelAct.SelectZh)
         out.push(I18nModelAct.SelectZhHantHk)
         out.push(I18nModelAct.SelectJaJp)
-        out.push(I18nModelAct.SelectTrWhitespace)
         out.push(I18nModelAct.SelectUnsupported)
         out.push(I18nModelAct.SelectEmpty)
         out.push(I18nModelAct.ToggleKeyKind)
@@ -118,9 +94,8 @@ impl verify.Model<I18nModelState, I18nModelAct> for I18nResolutionModel {
             I18nModelAct.SelectZh => Option.Some(compute_state(1u64, s.key_kind)),
             I18nModelAct.SelectZhHantHk => Option.Some(compute_state(2u64, s.key_kind)),
             I18nModelAct.SelectJaJp => Option.Some(compute_state(3u64, s.key_kind)),
-            I18nModelAct.SelectTrWhitespace => Option.Some(compute_state(4u64, s.key_kind)),
-            I18nModelAct.SelectUnsupported => Option.Some(compute_state(5u64, s.key_kind)),
-            I18nModelAct.SelectEmpty => Option.Some(compute_state(6u64, s.key_kind)),
+            I18nModelAct.SelectUnsupported => Option.Some(compute_state(4u64, s.key_kind)),
+            I18nModelAct.SelectEmpty => Option.Some(compute_state(5u64, s.key_kind)),
             I18nModelAct.ToggleKeyKind => {
                 let next_kind = if s.key_kind == 0u64 { 1u64 } else { 0u64 }
                 Option.Some(compute_state(s.input_tag_id, next_kind))
@@ -129,29 +104,13 @@ impl verify.Model<I18nModelState, I18nModelAct> for I18nResolutionModel {
     }
 
     fn check(_m: Self, s: I18nModelState, mut broken: Vec<verify.FailureId>) {
-        if s.resolved_lang_id >= 15u64 {
-            broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("unsupported_resolved_locale")))
+        if s.resolved_lang_id != 0u64 {
+            broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("resolved_not_zh")))
         }
         let raw = input_id_to_tag(s.input_tag_id)
-        let resolved_opt = resolve_supported_language(raw.clone())
         let lang = current_language(raw.clone())
-        if s.used_fallback_locale && lang != "zh" {
+        if lang != "zh" {
             broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("fallback_not_zh")))
-        }
-        if current_language(lang.clone()) != lang {
-            broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("current_language_not_idempotent")))
-        }
-        match resolved_opt {
-            Option.Some(r) => {
-                if lang != r {
-                    broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("resolved_mismatch")))
-                }
-            }
-            Option.None => {
-                if !s.used_fallback_locale {
-                    broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("missing_fallback_flag")))
-                }
-            }
         }
         let key = key_kind_to_str(s.key_kind)
         let translated = translate(raw, key.clone())
@@ -160,18 +119,6 @@ impl verify.Model<I18nModelState, I18nModelAct> for I18nResolutionModel {
         }
         if s.key_kind == 0u64 && translated.len() == 0u64 {
             broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("known_key_empty")))
-        }
-        if s.key_kind == 0u64 {
-            let expected = match translate_locale(lang, key.clone()) {
-                Option.Some(v) => v.clone()
-                Option.None => match translate_locale("zh", key.clone()) {
-                    Option.Some(zv) => zv.clone()
-                    Option.None => key.clone()
-                }
-            }
-            if translated != expected {
-                broken.push(verify.FailureId.invariant("i18n", verify.FailureKind.Custom("translate_fallback_mismatch")))
-            }
         }
     }
 }
@@ -183,7 +130,6 @@ impl verify.Named<I18nModelAct> for I18nResolutionModel {
             I18nModelAct.SelectZh => "SelectZh"
             I18nModelAct.SelectZhHantHk => "SelectZhHantHk"
             I18nModelAct.SelectJaJp => "SelectJaJp"
-            I18nModelAct.SelectTrWhitespace => "SelectTrWhitespace"
             I18nModelAct.SelectUnsupported => "SelectUnsupported"
             I18nModelAct.SelectEmpty => "SelectEmpty"
             I18nModelAct.ToggleKeyKind => "ToggleKeyKind"
@@ -191,97 +137,25 @@ impl verify.Named<I18nModelAct> for I18nResolutionModel {
     }
 }
 
-priv fn list_contains_str(xs: Vec<str>, target: str) -> bool {
-    xs.len() > 0u64 && match target {
-        "ar" | "de" | "en" | "es" | "fa" | "id" | "jp" | "ko" | "pt" | "ru" | "tr" | "tt" | "vi" | "zh" | "zhtw" => true
-        _ => false
-    }
-}
-
-priv fn alias_sample_tag(idx: u64) -> str {
-    if idx == 0u64 { "ja" }
-    else if idx == 1u64 { "ja-jp" }
-    else if idx == 2u64 { "jp" }
-    else if idx == 3u64 { "zh" }
-    else if idx == 4u64 { "zh-cn" }
-    else if idx == 5u64 { "zh-hans" }
-    else if idx == 6u64 { "zh-sg" }
-    else if idx == 7u64 { "zh-my" }
-    else if idx == 8u64 { "zh-chs" }
-    else if idx == 9u64 { "zh-tw" }
-    else if idx == 10u64 { "zh-hk" }
-    else if idx == 11u64 { "zh-hant" }
-    else if idx == 12u64 { "zh-mo" }
-    else if idx == 13u64 { "zh-cht" }
-    else if idx == 14u64 { "fr" }
-    else { "xx-yy" }
-}
-
-test "verify: I18nResolutionModel exhaustively proves locale fallback invariants" {
+test "verify: I18nResolutionModel exhaustively proves zh-only resolution invariants" {
     let sp = verify.spec<I18nResolutionModel, I18nModelState, I18nModelAct>(I18nResolutionModel {})
-    let explored = sp.explore(.{ name: "i18n_v2_resolution_safety" })
+    let explored = sp.explore(.{ name: "i18n_v2_zh_only_safety" })
     assert explored.is_exhausted() && explored.states_len() > 0u64 && explored.generated_edges() > 0u64
-}
-
-test "verify: resolve_supported_language and current_language are idempotent supported fixed points" {
-    verify.property(seed: 2026, trials: 200) { mut t =>
-        let locales = supported_locales()
-        let base_idx = t.draw<u64>() % 15u64
-        let suffix_idx = t.draw<u64>() % 5u64
-        let base = locales[base_idx].clone()
-        let suffix = if suffix_idx == 0u64 {
-            ""
-        } else if suffix_idx == 1u64 {
-            "_US"
-        } else if suffix_idx == 2u64 {
-            "-Extra-Subtag"
-        } else if suffix_idx == 3u64 {
-            "  "
-        } else {
-            "-sub-tag"
-        }
-        let raw = "${base}${suffix}"
-        let resolved_ok = match resolve_supported_language(raw.clone()) {
-            Option.Some(resolved) => {
-                let in_supported = list_contains_str(locales.clone(), resolved.clone())
-                let idempotent = resolve_supported_language(resolved.clone()) == Option.Some(resolved.clone())
-                in_supported && idempotent
-            }
-            Option.None => false
-        }
-        let cur = current_language(raw)
-        let cur_ok = list_contains_str(locales, cur.clone()) && current_language(cur.clone()) == cur
-        resolved_ok && cur_ok
-    }
-}
-
-test "verify: locale_alias maps consistently with resolve_supported_language and current_language" {
-    verify.property(seed: 4049, trials: 200) { mut t =>
-        let tag = alias_sample_tag(t.draw<u64>() % 16u64)
-        match locale_alias(tag.clone()) {
-            Option.Some(mapped) => {
-                let res_ok = resolve_supported_language(mapped.clone()) == Option.Some(mapped.clone())
-                let cur_ok = current_language(tag) == mapped
-                res_ok && cur_ok
-            }
-            Option.None => current_language(tag) == "zh"
-        }
-    }
 }
 
 test "verify: format_template substitutes matching placeholders and preserves unrelated text" {
     verify.property(seed: 7777, trials: 100) { mut t =>
         let mode_idx = t.draw<u64>() % 3u64
         let val = if mode_idx == 0u64 {
-            "Rule"
+            "规则"
         } else if mode_idx == 1u64 {
-            "Global"
+            "全局"
         } else {
-            "Direct"
+            "直连"
         }
-        let replaced = format_template("Switched to {mode}.", "mode", val.clone()) == "Switched to ${val}."
+        let replaced = format_template("已切换至 {mode}。", "mode", val.clone()) == "已切换至 ${val}。"
         let repeated = format_template("{a}-{a}", "a", val.clone()) == "${val}-${val}"
-        let missing_key = format_template("Switched to {mode}.", "other", val) == "Switched to {mode}."
+        let missing_key = format_template("已切换至 {mode}。", "other", val) == "已切换至 {mode}。"
         replaced && repeated && missing_key
     }
 }

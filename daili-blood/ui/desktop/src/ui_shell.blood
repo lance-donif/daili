@@ -160,6 +160,18 @@ pub fn default_ui_capabilities() -> UiCapabilities {
     }
 }
 
+pub fn connected_ui_capabilities() -> UiCapabilities {
+    UiCapabilities {
+        windows_shell_available: std.os.target() is .Windows,
+        core_lifecycle_ipc_ready: true,
+        proxy_delay_ipc_ready: true,
+        proxy_chain_ipc_ready: true,
+        connections_ipc_ready: true,
+        rules_ipc_ready: true,
+        traffic_ipc_ready: true,
+    }
+}
+
 pub fn page_is_available(caps: UiCapabilities, page: DesktopPage) -> bool {
     match page {
         .Home => true

@@ -1,0 +1,2489 @@
+namespace bloodjs
+
+// Object model: prototype chains, accessors, class linking, own-key enumeration, and iteration.
+//
+// An accessor `get x() {}` / `set x(v) {}` is stored as an ordinary slot named ACC_GET + "x" / ACC_SET + "x".
+// Lookups only pay for accessors once a script has used one (`Vm.accessors`).
+
+pub const OBJ_PLAIN: u8 = 0u8
+pub const OBJ_ERROR: u8 = 1u8        // created by an Error constructor (or a subclass)
+pub const OBJ_DATE: u8 = 2u8         // Date instance, time value in `__date_ms`
+pub const OBJ_CLASS_PROTO: u8 = 3u8  // `C.prototype` of a class
+pub const OBJ_FN_PROTO: u8 = 4u8     // default `F.prototype`: only `constructor` is non-enumerable
+pub const OBJ_BUILTIN_PROTO: u8 = 5u8 // `Array.prototype` and friends: reading a method name yields that method
+pub const OBJ_NULL_PROTO: u8 = 6u8   // Object.create(null): inherits nothing
+pub const OBJ_LIB_PROTO: u8 = 7u8    // one of `Vm.lib_protos`: scripts may add methods to it
+pub const OBJ_ITER: u8 = 8u8         // iterator over a built-in value (iteration.blood)
+pub const OBJ_ITER_REC: u8 = 9u8     // what a loop or pattern iterates with; no script sees one
+pub const OBJ_GEN: u8 = 10u8         // generator (generators.blood)
+pub const OBJ_ASYNC_GEN: u8 = 11u8
+pub const OBJ_ITER_WRAP: u8 = 12u8   // what `Iterator.from` made of an iterator (iterator_helpers.blood)
+pub const OBJ_WRAPPER: u8 = 13u8     // `new String(x)` and the like (wrappers.blood)
+pub const OBJ_PROXY: u8 = 14u8       // ES Proxy exotic object (proxy.blood)
+pub const OBJ_WEAK_REF: u8 = 15u8    // WeakRef instance (weakref.blood)
+pub const OBJ_FIN_REG: u8 = 16u8     // FinalizationRegistry instance (weakref.blood)
+pub const OBJ_ARGUMENTS: u8 = 17u8   // ES arguments object (iteration.blood)
+pub const OBJ_MODULE_NS: u8 = 18u8   // ES Module Namespace exotic object (esm.blood)
+pub const OBJ_KIND_MAX: u8 = 18u8
+
+// Internal slot names start with \x01, which source identifiers cannot.
+pub const ACC_GET: str = "\x01_get_"
+pub const ACC_SET: str = "\x01_set_"
+pub const ACC_LEN: u64 = 6u64
+/// Prefix of `#name` slots, followed by an id for the class that declares the name, `#name`, and the PRIVATE_* marks.
+/// See privates.blood.
+pub const KEY_PRIVATE: str = "\x01_prv_"
+pub const PRIVATE_STATIC: str = " s"
+pub const PRIVATE_METHOD: str = " m"
+pub const KEY_DATE: str = "\x01date"
+pub const KEY_FIELDS: str = "\x01fields"
+pub const KEY_BYTES: str = "\x01bytes"  // the typed array behind an ArrayBuffer, or the ArrayBuffer behind a DataView
+pub const KEY_DETACHED: str = "\x01detached" // present on a detached ArrayBuffer
+pub const KEY_SHARED: str = "\x01shared"     // present on a SharedArrayBuffer
+pub const KEY_MAX_BYTES: str = "\x01ab_max"  // present on a resizable ArrayBuffer (maxByteLength)
+pub const KEY_BUILTIN: str = "\x01builtin"    // first key of a built-in prototype, so that no other object has its shape: chain_cache.blood does not know its methods
+pub const KEY_HIDDEN_END: str = "\x01hidden"  // keys before this one are non-enumerable (class members, `message` of an error, the members of `Math` and `JSON`)
+pub const KEY_NAME: str = "\x01name"      // name a function took from a computed key, or from `bind`
+pub const KEY_LENGTH: str = "\x01length"  // `length` of a bound function
+pub const KEY_PARENT: str = "\x01parent"  // function that a function inherits from: see `set_parent_fn`
+pub const KEY_BOUND: str = "\x01bound"    // bound function: array of the target and the leading arguments
+
+/// Lookups give up after this many links, so no chain (or crafted snapshot) can loop forever.
+pub const MAX_PROTO_DEPTH: u64 = 1000u64
+
+// Indices into Vm.err_protos
+pub const ERR_ERROR: u64 = 0u64
+pub const ERR_TYPE: u64 = 1u64
+pub const ERR_RANGE: u64 = 2u64
+pub const ERR_SYNTAX: u64 = 3u64
+pub const ERR_REFERENCE: u64 = 4u64
+pub const ERR_URI: u64 = 5u64
+pub const ERR_EVAL: u64 = 6u64
+pub const ERR_AGGREGATE: u64 = 7u64
+pub const ERR_COUNT: u64 = 8u64
+pub const ERR_NAMES: [str; 8] = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"]
+
+pub const PROP_NONE: u8 = 0u8
+pub const PROP_DATA: u8 = 1u8
+pub const PROP_ACCESSOR: u8 = 2u8
+pub const PROP_HALF_ACCESSOR: u8 = 3u8  // only the other half exists (getter without setter, or the reverse)
+pub const PROP_CHAR: u8 = 4u8       // read-only character number `slot` of a string wrapper: see `text_char`
+pub const PROP_PROXY: u8 = 5u8      // ES Proxy encountered directly or on the prototype chain
+
+pub const GET_VAL: u8 = 0u8         // plain property value
+pub const GET_CALL: u8 = 1u8        // getter function to call with `this = receiver`
+pub const GET_PROXY: u8 = 2u8       // proxy object whose `[[Get]]` must run with `receiver`
+
+pub const SET_DONE: u8 = 0u8        // write completed
+pub const SET_CALL: u8 = 1u8        // setter function to call with `(this = receiver, val)`
+pub const SET_PROXY: u8 = 2u8       // proxy object whose `[[Set]]` must run with `(val, receiver)`
+
+/// Result of a prototype-chain lookup: the nearest object holding the property.
+@derive(Copy, Eq)
+pub struct PropHit {
+    pub kind: u8
+    pub val: u64
+    pub oid: u32
+    pub slot: u32
+    pub links: u32   // prototype links followed
+}
+
+priv const NO_PROP: PropHit = PropHit { kind: 0u8, val: VAL_UNDEFINED, oid: 0u32, slot: 0u32, links: 0u32 }
+
+priv fn is_accessor_name(s: str) -> bool { is_marked(s) && (s.starts_with(ACC_GET) || s.starts_with(ACC_SET)) }
+
+priv fn pack_acc(g: u32, s: u32) -> u64 { (g.to_u64() << 32u64) | s.to_u64() }
+
+priv fn unpack_acc(v: u64) -> (u32, u32) { ((v >> 32u64).to_u32(), (v & 0xFFFF_FFFFu64).to_u32()) }
+
+priv fn get_acc_pair(vm: Vm, key_id: u32) -> (u32, u32) {
+    if vm.accessors.get_cloned(key_id) is .Some(p) { unpack_acc(p) } else { (NO_PID, NO_PID) }
+}
+
+/// Record that slot name `slot` (with id `id`) is one half of an accessor.
+priv fn note_accessor(mut vm: Vm, slot: str, id: u32) {
+    let name_id: u32 = intern_name(mut vm, slot[ACC_LEN..slot.len()].clone())
+    let (g, s) = get_acc_pair(vm, name_id)
+    if slot.starts_with(ACC_GET) { g = id } else { s = id }
+    vm.accessors.insert(name_id, pack_acc(g, s))
+}
+
+priv fn slot_of(vm: Vm, oi: u64, key_id: u32) -> Option<u32> {
+    let sid: u32 = vm.objects[oi].shape_id
+    if sid.to_u64() >= vm.shapes.len() { return .None }
+    let .Some(sl) = vm.shape_find_slot(sid, key_id) else { return .None }
+    if sl.to_u64() < vm.objects[oi].slots.len() { .Some(sl) } else { .None }
+}
+
+/// Find `key_id` on object `oid` or its prototypes. `set` selects which accessor half to report.
+pub fn Vm.prop_find(vm: Vm, oid: u32, key_id: u32, set: bool) -> PropHit {
+    let want: u32 = NO_PID
+    let other: u32 = NO_PID
+    if vm.accessors.len() > 0u64 && vm.accessors.get_cloned(key_id) is .Some(p) {
+        let (g, s) = unpack_acc(p)
+        want = if set { s } else { g }
+        other = if set { g } else { s }
+    }
+    let cur: u32 = oid
+    for links in 0u32..MAX_PROTO_DEPTH.to_u32() {
+        let oi: u64 = cur.to_u64()
+        if oi >= vm.objects.len() || !vm.objects[oi].alive { return NO_PROP }
+        if vm.objects[oi].kind == OBJ_PROXY {
+            return PropHit { kind: PROP_PROXY, val: val_obj(cur), oid: cur, slot: 0u32, links }
+        }
+        if slot_of(vm, oi, key_id) is .Some(sl) {
+            return PropHit { kind: PROP_DATA, val: vm.objects[oi].slots[sl.to_u64()], oid: cur, slot: sl, links }
+        }
+        let wanted: Option<u32> = if want == NO_PID { .None } else { slot_of(vm, oi, want) }
+        if wanted is .Some(sl) {
+            return PropHit { kind: PROP_ACCESSOR, val: vm.objects[oi].slots[sl.to_u64()], oid: cur, slot: sl, links }
+        }
+        let half: Option<u32> = if other == NO_PID { .None } else { slot_of(vm, oi, other) }
+        if half is .Some(sl) {
+            return PropHit { kind: PROP_HALF_ACCESSOR, val: VAL_UNDEFINED, oid: cur, slot: sl, links }
+        }
+        if vm.objects[oi].kind == OBJ_WRAPPER { if text_hit(vm, cur, key_id, links) is .Some(h) { return h } }
+        cur = vm.objects[oi].proto
+        if cur == NO_PID { return PropHit { links, ..NO_PROP } }
+    }
+    PropHit { links: MAX_PROTO_DEPTH.to_u32(), ..NO_PROP }
+}
+
+/// `prop_find`, charged to the step limit when it follows many links or `oid` has many keys.
+priv fn find_prop(mut vm: Vm, oid: u32, key_id: u32, set: bool) -> PropHit fails { JsError } {
+    let h: PropHit = vm.prop_find(oid, key_id, set)
+    charge_links(mut vm, h.links.to_u64())?
+    charge_scan(mut vm, oid)?
+    h
+}
+
+/// Charge steps for looking for a property among those of object `oid`, when it has many and that scans them all.
+priv fn charge_scan(mut vm: Vm, oid: u32) fails { JsError } {
+    if oid.to_u64() >= vm.objects.len() || !vm.objects[oid.to_u64()].alive { return }
+    let shape: u64 = vm.objects[oid.to_u64()].shape_id.to_u64()
+    let n: u64 = vm.shapes[shape].keys.len()
+    if n > 256u64 && vm.shapes[shape].line[0u64] == NO_PID { charge_steps(mut vm, n / 128u64)? }
+}
+
+/// Data property `key_id` of object `oid`, own or inherited. Does not run getters.
+pub fn Vm.obj_get_chain(vm: Vm, oid: u32, key_id: u32) -> u64 {
+    let h: PropHit = vm.prop_find(oid, key_id, false)
+    if h.kind != PROP_DATA { return VAL_UNDEFINED }
+    if vm.objects[h.oid.to_u64()].kind == OBJ_MODULE_NS && is_cell(h.val) {
+        let ci: u64 = as_id(h.val).to_u64()
+        if ci < vm.cells.len() && vm.cell_alive[ci] && vm.cells[ci] != VAL_TDZ { return vm.cells[ci] }
+        return VAL_UNDEFINED
+    }
+    h.val
+}
+
+/// Object with the named properties of `v`, or NO_PID. Arrays and functions written in JS name theirs themselves;
+/// what other kinds of values have is in `Vm.side_props`.
+priv fn own_props(vm: Vm, v: u64) -> u32 {
+    if is_obj(v) { as_id(v) }
+        else if is_arr(v) { vm.arrays[as_id(v).to_u64()].props_oid }
+        else if is_fn(v) && !is_native_fn(v) { vm.closures[as_id(v).to_u64()].props_oid }
+        else if (is_fn(v) || any_side_props(vm)) && vm.side_props.get_cloned(v) is .Some(oid) { oid.to_u32() }
+        else { NO_PID }
+}
+
+/// Has anything but native functions an entry in `Vm.side_props`?
+@inline(always)
+pub fn any_side_props(vm: Vm) -> bool { vm.side_props.len() > vm.native_props.len() }
+
+/// Has `v`, whose elements and methods the interpreter loop knows, one?
+@inline(always)
+priv fn has_side_props(vm: Vm, v: u64) -> bool { any_side_props(vm) && vm.side_props.contains(v) }
+
+/// The same as `own_props`, made on first use.
+priv fn make_props(mut vm: Vm, v: u64) -> u32 fails { JsError } {
+    let id: u64 = as_id(v).to_u64()
+    if !is_object_value(v) { fail vm_throw_type_err(mut vm, "Cannot create a property on ${vm.brief(v)}") }
+    if is_fn(v) && !is_native_fn(v) && (id >= vm.closures.len() || !vm.closures[id].alive) { fail js_type_err("invalid closure handle") }
+    let have: u32 = own_props(vm, v)
+    if have != NO_PID { return have }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    // With its entry in a table
+    let cost: u64 = if is_arr(v) || (is_fn(v) && !is_native_fn(v)) { 64u64 } else { 128u64 }
+    vm.charge_mem(cost)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, cost)
+    if is_arr(v) {
+        vm.arrays[id].props_oid = oid
+        gc_redo_arr(mut vm, id)
+    } else if is_fn(v) && !is_native_fn(v) {
+        vm.closures[id].props_oid = oid
+        gc_redo_closure(mut vm, id)
+    } else {
+        vm.side_props.insert(v, oid.to_u64())
+        // Machine code has to look again at whose `length` it is
+        if is_ta_view(v) && vm.ta_views[id].seen { vm.ta_moves += 1u64 }
+        if is_native_fn(v) && as_id(v) < NAT_PROMISE_RES_BASE { vm.native_props.push(oid) }
+        // `v` may be old, and now leads to a young object
+        if gc_key_used(vm, v) { vm.gc_dirty.push(val_obj(oid)) }
+    }
+    oid
+}
+
+/// What `v` has under `key_id` in an object of its own properties that is not `v` itself.
+@inline(always)
+priv fn side_prop(vm: Vm, v: u64, key_id: u32) -> PropHit {
+    let oid: u32 = if is_arr(v) { vm.arrays[as_id(v).to_u64()].props_oid } else if is_fn(v) || any_side_props(vm) { own_props(vm, v) } else { NO_PID }
+    if oid == NO_PID { NO_PROP } else { vm.prop_find(oid, key_id, false) }
+}
+
+/// Value of `F.prototype`, creating the default on first use: `{ constructor: F }`, or for a generator function
+/// (`gen`) an empty object that its generators inherit from.
+priv fn closure_prototype(mut vm: Vm, cid: u32, gen: u8) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_closure(cid))
+    defer vm.temp_roots.truncate(mark)
+    let poid: u32 = make_props(mut vm, val_closure(cid))?
+    if slot_of(vm, poid.to_u64(), vm.wk.prototype) is .Some(sl) {
+        return vm.objects[poid.to_u64()].slots[sl.to_u64()]
+    }
+    vm.charge_mem(64u64)?
+    let pr: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.temp_roots.push(val_obj(pr))
+    if gen == GEN_NONE {
+        vm.objects[pr.to_u64()].kind = OBJ_FN_PROTO
+        vm.obj_set_by_id_checked(pr, vm.wk.constructor, val_closure(cid))?
+    } else {
+        let ip: u32 = iter_proto(mut vm, if gen == GEN_ASYNC { IP_ASYNC_GEN } else { IP_GEN })?
+        vm.objects[pr.to_u64()].proto = ip
+        if ip != NO_PID { vm.objects[ip.to_u64()].is_proto = true }
+        gc_redo_obj(mut vm, pr.to_u64())
+    }
+    vm.obj_set_by_id_checked(poid, vm.wk.prototype, val_obj(pr))?
+    val_obj(pr)
+}
+
+/// Own internal slot `key` of function `f`.
+priv fn hidden_prop(vm: Vm, f: u64, key: str) -> Option<u64> {
+    let oid: u32 = vm.closures[as_id(f).to_u64()].props_oid
+    if oid == NO_PID { return .None }
+    let .Some(kid) = vm.str_intern.get_cloned(key) else { return .None }
+    let .Some(sl) = slot_of(vm, oid.to_u64(), kid) else { return .None }
+    .Some(vm.objects[oid.to_u64()].slots[sl.to_u64()])
+}
+
+/// Can `new` call functions of prototype `pid`? Arrows, methods and async functions are refused; the
+/// compiler marks the first two in their last instruction.
+@inline(always)
+priv fn is_constructor_proto(protos: [RuntimeProto], pid: u64) -> bool {
+    if pid >= protos.len() || protos[pid].is_async { return false }
+    let n: u64 = protos[pid].code.len()
+    n == 0u64 || dec_op(protos[pid].code[n - 1u64]) != OP_RET_UNDEF || dec_a(protos[pid].code[n - 1u64]) == 0u64
+}
+
+/// False for closures that `new` refuses. Built-ins and other values are checked where they are used.
+priv fn is_constructor_fn(vm: Vm, protos: [RuntimeProto], v: u64) -> bool {
+    if is_proxy_val(vm, v) { return is_proxy_constructable(vm, v) }
+    !is_fn(v) || is_native_fn(v) || is_constructor_proto(protos, vm.closures[as_id(v).to_u64()].proto_id.to_u64())
+}
+
+/// Do functions like `v` have a `prototype`? Generators do, although `new` refuses them.
+priv fn has_prototype(vm: Vm, protos: [RuntimeProto], v: u64) -> bool { (is_constructor_fn(vm, protos, v) && v != vm.fn_objs.fn_proto) || gen_of(vm, protos, v) != GEN_NONE }
+
+/// Which kind of generator function `v` is, if it is one.
+priv fn gen_of(vm: Vm, protos: [RuntimeProto], v: u64) -> u8 {
+    if !is_fn(v) || is_native_fn(v) { return GEN_NONE }
+    let pid: u64 = vm.closures[as_id(v).to_u64()].proto_id.to_u64()
+    if pid < protos.len() { protos[pid].gen } else { GEN_NONE }
+}
+
+/// Follow bound functions to the function they call. The leading arguments of each are put in front of `args`.
+priv fn unwrap_bound(mut vm: Vm, f: u64, mut args: Vec<u64>) -> u64 fails { JsError } {
+    let cur: u64 = f
+    while is_fn(cur) && !is_native_fn(cur) && hidden_prop(vm, cur, KEY_BOUND) is .Some(b) && is_arr(b) {
+        let list: Vec<u64> = vm.arrays[as_id(b).to_u64()].elems.clone()
+        if list.is_empty() { break }
+        charge_steps(mut vm, list.len() + args.len())?
+        let all: Vec<u64> = list.slice(1u64, list.len())
+        for a in args { all.push(a) }
+        args = move all
+        cur = list[0]
+    }
+    cur
+}
+
+/// Mark the properties object `oid` has now as non-enumerable. Properties added later are enumerable.
+priv fn hide_keys(mut vm: Vm, oid: u32) fails { JsError } { vm.obj_set_by_id_checked(oid, vm.wk.hidden_end, VAL_TRUE)? }
+
+/// Allocate `this` for `new F()`.
+priv fn alloc_instance(mut vm: Vm, ctor_cid: u32) -> u64 fails { JsError } {
+    let pv: u64 = closure_prototype(mut vm, ctor_cid, GEN_NONE)?
+    if is_object_value(pv) && !is_obj(pv) { fail odd_prototype(mut vm) }
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    if is_obj(pv) {
+        let pid: u32 = as_id(pv)
+        vm.objects[oid.to_u64()].proto = pid
+        vm.objects[pid.to_u64()].is_proto = true
+    }
+    val_obj(oid)
+}
+
+/// Index into `err_protos` for a native error constructor.
+priv fn err_index_of_ctor(nid: u32) -> Option<u64> {
+    match nid {
+        NAT_CTOR_ERROR => .Some(ERR_ERROR),
+        NAT_CTOR_TYPE_ERROR => .Some(ERR_TYPE),
+        NAT_CTOR_RANGE_ERROR => .Some(ERR_RANGE),
+        NAT_CTOR_SYNTAX_ERROR => .Some(ERR_SYNTAX),
+        NAT_CTOR_REF_ERROR => .Some(ERR_REFERENCE),
+        NAT_CTOR_URI_ERROR => .Some(ERR_URI),
+        NAT_CTOR_EVAL_ERROR => .Some(ERR_EVAL),
+        NAT_CTOR_AGGREGATE_ERROR => .Some(ERR_AGGREGATE),
+        _ => .None,
+    }
+}
+
+priv fn err_ctor_of_index(i: u64) -> u32 {
+    match i {
+        ERR_TYPE => NAT_CTOR_TYPE_ERROR,
+        ERR_RANGE => NAT_CTOR_RANGE_ERROR,
+        ERR_SYNTAX => NAT_CTOR_SYNTAX_ERROR,
+        ERR_REFERENCE => NAT_CTOR_REF_ERROR,
+        ERR_URI => NAT_CTOR_URI_ERROR,
+        ERR_EVAL => NAT_CTOR_EVAL_ERROR,
+        ERR_AGGREGATE => NAT_CTOR_AGGREGATE_ERROR,
+        _ => NAT_CTOR_ERROR,
+    }
+}
+
+priv fn err_index_of_name(name: str) -> u64 {
+    for i in 0u64..ERR_COUNT { if ERR_NAMES[i] == name { return i } }
+    ERR_ERROR
+}
+
+/// Create the shared prototypes of the built-in error types.
+priv fn install_err_protos(mut vm: Vm) {
+    let no_text: u64 = val_str(vm.intern(""))
+    for i in 0u64..ERR_COUNT {
+        let oid: u32 = vm.alloc_obj()
+        vm.objects[oid.to_u64()].kind = OBJ_CLASS_PROTO
+        vm.obj_set_by_id(oid, vm.wk.name, val_str(vm.intern(ERR_NAMES[i])))
+        vm.obj_set_by_id(oid, vm.wk.message, no_text)
+        vm.obj_set_by_id(oid, vm.wk.constructor, val_native(err_ctor_of_index(i)))
+        if i == ERR_ERROR { vm.obj_set_by_id(oid, vm.wk.to_string, val_native(NAT_ERR_TO_STRING)) }
+        vm.obj_set_by_id(oid, vm.wk.hidden_end, VAL_TRUE)
+        if i != ERR_ERROR { vm.objects[oid.to_u64()].proto = vm.err_protos[ERR_ERROR] }
+        vm.err_protos.push(oid)
+    }
+}
+
+/// `name` and `message` of an error object as text.
+pub fn vm_error_parts(vm: Vm, v: u64) -> (str, str) {
+    let (nv, mv) = error_values(vm, v)
+    (if nv == VAL_UNDEFINED { "Error" } else { thrown_text(vm, nv) }, if mv == VAL_UNDEFINED { "" } else { thrown_text(vm, mv) })
+}
+
+priv fn error_values(vm: Vm, v: u64) -> (u64, u64) { (vm.obj_get_chain(as_id(v), vm.wk.name), vm.obj_get_chain(as_id(v), vm.wk.message)) }
+
+/// Error.prototype.toString: like `vm_error_parts`, but runs getters and works on any object.
+priv fn error_text(mut vm: Vm, v: u64) -> str fails { JsError } {
+    if !is_object_value(v) { fail vm_throw_type_err(mut vm, "Error.prototype.toString requires that 'this' be a JSReceiver") }
+    let nv: u64 = vm.get_prop(v, vm.wk.name)?
+    let name: str = if nv == VAL_UNDEFINED { "Error" } else { vm.to_js_str(nv)? }
+    let mv: u64 = vm.get_prop(v, vm.wk.message)?
+    let msg: str = if mv == VAL_UNDEFINED { "" } else { vm.to_js_str(mv)? }
+    if msg.is_empty() { name } else if name.is_empty() { msg } else { "${name}: ${msg}" }
+}
+
+// ---------------------------------------------------------------------------
+// Property reads
+// ---------------------------------------------------------------------------
+
+priv const ARRAY_METHODS: [str; 34] = [
+    "push", "pop", "join", "map", "filter", "forEach", "at", "concat", "entries", "every", "fill", "find", "findIndex",
+    "flat", "flatMap", "includes", "indexOf", "keys", "lastIndexOf", "reduce", "reverse", "shift", "slice", "some",
+    "sort", "splice", "unshift", "values", "copyWithin", "findLast", "findLastIndex", "reduceRight", "toString",
+    "toLocaleString",
+]
+priv const MUTATING_ARRAY_METHODS: [str; 9] = ["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]
+/// Array methods that only read the array, so that they also work on a copy of an array-like object.
+priv fn is_list_method(name: str) -> bool {
+    in_names(ARRAY_METHODS, name) && !in_names(MUTATING_ARRAY_METHODS, name) && name != "concat"
+}
+/// Array methods whose error for null and undefined as the receiver has their name.
+priv const NAMES_ITSELF: [str; 13] = [
+    "concat", "every", "filter", "find", "findIndex", "findLast", "findLastIndex", "forEach", "indexOf", "map", "reduce", "reduceRight", "some",
+]
+/// Array methods that only read elements and call nothing for them.
+priv const LIKE_READERS: [str; 7] = ["at", "flat", "includes", "indexOf", "join", "lastIndexOf", "slice"]
+priv const TYPED_ARRAY_METHODS: [str; 28] = [
+    "subarray", "fill", "set", "slice", "join", "forEach", "map", "filter", "reduce", "indexOf", "includes", "some", "every",
+    "find", "findIndex", "at", "toString", "reverse", "lastIndexOf", "sort", "keys", "values", "entries",
+    "reduceRight", "findLast", "findLastIndex", "copyWithin", "toLocaleString",
+]
+priv const TYPED_ARRAY_FIELDS: [str; 4] = ["length", "byteLength", "byteOffset", "BYTES_PER_ELEMENT"]
+priv const STRING_METHODS: [str; 38] = [
+    "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf", "lastIndexOf", "match",
+    "matchAll", "padEnd", "padStart", "repeat", "replace", "replaceAll", "search", "slice", "split", "startsWith",
+    "substring", "substr", "toLowerCase", "toString", "toUpperCase", "trim", "trimEnd", "trimLeft", "trimRight",
+    "trimStart", "valueOf", KEY_ITERATOR, "localeCompare", "normalize", "toLocaleLowerCase", "toLocaleUpperCase",
+    "isWellFormed", "toWellFormed",
+]
+priv const BIGINT_METHODS: [str; 3] = ["toString", "toLocaleString", "valueOf"]
+priv const NUMBER_METHODS: [str; 6] = ["toString", "toLocaleString", "toFixed", "toPrecision", "toExponential", "valueOf"]
+priv const MAP_METHODS: [str; 9] = ["set", "get", "has", "delete", "clear", "keys", "values", "entries", "forEach"]
+priv const SET_METHODS: [str; 8] = ["add", "has", "delete", "clear", "keys", "values", "entries", "forEach"]
+priv const WEAK_MAP_METHODS: [str; 4] = ["delete", "get", "has", "set"]
+priv const WEAK_SET_METHODS: [str; 3] = ["add", "delete", "has"]
+priv const PROMISE_METHODS: [str; 3] = ["then", "catch", "finally"]
+priv const REGEX_METHODS: [str; 3] = ["test", "exec", "toString"]
+priv const OBJECT_METHODS: [str; 6] = ["hasOwnProperty", "toString", "toLocaleString", "valueOf", "isPrototypeOf", "propertyIsEnumerable"]
+/// Those that do the same for every receiver.
+priv const ANY_VALUE_METHODS: [str; 4] = ["hasOwnProperty", "valueOf", "isPrototypeOf", "propertyIsEnumerable"]
+priv const FUNCTION_METHODS: [str; 4] = ["call", "apply", "bind", "toString"]
+
+priv fn in_names(names: [str], k: str) -> bool {
+    for n in names { if n == k { return true } }
+    false
+}
+
+/// A built-in method read as a value (`const f = arr.push`): a native function that applies the
+/// method named by an interned string to its `this`.
+priv fn method_value(key_id: u32) -> u64 { val_native(NAT_METHOD_BASE + key_id) }
+
+/// The method of Object.prototype named by `key_id`.
+priv fn object_method(vm: Vm, key_id: u32) -> u64 { if key_id == vm.wk.to_string { val_native(NAT_OBJ_TO_STRING) } else { method_value(key_id) } }
+
+/// The same for a method of `String` or `Number` (`owner`), which checks or converts its `this`. The interned
+/// string is `\x01String.` followed by the name.
+priv fn typed_method(mut vm: Vm, owner: str, name: str) -> u64 fails { JsError } { method_value(vm.intern_checked("\x01${owner}.${name}")?) }
+
+/// Name of the built-in method behind interned id `key`, and its owner if it is typed.
+priv fn method_name(vm: Vm, key: u32) -> (str, str) {
+    let s: str = vm.strings[key.to_u64()]
+    if s.is_empty() || s.byte(0) != 1u8 { return (s.clone(), "") }
+    let dot: u64 = s.find(".") catch { NotFound { .. } => return (s.clone(), "") }
+    (s[dot + 1u64..s.len()].clone(), s[1u64..dot].clone())
+}
+
+/// The method `name` of the prototype of `owner` as a value. Those of arrays, functions and objects work on
+/// any receiver. Only `toLocaleString` does something else for arrays than for objects.
+priv fn owner_method(mut vm: Vm, owner: str, key_id: u32, name: str) -> u64 fails { JsError } {
+    // One function with two names
+    let same: str = if owner == "Set" && name == "keys" { "values" } else if owner == "String" && name == "trimLeft" { "trimStart" } else if owner == "String" && name == "trimRight" { "trimEnd" } else { "" }
+    if !same.is_empty() { return typed_method(mut vm, owner, same)? }
+    if owner == "TypedArray" && name == "toString" { return method_value(key_id) }
+    if owner == "Function" && name == "toString" { return val_native(NAT_FN_TO_STRING) }
+    if (owner == "Array" && name != "toLocaleString") || owner == "Function" || owner == "Object" { method_value(key_id) } else { typed_method(mut vm, owner, name)? }
+}
+
+/// Receiver for typed method `owner.name` called with `this_v`.
+priv fn typed_receiver(mut vm: Vm, owner: str, name: str, this_v: u64) -> u64 fails { JsError } {
+    if owner == "Array" || type_name(vm, this_v) == owner || (owner == "Date" && (name == "toJSON" || name == KEY_TO_PRIMITIVE)) { return this_v }
+    if owner == "RegExp" && (name == "toString" || name == "test" || name == KEY_MATCH || name == KEY_MATCH_ALL || name == KEY_REPLACE || name == KEY_SEARCH || name == KEY_SPLIT) && is_object_value(this_v) { return this_v }
+    let as_text: bool = owner == "String" && name != "toString" && name != "valueOf"
+    // The other methods of String convert a wrapper with its `toString`, as any object
+    if !as_text && wrapped_or_proto(vm, this_v) is .Some(p) && type_name(vm, p) == owner { return p }
+    let method: str = if name == KEY_TO_PRIMITIVE { "${owner}.prototype [ @@toPrimitive ]" } else { "${owner}.prototype.${shown_key(name)}" }
+    if owner == "Date" && name != KEY_TO_PRIMITIVE { fail vm_throw_type_err(mut vm, "this is not a Date object.") }
+    if !as_text { fail vm_throw_type_err(mut vm, if in_names(WRAPPED_TYPES, owner) { "${method} requires that 'this' be a ${owner}" } else { "Method ${method} called on incompatible receiver ${shown_receiver(mut vm, this_v)?}" }) }
+    if this_v == VAL_NULL || this_v == VAL_UNDEFINED { fail vm_throw_type_err(mut vm, "${method} called on null or undefined") }
+    let s: str = vm.to_js_str(this_v)?
+    val_str(vm.alloc_dyn_str(move s)?)
+}
+
+priv const WRAPPED_TYPES: [str; 5] = ["String", "Number", "Boolean", "Symbol", "BigInt"]
+
+/// The types with a prototype that scripts cannot add to.
+priv const OTHER_OWNERS: [str; 9] = ["Date", "Promise", "WeakMap", "WeakSet", "Symbol", "Boolean", "Function", "WeakRef", "FinalizationRegistry"]
+
+/// The built-in type whose prototype has the methods of `v`; empty for null and undefined.
+priv fn type_name(vm: Vm, v: u64) -> str {
+    if is_fn(v) { return "Function" }
+    if is_bool(v) { return "Boolean" }
+    if is_symbol(v) { return "Symbol" }
+    if is_promise(v) { return "Promise" }
+    if is_weak(v) { return if as_ta_kind(v) == TA_WEAK_MAP { "WeakMap" } else { "WeakSet" } }
+    if is_obj(v) {
+        let k: u8 = vm.objects[as_id(v).to_u64()].kind
+        if k == OBJ_WEAK_REF { return "WeakRef" }
+        if k == OBJ_FIN_REG { return "FinalizationRegistry" }
+    }
+    if vm.date_ms(v).is_some() { return "Date" }
+    let k: u64 = lib_kind(v)
+    if k < LIB_COUNT { LIB_OWNERS[k] } else { "" }
+}
+
+/// The type whose prototype object `oid` is; empty if it is none.
+priv fn proto_owner(vm: Vm, oid: u32) -> str {
+    let kind: u8 = vm.objects[oid.to_u64()].kind
+    if kind == OBJ_LIB_PROTO {
+        for i in 0u64..vm.lib_protos.len() { if vm.lib_protos[i] == oid { return LIB_OWNERS[i] } }
+    }
+    if kind == OBJ_BUILTIN_PROTO {
+        for o in OTHER_OWNERS { if is_proto_of(vm, oid, o) { return o } }
+    }
+    if oid == vm.fn_objs.buffer { "ArrayBuffer" } else if oid == vm.fn_objs.sab { "SharedArrayBuffer" } else if oid == vm.fn_objs.view { "DataView" } else { "" }
+}
+
+/// The same for the first built-in prototype that `oid` is or inherits from. Dates have no link to theirs.
+priv fn chain_owner(vm: Vm, oid: u32) -> str {
+    let cur: u32 = oid
+    for _ in 0u64..MAX_PROTO_DEPTH {
+        let kind: u8 = vm.objects[cur.to_u64()].kind
+        if kind == OBJ_DATE && vm.objects[cur.to_u64()].proto == NO_PID { return "Date" }
+        if kind == OBJ_LIB_PROTO || kind == OBJ_BUILTIN_PROTO || kind == OBJ_CLASS_PROTO {
+            let owner: str = proto_owner(vm, cur)
+            if !owner.is_empty() { return owner }
+        }
+        cur = vm.objects[cur.to_u64()].proto
+        if cur == NO_PID { break }
+    }
+    ""
+}
+
+priv fn is_proto_of(vm: Vm, oid: u32, owner: str) -> bool { vm.helper_fns.get_cloned("\x01${owner}.prototype") == .Some(val_obj(oid)) }
+
+/// `f` of the names of the methods the VM itself answers on the prototype of `owner`.
+priv fn with_methods<T>(owner: str, f: ([str]) -> T) -> T {
+    match owner {
+        "Array" => f(ARRAY_METHODS),
+        "String" => f(STRING_METHODS),
+        "Number" => f(NUMBER_METHODS),
+        "BigInt" => f(BIGINT_METHODS),
+        "Boolean" => f(BOOLEAN_METHODS),
+        "Symbol" => f(SYMBOL_METHODS),
+        "TypedArray" => f(TYPED_ARRAY_METHODS),
+        "Map" => f(MAP_METHODS),
+        "Set" => f(SET_METHODS),
+        "WeakMap" => f(WEAK_MAP_METHODS),
+        "WeakSet" => f(WEAK_SET_METHODS),
+        "WeakRef" => f(WEAK_REF_METHODS),
+        "FinalizationRegistry" => f(FIN_REG_METHODS),
+        "Promise" => f(PROMISE_METHODS),
+        "RegExp" => f(REGEX_METHODS),
+        "Date" => f(DATE_METHODS),
+        "Function" => f(FUNCTION_METHODS),
+        "Object" => f(OBJECT_METHODS),
+        _ => f([]),
+    }
+}
+
+priv fn has_method(owner: str, name: str) -> bool { with_methods(owner, { names => in_names(names, name) }) }
+
+/// Does `v`, which is not an object, have built-in method `k`?
+/// Is `k` a method of any built-in type?
+priv fn any_method(k: str) -> bool {
+    in_names(ARRAY_METHODS, k) || in_names(STRING_METHODS, k) || in_names(MAP_METHODS, k) || in_names(SET_METHODS, k)
+        || in_names(TYPED_ARRAY_METHODS, k) || in_names(NUMBER_METHODS, k) || in_names(PROMISE_METHODS, k)
+        || in_names(REGEX_METHODS, k) || in_names(OBJECT_METHODS, k) || in_names(FUNCTION_METHODS, k) || in_names(DATE_METHODS, k)
+        || (for m in LIB_METHODS { if m.2 == k { break true } } else { false })
+}
+
+/// Are all own properties of object `oid` slots, so that the engine answers none itself?
+@inline(always)
+priv fn has_only_slots(vm: Vm, oid: u32) -> bool {
+    let kind: u8 = vm.objects[oid.to_u64()].kind
+    kind != OBJ_LIB_PROTO && kind != OBJ_BUILTIN_PROTO && kind != OBJ_WRAPPER && kind != OBJ_PROXY && oid != vm.global_this_oid && !is_ctor_obj(vm, val_obj(oid)) && oid != vm.fn_objs.buffer && oid != vm.fn_objs.sab && oid != vm.fn_objs.view
+}
+
+/// Is `v` one of the built-in functions that are stored as objects (`Array`, `Object`, `Promise`, `Date`, and
+/// `Function.prototype`)?
+@inline(always)
+priv fn is_ctor_obj(vm: Vm, v: u64) -> bool {
+    v == vm.array_ctor_val || v == vm.object_ctor_val || v == vm.promise_ctor_val || v == vm.date_ctor_val || v == vm.fn_objs.fn_proto
+}
+
+priv fn is_callable(vm: Vm, v: u64) -> bool { is_fn(v) || native_ctor_id(vm, v).is_some() || is_proxy_callable(vm, v) }
+
+/// Native constructor id behind `v`, if `new v()` is built in.
+priv fn native_ctor_id(vm: Vm, v: u64) -> Option<u32> {
+    if is_native_fn(v) { return .Some(as_id(v)) }
+    if v == vm.array_ctor_val { return .Some(NAT_CTOR_ARRAY) }
+    if v == vm.promise_ctor_val { return .Some(NAT_CTOR_PROMISE) }
+    if v == vm.date_ctor_val { return .Some(NAT_CTOR_DATE) }
+    if v == vm.object_ctor_val { return .Some(NAT_CTOR_OBJECT) }
+    if v == vm.fn_objs.fn_proto { return .Some(NAT_FN_PROTO) }
+    .None
+}
+
+/// Built-in constructors that define `get [Symbol.species]() { return this; }`.
+priv fn has_species_getter(vm: Vm, v: u64) -> bool {
+    if v == vm.promise_ctor_val || v == vm.array_ctor_val { return true }
+    if !is_native_fn(v) { return false }
+    let nid: u32 = as_id(v)
+    nid == NAT_CTOR_MAP || nid == NAT_CTOR_SET || nid == NAT_CTOR_REGEX || nid == NAT_CTOR_ARRAY_BUFFER || nid == NAT_CTOR_SHARED_ARRAY_BUFFER || nid == NAT_CTOR_TYPED_ARRAY
+}
+
+/// True if closure `f` inherits `get [Symbol.species]()` from a built-in constructor in its `parent_fn` chain.
+priv fn inherits_species_getter(vm: Vm, f: u64) -> bool {
+    let cur: u64 = f
+    for _ in 0u64..MAX_PROTO_DEPTH {
+        let .Some(p) = parent_fn(vm, cur) else { return false }
+        if has_species_getter(vm, p) && !is_gone(vm, p, KEY_SPECIES) { return true }
+        cur = p
+    }
+    false
+}
+/// The `prototype` of built-in constructor `ctor`; that of functions for undefined.
+priv fn proto_of_ctor(mut vm: Vm, ctor: u64) -> u64 fails { JsError } {
+    if vm.lib_proto_of(ctor)? is .Some(p) { return p }
+    if ctor == val_native(NAT_CTOR_ARRAY_BUFFER) || ctor == val_native(NAT_CTOR_DATA_VIEW) { return val_obj(view_proto(mut vm, ctor == val_native(NAT_CTOR_DATA_VIEW))?) }
+    if ctor == val_native(NAT_CTOR_SHARED_ARRAY_BUFFER) { return val_obj(sab_proto(mut vm)?) }
+    if ctor == VAL_UNDEFINED { return proto_of_fns(mut vm, NAT_CTOR_FUNCTION)? }
+    if is_native_fn(ctor) {
+        let nid: u32 = as_id(ctor)
+        if ctor_elem(nid).is_some() { return typed_proto(mut vm, nid)? }
+        if nid >= NAT_CTOR_FUNCTION && nid <= NAT_CTOR_ASYNC_GEN_FUNCTION { return proto_of_fns(mut vm, nid)? }
+    }
+    named_proto(mut vm, ctor_name(vm, ctor), ctor)?
+}
+
+/// The prototype object the VM keeps for type `owner`.
+priv fn named_proto(mut vm: Vm, owner: str, ctor: u64) -> u64 fails { JsError } {
+    let name: str = "\x01${owner}.prototype"
+    if vm.helper_fns.get_cloned(name) is .Some(v) { return v }
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.objects[oid.to_u64()].kind = OBJ_BUILTIN_PROTO
+    vm.helper_fns.insert(name.clone(), val_obj(oid)) // before the next allocation: a collection finds it only there
+    errdefer { let _ = vm.helper_fns.remove(name) }
+    vm.obj_set_by_id_checked(oid, vm.intern_checked(KEY_BUILTIN)?, VAL_TRUE)?
+    if ctor != VAL_UNDEFINED { vm.obj_set_by_id_checked(oid, vm.wk.constructor, ctor)? }
+    hide_keys(mut vm, oid)?
+    val_obj(oid)
+}
+
+/// What the prototype link of an object without a prototype points to when its kind already says something else.
+/// Scripts see null instead.
+priv fn null_proto(mut vm: Vm) -> u32 fails { JsError } {
+    let root: u32 = as_id(named_proto(mut vm, "null", VAL_UNDEFINED)?)
+    vm.objects[root.to_u64()].kind = OBJ_NULL_PROTO
+    root
+}
+
+/// Prototype links followed without charge.
+priv const FREE_LINKS: u64 = 16u64
+
+/// Charge steps for following `n` prototype links, when there are many.
+@inline(always)
+priv fn charge_links(mut vm: Vm, n: u64) fails { JsError } {
+    if n > FREE_LINKS { charge_steps(mut vm, n / 8u64)? }
+}
+
+/// Does object `oid` inherit from `Object.prototype`? Not when its chain ends in a null-prototype object.
+priv fn inherits_builtins(mut vm: Vm, oid: u32) -> bool fails { JsError } {
+    let cur: u32 = oid
+    for i in 0u64..MAX_PROTO_DEPTH {
+        let up: u32 = vm.objects[cur.to_u64()].proto
+        if up == NO_PID {
+            charge_links(mut vm, i)?
+            break
+        }
+        cur = up
+    }
+    vm.objects[cur.to_u64()].kind != OBJ_NULL_PROTO && vm.objects[cur.to_u64()].kind != OBJ_MODULE_NS
+}
+
+/// Read `obj_v[key_id]`. Returns `(val, GET_VAL)`, `(getter, GET_CALL)`, or `(proxy, GET_PROXY)`.
+priv fn prop_get_raw(mut vm: Vm, protos: [RuntimeProto], obj_v: u64, key_id: u32) -> (u64, u8) fails { JsError } {
+    let kname: str = if key_id.to_u64() < vm.strings.len() { vm.strings[key_id.to_u64()].clone() } else { "?" }
+    if is_private_name(kname) { return private_get(mut vm, obj_v, key_id)? }
+    if obj_v == VAL_NULL || obj_v == VAL_UNDEFINED {
+        let who: str = if obj_v == VAL_NULL { "null" } else { "undefined" }
+        fail vm_throw_type_err(mut vm, "Cannot read properties of ${who} (reading '${shown_key(kname)}')")
+    }
+    if is_obj(obj_v) {
+        let oid: u32 = as_id(obj_v)
+        if oid == vm.global_this_oid && vm.globals.get_cloned(key_id) is .Some(v) { return (v, GET_VAL) }
+        let h: PropHit = find_prop(mut vm, oid, key_id, false)?
+        if h.kind == PROP_PROXY { return (h.val, GET_PROXY) }
+        if h.kind == PROP_CHAR { return (text_char(mut vm, h)?, GET_VAL) }
+        if h.kind == PROP_DATA && vm.objects[h.oid.to_u64()].kind == OBJ_MODULE_NS && is_cell(h.val) {
+            return (read_module_ns_cell(mut vm, h.val, key_id)?, GET_VAL)
+        }
+        if h.kind != PROP_NONE { return (h.val, if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+        let oi: u64 = oid.to_u64()
+        if oi >= vm.objects.len() || !vm.objects[oi].alive { return (VAL_UNDEFINED, GET_VAL) }
+        if !inherits_builtins(mut vm, oid)? { return (VAL_UNDEFINED, GET_VAL) }
+        if names_changed(vm, key_id) && vm.objects[oi].kind == OBJ_DATE {
+            let dp: u32 = proto_oid_of_owner(vm, "Date")
+            if dp != NO_PID {
+                let dh: PropHit = find_prop(mut vm, dp, key_id, false)?
+                if dh.kind == PROP_PROXY { return (dh.val, GET_PROXY) }
+                if dh.kind != PROP_NONE { return (dh.val, if dh.kind == PROP_ACCESSOR && dh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+            }
+        }
+        let owner: str = chain_owner(vm, oid)
+        let owner_proto: u32 = if names_changed(vm, key_id) { proto_oid_of_owner(vm, owner) } else { NO_PID }
+        let owner_gone: bool = owner_proto != NO_PID && is_gone(vm, val_obj(owner_proto), kname)
+        let root_oid: u32 = if vm.lib_protos.is_empty() { NO_PID } else { vm.lib_protos[LIB_OBJECT] }
+        let root_gone: bool = root_oid != NO_PID && is_gone(vm, val_obj(root_oid), kname)
+        if kname.starts_with(KEY_SYMBOL) {
+            if kname == KEY_SPECIES && has_species_getter(vm, obj_v) && !is_gone(vm, obj_v, kname) {
+                return (val_native(NAT_SPECIES_SELF), GET_CALL)
+            }
+            if names_changed(vm, key_id) && root_oid != NO_PID && oid != root_oid {
+                let rh: PropHit = find_prop(mut vm, root_oid, key_id, false)?
+                if rh.kind == PROP_PROXY { return (rh.val, GET_PROXY) }
+                if rh.kind != PROP_NONE { return (rh.val, if rh.kind == PROP_ACCESSOR && rh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+            }
+            return (symbol_prop(mut vm, obj_v, key_id)?, GET_VAL)
+        }
+        if key_id == vm.wk.constructor {
+            if names_changed(vm, key_id) && oid == root_oid { return (VAL_UNDEFINED, GET_VAL) }
+            if !names_changed(vm, key_id) || owner_proto == NO_PID || slot_of(vm, owner_proto.to_u64(), vm.wk.constructor).is_some() {
+                return (default_ctor(vm, oid, owner), GET_VAL)
+            }
+        }
+        if vm.objects[oi].kind == OBJ_ERROR && kname == "stack" {
+            let (n, m) = vm_error_parts(vm, obj_v)
+            return (val_str(vm.alloc_dyn_str(if m.is_empty() { n } else { "${n}: ${m}" })?), GET_VAL)
+        }
+        if !owner_gone {
+            if has_method(owner, kname) { return (owner_method(mut vm, owner, key_id, kname)?, GET_VAL) }
+            if has_getter(owner, kname) && kname != "__proto__" { return (getter_fn(mut vm, owner, kname, false)?, GET_CALL) }
+        }
+        if is_ctor_obj(vm, obj_v) {
+            if is_gone(vm, obj_v, kname) { return inherited_fn_text(mut vm, protos, obj_v, key_id)? }
+            if key_id == vm.wk.prototype && obj_v == vm.fn_objs.fn_proto { return (VAL_UNDEFINED, GET_VAL) }
+            if key_id == vm.wk.prototype { return (proto_of_ctor(mut vm, obj_v)?, GET_VAL) }
+            if key_id == vm.wk.name { return (val_str(vm.intern(ctor_name(vm, obj_v))), GET_VAL) }
+            if key_id == vm.wk.length { return (val_int(native_arity(vm, obj_v)), GET_VAL) }
+            let fp: u32 = if names_changed(vm, key_id) && obj_v != vm.fn_objs.fn_proto && vm.fn_objs.fn_proto != NO_OBJ { as_id(vm.fn_objs.fn_proto) } else { NO_PID }
+            if fp != NO_PID {
+                let fh: PropHit = find_prop(mut vm, fp, key_id, false)?
+                if fh.kind == PROP_PROXY { return (fh.val, GET_PROXY) }
+                if fh.kind != PROP_NONE { return (fh.val, if fh.kind == PROP_ACCESSOR && fh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+            }
+            let fp_gone: bool = fp != NO_PID && is_gone(vm, val_obj(fp), kname)
+            if obj_v != vm.fn_objs.fn_proto && !fp_gone {
+                if in_names(FUNCTION_METHODS, kname) { return (owner_method(mut vm, "Function", key_id, kname)?, GET_VAL) }
+                if in_names(FN_POISONED, kname) { return (val_native(NAT_FN_POISON), GET_CALL) }
+            }
+        }
+        if root_oid != NO_PID && oid != root_oid && names_changed(vm, key_id) {
+            let rh: PropHit = find_prop(mut vm, root_oid, key_id, false)?
+            if rh.kind == PROP_PROXY { return (rh.val, GET_PROXY) }
+            if rh.kind != PROP_NONE { return (rh.val, if rh.kind == PROP_ACCESSOR && rh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+        }
+        if !root_gone && in_names(OBJECT_METHODS, kname) { return (object_method(vm, key_id), GET_VAL) }
+        if !root_gone && kname == "__proto__" { return (object_get_proto_with(mut vm, protos, obj_v)?, GET_VAL) }
+        if oid == root_oid { return (VAL_UNDEFINED, GET_VAL) }
+        return (vm.lib_prop(obj_v, key_id), GET_VAL)
+    }
+    if is_fn(obj_v) && !is_native_fn(obj_v) {
+        let ci: u64 = as_id(obj_v).to_u64()
+        if ci >= vm.closures.len() || !vm.closures[ci].alive { return (VAL_UNDEFINED, GET_VAL) }
+        let always_own: bool = key_id == vm.wk.prototype || key_id == vm.wk.name || key_id == vm.wk.length
+        if vm.closures[ci].props_oid != NO_PID {
+            let h: PropHit = find_prop(mut vm, vm.closures[ci].props_oid, key_id, false)?
+            if h.kind == PROP_PROXY { return (h.val, GET_PROXY) }
+            // A subclass must not see its parent's `prototype` or `name`
+            if h.kind != PROP_NONE && !(always_own && h.oid != vm.closures[ci].props_oid) {
+                return (h.val, if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL })
+            }
+            if always_own && is_gone(vm, obj_v, kname) { return inherited_fn_text(mut vm, protos, obj_v, key_id)? }
+            if key_id == vm.wk.name && hidden_prop(vm, obj_v, KEY_NAME) is .Some(v) { return (v, GET_VAL) }
+            if key_id == vm.wk.length && hidden_prop(vm, obj_v, KEY_LENGTH) is .Some(v) { return (v, GET_VAL) }
+        }
+        let pid: u64 = vm.closures[ci].proto_id.to_u64()
+        if key_id == vm.wk.prototype && !has_prototype(vm, protos, obj_v) { return (VAL_UNDEFINED, GET_VAL) }
+        if key_id == vm.wk.prototype { return (closure_prototype(mut vm, as_id(obj_v), gen_of(vm, protos, obj_v))?, GET_VAL) }
+        if key_id == vm.wk.name && pid < protos.len() { return (val_str(vm.alloc_dyn_str(protos[pid].name.clone())?), GET_VAL) }
+        if key_id == vm.wk.length && pid < protos.len() {
+            return (val_f64(protos[pid].js_length.to_f64()), GET_VAL)
+        }
+        let given: PropHit = inherited_static(vm, obj_v, key_id)
+        if given.kind != PROP_NONE { return (given.val, if given.kind == PROP_ACCESSOR && given.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+        if kname == KEY_SPECIES && inherits_species_getter(vm, obj_v) { return (val_native(NAT_SPECIES_SELF), GET_CALL) }
+        let fp: u32 = if names_changed(vm, key_id) { proto_oid_of_owner(vm, ctor_name(vm, val_native(ctor_of_fn(vm, protos, obj_v)))) } else { NO_PID }
+        if fp == NO_PID && names_changed(vm, key_id) && vm.fn_objs.fn_proto != NO_OBJ {
+            // A lazy async/generator prototype shadows these properties even before its first use.
+            if (key_id == vm.wk.constructor || key_id == vm.wk.sym_to_string_tag) && function_tag(vm, protos, obj_v) is .Some(tag) {
+                if key_id == vm.wk.constructor { return (val_native(ctor_of_fn(vm, protos, obj_v)), GET_VAL) }
+                return (val_str(vm.intern_checked(tag)?), GET_VAL)
+            }
+            fp = as_id(vm.fn_objs.fn_proto)
+        }
+        if fp != NO_PID {
+            let fh: PropHit = find_prop(mut vm, fp, key_id, false)?
+            if fh.kind == PROP_PROXY { return (fh.val, GET_PROXY) }
+            if fh.kind != PROP_NONE { return (fh.val, if fh.kind == PROP_ACCESSOR && fh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+        }
+        let fn_root: u32 = if vm.fn_objs.fn_proto != NO_OBJ { as_id(vm.fn_objs.fn_proto) } else { NO_PID }
+        let fp_gone: bool = fn_root != NO_PID && is_gone(vm, val_obj(fn_root), kname)
+        if key_id == vm.wk.constructor { return (val_native(ctor_of_fn(vm, protos, obj_v)), GET_VAL) }
+        if !fp_gone {
+            if in_names(FUNCTION_METHODS, kname) { return (owner_method(mut vm, "Function", key_id, kname)?, GET_VAL) }
+            if in_names(FN_POISONED, kname) { return (val_native(NAT_FN_POISON), GET_CALL) }
+            if key_id == vm.wk.sym_has_instance { return (built_in_symbol(mut vm, obj_v, key_id)?, GET_VAL) }
+        }
+        if key_id == vm.wk.sym_to_string_tag && function_tag(vm, protos, obj_v) is .Some(t) { return (val_str(vm.intern_checked(t)?), GET_VAL) }
+        let root_oid: u32 = if vm.lib_protos.is_empty() { NO_PID } else { vm.lib_protos[LIB_OBJECT] }
+        let root_gone: bool = root_oid != NO_PID && is_gone(vm, val_obj(root_oid), kname)
+        if names_changed(vm, key_id) && root_oid != NO_PID {
+            let rh: PropHit = find_prop(mut vm, root_oid, key_id, false)?
+            if rh.kind == PROP_PROXY { return (rh.val, GET_PROXY) }
+            if rh.kind != PROP_NONE { return (rh.val, if rh.kind == PROP_ACCESSOR && rh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+        }
+        if !root_gone && in_names(OBJECT_METHODS, kname) { return (method_value(key_id), GET_VAL) }
+        if !root_gone && kname == "__proto__" { return (object_get_proto_with(mut vm, protos, obj_v)?, GET_VAL) }
+        return (root_prop(vm, key_id), GET_VAL)
+    }
+    let own: PropHit = side_prop(vm, obj_v, key_id)
+    if own.kind == PROP_PROXY { return (own.val, GET_PROXY) }
+    if own.kind != PROP_NONE { return (own.val, if own.kind == PROP_ACCESSOR && own.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+    if detached_storage(mut vm, obj_v)? {
+        if is_num_ta(obj_v) && key_index(kname).is_some() { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
+        if is_arr(obj_v) && (key_id == vm.wk.length || key_index(kname).is_some()) { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
+        if is_regex(obj_v) && key_id == vm.wk.last_index { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
+        return (VAL_UNDEFINED, GET_VAL)
+    }
+    let poid: u32 = if names_changed(vm, key_id) { proto_oid_of(vm, obj_v) } else { NO_PID }
+    if is_native_fn(obj_v) {
+        if is_gone(vm, obj_v, kname) { return inherited_fn_text(mut vm, protos, obj_v, key_id)? }
+        if key_id == vm.wk.prototype {
+            if err_index_of_ctor(as_id(obj_v)) is .Some(ei) { return (val_obj(vm.err_protos[ei]), GET_VAL) }
+            if as_id(obj_v) == NAT_CTOR_ITERATOR { return (val_obj(iter_proto(mut vm, IP_ITERATOR)?), GET_VAL) }
+            return (if has_own(vm, obj_v, "prototype") { proto_of_ctor(mut vm, obj_v)? } else { VAL_UNDEFINED }, GET_VAL)
+        }
+        if key_id == vm.wk.name { return (val_str(vm.intern(ctor_name(vm, obj_v))), GET_VAL) }
+        if key_id == vm.wk.length { return (val_int(native_arity(vm, obj_v)), GET_VAL) }
+        let ns: u64 = native_static(vm, as_id(obj_v), kname)
+        if ns != VAL_UNDEFINED { return (ns, GET_VAL) }
+        let given: PropHit = inherited_static(vm, obj_v, key_id)
+        if given.kind != PROP_NONE { return (given.val, if given.kind == PROP_ACCESSOR && given.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+    }
+    if (is_arr(obj_v) || is_str(obj_v)) && (key_id == vm.wk.length || key_index(kname).is_some()) {
+        let ov: u64 = get_prop_slow(mut vm, obj_v, key_id)
+        if ov != VAL_UNDEFINED { return (ov, GET_VAL) }
+    }
+    if is_regex(obj_v) && key_id == vm.wk.last_index { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
+    if is_num_ta(obj_v) && key_index(kname).is_some() {
+        let ov: u64 = get_prop_slow(mut vm, obj_v, key_id)
+        if ov != VAL_UNDEFINED { return (ov, GET_VAL) }
+    }
+    if poid != NO_PID {
+        // The concrete typed array prototype owns these even while only its parent exists.
+        if is_num_ta(obj_v) && own_typed_proto(vm, obj_v) == NO_PID {
+            if key_id == vm.wk.constructor { return (ctor_of(vm, obj_v), GET_VAL) }
+            if kname == "BYTES_PER_ELEMENT" { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
+        }
+        let ph: PropHit = find_prop(mut vm, poid, key_id, false)?
+        if ph.kind == PROP_PROXY { return (ph.val, GET_PROXY) }
+        if ph.kind != PROP_NONE { return (ph.val, if ph.kind == PROP_ACCESSOR && ph.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+    }
+    let owner: str = type_name(vm, obj_v)
+    let owner_poid: u32 = if names_changed(vm, key_id) { proto_oid_of_owner(vm, owner) } else { NO_PID }
+    let owner_gone: bool = (poid != NO_PID && is_gone(vm, val_obj(poid), kname)) || (owner_poid != NO_PID && owner_poid != poid && is_gone(vm, val_obj(owner_poid), kname))
+    let root_oid: u32 = if vm.lib_protos.is_empty() { NO_PID } else { vm.lib_protos[LIB_OBJECT] }
+    let root_gone: bool = root_oid != NO_PID && is_gone(vm, val_obj(root_oid), kname)
+    if kname.starts_with(KEY_SYMBOL) {
+        if kname == KEY_SPECIES && has_species_getter(vm, obj_v) && !is_gone(vm, obj_v, kname) {
+            return (val_native(NAT_SPECIES_SELF), GET_CALL)
+        }
+        let sym: u64 = symbol_prop(mut vm, obj_v, key_id)?
+        if sym != VAL_UNDEFINED { return (sym, GET_VAL) }
+        if names_changed(vm, key_id) && root_oid != NO_PID {
+            let rh: PropHit = find_prop(mut vm, root_oid, key_id, false)?
+            if rh.kind == PROP_PROXY { return (rh.val, GET_PROXY) }
+            if rh.kind != PROP_NONE { return (rh.val, if rh.kind == PROP_ACCESSOR && rh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+        }
+        return (VAL_UNDEFINED, GET_VAL)
+    }
+    if !owner_gone {
+        if is_symbol(obj_v) && kname == "description" { return (symbol_description_value(mut vm, obj_v)?, GET_VAL) }
+        if is_regex(obj_v) && kname == "source" {
+            let ri: u64 = as_id(obj_v).to_u64()
+            charge_steps(mut vm, vm.regexes[ri].pattern.len() / 16u64)?
+            return (val_str(vm.alloc_dyn_str(vm.regexes[ri].pattern.clone())?), GET_VAL)
+        }
+        let v: u64 = get_prop_slow(mut vm, obj_v, key_id)
+        if v != VAL_UNDEFINED { return (v, GET_VAL) }
+        if is_num_ta(obj_v) && kname == "buffer" { return (buffer_of(mut vm, obj_v)?, GET_VAL) }
+        if key_id == vm.wk.constructor { return (if is_fn(obj_v) { val_native(NAT_CTOR_FUNCTION) } else { ctor_of(vm, obj_v) }, GET_VAL) }
+        if has_method(owner, kname) { return (owner_method(mut vm, owner, key_id, kname)?, GET_VAL) }
+        if is_native_fn(obj_v) && in_names(FN_POISONED, kname) { return (val_native(NAT_FN_POISON), GET_CALL) }
+    }
+    if names_changed(vm, key_id) && root_oid != NO_PID {
+        let rh: PropHit = find_prop(mut vm, root_oid, key_id, false)?
+        if rh.kind == PROP_PROXY { return (rh.val, GET_PROXY) }
+        if rh.kind != PROP_NONE { return (rh.val, if rh.kind == PROP_ACCESSOR && rh.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+    }
+    if !root_gone && kname == "__proto__" { return (object_get_proto_with(mut vm, protos, obj_v)?, GET_VAL) }
+    let given: u64 = vm.lib_prop(obj_v, key_id)
+    (if given != VAL_UNDEFINED { given } else if !root_gone && in_names(OBJECT_METHODS, kname) { object_method(vm, key_id) } else { root_prop(vm, key_id) }, GET_VAL)
+}
+
+/// Read a property from native code, running a getter or proxy trap if there is one.
+pub fn Vm.get_prop(mut vm: Vm, obj_v: u64, key_id: u32) -> u64 fails { JsError } {
+    if is_proxy_val(vm, obj_v) { return proxy_get(mut vm, obj_v, key_id, obj_v)? }
+    let protos: Vec<RuntimeProto> = std.mem.take(mut vm.protos)
+    let r: Result<(u64, u8), JsError> = try prop_get_raw(mut vm, protos.view_of(), obj_v, key_id)
+    vm.protos = std.mem.take(mut protos)
+    let (v, kind) = r?
+    if kind == GET_PROXY { return proxy_get(mut vm, v, key_id, obj_v)? }
+    if kind != GET_CALL { return v }
+    let none: [u64; 0] = []
+    vm.call_val(v, obj_v, none)?
+}
+
+/// `name` of a built-in constructor or function.
+priv fn ctor_name(vm: Vm, v: u64) -> str {
+    if v == vm.array_ctor_val { return "Array" }
+    if v == vm.object_ctor_val { return "Object" }
+    if v == vm.promise_ctor_val { return "Promise" }
+    if v == vm.date_ctor_val { return "Date" }
+    if is_obj(v) { return "" }
+    if as_id(v) >= NAT_HOST_CUSTOM_BASE && as_id(v) < NAT_METHOD_BASE {
+        if vm.get_host_fn_name(as_id(v) - NAT_HOST_CUSTOM_BASE) is .Some(name) { return strip_sync_host_call_name(name) }
+    }
+    if as_id(v) >= NAT_METHOD_BASE && as_id(v) < NAT_PROMISE_RES_BASE {
+        let name: str = method_name(vm, as_id(v) - NAT_METHOD_BASE).0
+        return if name.starts_with(KEY_SYMBOL) { "[${symbol_description(name) ?? ""}]" } else { name }
+    }
+    if as_id(v) >= NAT_ITER_MAP && as_id(v) <= NAT_ITER_FIND { return ITER_HELPERS[(as_id(v) - NAT_ITER_MAP).to_u64()].clone() }
+    let nid: u32 = as_id(v)
+    if native_entry(nid) is .Some(e) { return e.0 }
+    if dv_op(nid) != NO_PID { return "${if nid % 2u32 == 0u32 { "get" } else { "set" }}${DV_TYPES[(dv_op(nid) / 2u32).to_u64()]}" }
+    match nid {
+        NAT_ARRBUF_SLICE | NAT_SAB_SLICE => "slice",
+        NAT_ARRBUF_TRANSFER => "transfer",
+        NAT_ARRBUF_TRANSFER_FIXED => "transferToFixedLength",
+        NAT_ARRBUF_RESIZE => "resize",
+        NAT_CONSOLE_ASSERT => "assert",
+        NAT_OBJ_TO_STRING | NAT_ERR_TO_STRING | NAT_FN_TO_STRING => "toString",
+        NAT_ITER_NEXT | NAT_GEN_NEXT | NAT_ASYNC_GEN_NEXT | NAT_WRAP_NEXT => "next",
+        NAT_GEN_THROW | NAT_ASYNC_GEN_THROW => "throw",
+        NAT_GEN_RETURN | NAT_ASYNC_GEN_RETURN | NAT_HELPER_RETURN | NAT_WRAP_RETURN => "return",
+        NAT_ITER_SELF => "[Symbol.iterator]",
+        NAT_ASYNC_ITER_SELF => "[Symbol.asyncIterator]",
+        _ => "",
+    }
+}
+
+/// `length` of a built-in constructor or function.
+priv fn native_arity(vm: Vm, v: u64) -> i32 {
+    let nid: u32 = native_ctor_id(vm, v) ?? NAT_CTOR_OBJECT
+    if nid >= NAT_PROMISE_RES_BASE { return 1i32 }
+    if nid >= NAT_METHOD_BASE {
+        let (name, owner) = method_name(vm, nid - NAT_METHOD_BASE)
+        return match name {
+            "toString" => if owner == "Number" { 1i32 } else { 0i32 },
+            "setHours" | "setUTCHours" => 4i32,
+            "setFullYear" | "setUTCFullYear" | "setMinutes" | "setUTCMinutes" => 3i32,
+            "set" if owner == "TypedArray" => 1i32,
+            "apply" | "copyWithin" | "register" | "replace" | "replaceAll" | "set" | "setMonth" | "setUTCMonth" | "setSeconds"
+                | "setUTCSeconds" | "slice" | "splice" | "split" | "subarray" | "substr" | "substring" | "then" => 2i32,
+            _ if name == KEY_REPLACE || name == KEY_SPLIT => 2i32,
+            "isWellFormed" | "deref" => 0i32,
+            "clear" | "entries" | "flat" | "normalize" | "toLocaleString" | "keys" | "pop" | "reverse" | "shift" | "values" | "valueOf" => 0i32,
+            _ => if name.starts_with("trim") || name.starts_with("get") && name != "get" || (name.starts_with("to") && !in_names(NUMBER_METHODS, name) && name != "toJSON") { 0i32 } else { 1i32 },
+        }
+    }
+    // DataView getters are even and take one argument, setters are odd and take two
+    if dv_op(nid) != NO_PID { return if nid % 2u32 == 0u32 { 1i32 } else { 2i32 } }
+    if native_entry(nid) is .Some(e) { return e.1 }
+    match nid {
+        NAT_CTOR_DATE => 7i32,
+        NAT_ARRBUF_SLICE | NAT_SAB_SLICE => 2i32,
+        NAT_ARRBUF_TRANSFER | NAT_ARRBUF_TRANSFER_FIXED => 0i32,
+        NAT_ARRBUF_RESIZE => 1i32,
+        NAT_CONSOLE_LOG | NAT_CONSOLE_ASSERT | NAT_OBJ_TO_STRING | NAT_ERR_TO_STRING | NAT_ITER_NEXT | NAT_ITER_SELF | NAT_ASYNC_ITER_SELF
+            | NAT_ITER_TO_ARRAY | NAT_HELPER_RETURN | NAT_WRAP_NEXT | NAT_WRAP_RETURN => 0i32,
+        _ => 1i32,
+    }
+}
+
+/// `v.constructor` of a value that is not an object, class instance or function.
+priv fn ctor_of(vm: Vm, v: u64) -> u64 {
+    if is_arr(v) { return vm.array_ctor_val }
+    if is_str(v) { return val_native(NAT_CTOR_STRING) }
+    if is_number(v) { return val_native(NAT_CTOR_NUMBER) }
+    if is_bool(v) { return val_native(NAT_CTOR_BOOLEAN) }
+    if is_big(v) { return val_native(NAT_CTOR_BIGINT) }
+    if is_symbol(v) { return val_native(NAT_CTOR_SYMBOL) }
+    if !is_ta(v) { return VAL_UNDEFINED }
+    if is_num_ta(v) { return val_native(elem_ctor(elem_kind(vm, v))) }
+    match as_ta_kind(v) {
+        TA_MAP => val_native(NAT_CTOR_MAP),
+        TA_SET => val_native(NAT_CTOR_SET),
+        TA_WEAK_MAP => val_native(NAT_CTOR_WEAK_MAP),
+        TA_WEAK_SET => val_native(NAT_CTOR_WEAK_SET),
+        TA_PROMISE => vm.promise_ctor_val,
+        _ => val_native(NAT_CTOR_REGEX),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property writes
+// ---------------------------------------------------------------------------
+
+/// Is `h`, found for the write of `key` to `oid`, a read-only property that `oid` inherits? It cannot be assigned
+/// to either.
+priv fn inherits_readonly(vm: Vm, h: PropHit, key: u32, oid: u32) -> bool {
+    h.kind == PROP_DATA && h.oid != oid && is_readonly(vm, vm.objects[h.oid.to_u64()].shape_id, key)
+}
+
+@cold
+priv fn readonly_err(mut vm: Vm, v: u64, key_id: u32) -> JsError {
+    let of: str = if is_fn(v) { "function '${fn_name(vm, v)}'" } else if is_str(v) { "string '${vm.val_to_str(v)}'" } else { "object '${receiver_label(mut vm, v)}'" }
+    refuse(mut vm, "Cannot assign to read only property '${shown_key(vm.strings[key_id.to_u64()])}' of $of")
+}
+
+/// A TypeError for a write or delete that is refused. Sloppy functions do not notice it (`vm_exec_core`).
+@cold
+priv fn refuse(mut vm: Vm, msg: str) -> JsError {
+    let e: JsError = vm_throw_type_err(mut vm, msg)
+    if e is JsError.JsThrow { val } { vm.refused_err = val }
+    e
+}
+
+/// Name of the class of object `v`, empty if it has none, and whether it has a `toString` that is not built in.
+priv fn class_name(vm: Vm, v: u64) -> (str, bool) {
+    let own_text: bool = false
+    let ctor: str = ""
+    let cur: u32 = as_id(v)
+    // Only plain values count, so that naming an object never runs a getter
+    for _ in 0u64..MAX_PROTO_DEPTH {
+        if cur == NO_PID || vm.objects[cur.to_u64()].kind == OBJ_PROXY { break }
+        if !own_text && slot_of(vm, cur.to_u64(), vm.wk.to_string).is_some() { own_text = true }
+        if slot_of(vm, cur.to_u64(), vm.wk.constructor) is .Some(sl) {
+            let c: u64 = vm.objects[cur.to_u64()].slots[sl.to_u64()]
+            if is_fn(c) { ctor = if is_native_fn(c) { ctor_name(vm, c) } else { fn_name(vm, c) } }
+            break
+        }
+        cur = vm.objects[cur.to_u64()].proto
+    }
+    (ctor, own_text)
+}
+
+/// How V8 names object `v` in such an error: "#<Foo>", or "[object Foo]" if it has a `toString` of its own.
+@cold
+priv fn receiver_label(mut vm: Vm, v: u64) -> str {
+    if is_arr(v) { return "[object Array]" }
+    if is_fn(v) { return "function" }
+    if wrapped(vm, v) is .Some(p) && is_str(p) { return "[object String]" }
+    if !is_obj(v) { return "#<Object>" }
+    let (made_by, own_text): (str, bool) = class_name(vm, v)
+    let ctor: str = if made_by.is_empty() { "Object" } else { made_by }
+    if own_text { "[object ${ctor}]" } else { "#<${ctor}>" }
+}
+
+/// Does object `oi` inherit from an object that may have read-only properties or a Proxy?
+priv fn has_readonly_proto(mut vm: Vm, oi: u64) -> bool fails { JsError } {
+    let cur: u32 = vm.objects[oi].proto
+    for i in 0u64..MAX_PROTO_DEPTH {
+        let shape: u64 = if cur == NO_PID { 0u64 } else { vm.objects[cur.to_u64()].shape_id.to_u64() }
+        if cur == NO_PID || vm.objects[cur.to_u64()].kind == OBJ_PROXY || vm.objects[cur.to_u64()].kind == OBJ_MODULE_NS || vm.shapes[shape].marked || vm.shapes[shape].level == FROZEN {
+            charge_links(mut vm, i)?
+            return cur != NO_PID
+        }
+        cur = vm.objects[cur.to_u64()].proto
+    }
+    false
+}
+
+priv fn is_prototype_accessor(name: str) -> bool { is_accessor_name(name) && name[ACC_LEN..name.len()] == "prototype" }
+
+/// Define own property `key_id` of an object value: inherited setters do not run, and a value
+/// and an accessor of the same name replace each other.
+priv fn define_prop(mut vm: Vm, obj_v: u64, key_id: u32, val: u64) fails { JsError } {
+    let kname: str = vm.strings[key_id.to_u64()].clone()
+    if !is_internal_name(kname) && (is_proxy_val(vm, obj_v) || (is_arr(obj_v) && (key_index(kname).is_some() || key_id == vm.wk.length)) || (is_num_ta(obj_v) && names_element(kname)) || (is_regex(obj_v) && key_id == vm.wk.last_index)) {
+        if !define_own(mut vm, obj_v, key_id, plain_desc(val))? { fail not_definable(mut vm, obj_v, key_id) }
+        return
+    }
+    let root: u32 = make_props(mut vm, obj_v)?
+    let oi: u64 = root.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive { return }
+    if is_fn(obj_v) && (key_id == vm.wk.prototype || is_prototype_accessor(kname)) && is_class(vm, obj_v) {
+        fail vm_throw_type_err(mut vm, "Classes may not have a static property named 'prototype'")
+    }
+    let shape: u64 = vm.objects[oi].shape_id.to_u64()
+    if (vm.shapes[shape].marked || vm.shapes[shape].level != OPEN) && !is_internal_name(kname) {
+        if !define_own(mut vm, obj_v, key_id, plain_desc(val))? { fail not_definable(mut vm, obj_v, key_id) }
+        return
+    }
+    replace_prop(mut vm, root, key_id, val)?
+}
+
+/// Give object `oid` slot `key_id`, in the place of an accessor or a value of the same name if there is one.
+priv fn replace_prop(mut vm: Vm, oid: u32, key_id: u32, val: u64) fails { JsError } {
+    let oi: u64 = oid.to_u64()
+    // A value and an accessor of the same name never have slots next to each other. So where another object got this
+    // slot after the same ones, or this object has it already, there is nothing to take away
+    let next: u32 = next_shape(vm, vm.objects[oi].shape_id, key_id)
+    if next != NO_PID && oid != vm.global_this_oid && push_slot(mut vm, oi, next, val) { return }
+    if slot_of(vm, oi, key_id) is .Some(sl) {
+        vm.objects[oi].slots[sl.to_u64()] = val; gc_wrote_obj(mut vm, oi, val)
+        return
+    }
+    let name: str = vm.strings[key_id.to_u64()].clone()
+    let old: (u32, u32) = if is_accessor_name(name) {
+        (vm.str_intern.get_cloned(name[ACC_LEN..name.len()].clone()) ?? NO_PID, NO_PID)
+    } else {
+        get_acc_pair(vm, key_id)
+    }
+    if slot_of(vm, oi, old.0).is_none() && slot_of(vm, oi, old.1).is_none() {
+        if oid == vm.global_this_oid { return add_slot(mut vm, oid, key_id, val)? }
+        return vm.obj_set_by_id_checked(oid, key_id, val)?
+    }
+    let sid: u64 = vm.objects[oi].shape_id.to_u64()
+    let keys: Vec<u32> = []
+    let slots: Vec<u64> = []
+    for i in 0u64..vm.shapes[sid].keys.len() {
+        let k: u32 = vm.shapes[sid].keys[i]
+        if k != old.0 && k != old.1 {
+            keys.push(k)
+            slots.push(vm.objects[oi].slots[i])
+        } else if !keys.contains(key_id) {
+            keys.push(key_id)
+            slots.push(val)
+        }
+    }
+    reshape_object(mut vm, oi, move keys, move slots)?
+    gc_redo_obj(mut vm, oi)
+}
+
+/// Record mutation of a built-in prototype and refuse direct assignment to its getter-only or read-only built-in properties.
+priv fn check_proto_write(mut vm: Vm, oid: u32, key_id: u32, name: str) fails { JsError } {
+    note_proto_change(mut vm, oid, key_id)
+    let owner: str = chain_owner(vm, oid)
+    if owner.is_empty() && vm.objects[oid.to_u64()].kind == OBJ_LIB_PROTO && vm.fn_objs.typed.contains(oid) { owner = "TypedArray" }
+    if owner.is_empty() { return }
+    let own_proto: u32 = proto_oid_of_owner(vm, owner)
+    if own_proto != NO_PID && (is_gone(vm, val_obj(own_proto), name) || vm.prop_find(own_proto, key_id, false).kind != PROP_NONE) { return }
+    if name != "__proto__" && !in_names(FN_POISONED, name) && has_getter(owner, name) {
+        fail refuse(mut vm, "Cannot set property ${shown_key(name)} of #<${owner}> which has only a getter")
+    }
+    if (key_id == vm.wk.sym_to_string_tag || key_id == vm.wk.sym_to_primitive || key_id == vm.wk.sym_has_instance) && has_proto_symbol(owner, name) {
+        fail readonly_err(mut vm, val_obj(oid), key_id)
+    }
+}
+
+/// Does `name` stand for an element of a typed array? Also "-1", "1.5" and "NaN", which none has.
+priv fn names_element(name: str) -> bool { name == "-0" || num_to_js_str(str_to_number_es(name)) == name }
+
+/// Fail if `v`, which has no own property `key_id`, gets one of that name from the engine that cannot be written.
+priv fn check_built_in(mut vm: Vm, v: u64, key_id: u32, name: str) fails { JsError } {
+    if is_native_fn(v) {
+        let own: u64 = native_static(vm, as_id(v), name)
+        if (own != VAL_UNDEFINED && !is_fn(own) && !(as_id(v) == NAT_CTOR_ERROR && name == "stackTraceLimit")) || key_id == vm.wk.name || key_id == vm.wk.length || (key_id == vm.wk.prototype && has_own(vm, v, name)) { fail readonly_err(mut vm, v, key_id) }
+    }
+    if !is_ta(v) { return }
+    if names_changed(vm, key_id) {
+        let poid: u32 = proto_oid_of(vm, v)
+        if poid != NO_PID && (is_gone(vm, val_obj(poid), name) || vm.prop_find(poid, key_id, false).kind != PROP_NONE) { return }
+        let owner_poid: u32 = proto_oid_of_owner(vm, type_name(vm, v))
+        if owner_poid != NO_PID && (is_gone(vm, val_obj(owner_poid), name) || vm.prop_find(owner_poid, key_id, false).kind != PROP_NONE) { return }
+    }
+    if (key_id == vm.wk.sym_to_string_tag && built_in_symbol(mut vm, v, key_id)? != VAL_UNDEFINED) || (is_num_ta(v) && name == "BYTES_PER_ELEMENT") { fail readonly_err(mut vm, v, key_id) }
+    if get_prop_slow(mut vm, v, key_id) == VAL_UNDEFINED && !(is_num_ta(v) && name == "buffer") && !(is_regex(v) && name == "source") { return }
+    fail refuse(mut vm, "Cannot set property ${name} of ${if is_map(v) || is_set(v) { "#<${ctor_name(vm, ctor_of(vm, v))}>" } else { "[object Object]" }} which has only a getter")
+}
+
+/// Write `obj_v[key_id] = val`. Returns `(SET_DONE, 0)`, `(SET_CALL, setter)`, or `(SET_PROXY, proxy)`.
+priv fn prop_set_raw(mut vm: Vm, obj_v: u64, key_id: u32, val: u64) -> (u8, u64) fails { JsError } {
+    let kname: str = if key_id.to_u64() < vm.strings.len() { vm.strings[key_id.to_u64()].clone() } else { "?" }
+    if is_private_name(kname) { return private_set(mut vm, obj_v, key_id, val)? }
+    if obj_v == VAL_NULL || obj_v == VAL_UNDEFINED {
+        let who: str = if obj_v == VAL_NULL { "null" } else { "undefined" }
+        fail vm_throw_type_err(mut vm, "Cannot set properties of ${who} (setting '${shown_key(kname)}')")
+    }
+    if is_proxy_val(vm, obj_v) { return (SET_PROXY, obj_v) }
+    if vm.is_module_namespace(obj_v) { fail readonly_err(mut vm, obj_v, key_id) }
+    if is_obj(obj_v) && as_id(obj_v) == vm.global_this_oid {
+        if has_accessor_slot(vm, vm.global_this_oid, key_id) { return inherited_setter(mut vm, vm.global_this_oid, key_id, vm.global_this_oid)? }
+        vm.obj_set_by_id_checked(vm.global_this_oid, key_id, val)?
+        return (SET_DONE, 0u64)
+    }
+    if is_arr(obj_v) && key_id == vm.wk.length {
+        set_array_length(mut vm, as_id(obj_v).to_u64(), val)?
+        return (SET_DONE, 0u64)
+    }
+    if !is_obj(obj_v) && !(is_fn(obj_v) && !is_native_fn(obj_v)) && side_prop(vm, obj_v, key_id).kind == PROP_NONE {
+        if is_regex(obj_v) && key_id == vm.wk.last_index {
+            let f: f64 = whole_num(mut vm, val)?
+            set_last_index(mut vm, as_id(obj_v), if f <= 0.0 { 0u32 } else if f >= 4_294_967_295.0 { std.u32.MAX } else { f.to_u32() })?
+            return (SET_DONE, 0u64)
+        }
+        if is_num_ta(obj_v) && names_element(kname) {
+            if holds_bigs(vm, obj_v) { let _ = to_bigint_any(mut vm, val)? }
+            return (SET_DONE, 0u64)
+        }
+        check_built_in(mut vm, obj_v, key_id, kname)?
+        if !is_extensible(vm, obj_v) { fail refuse(mut vm, "Cannot add property ${shown_key(kname)}, object is not extensible") }
+    }
+    let root: u32 = make_props(mut vm, obj_v)?
+    let ri: u64 = root.to_u64()
+    if ri >= vm.objects.len() || !vm.objects[ri].alive { return (SET_DONE, 0u64) }
+    let rkind: u8 = vm.objects[ri].kind
+    let has_own_slot: bool = slot_of(vm, ri, key_id).is_some()
+    if !has_own_slot && (is_fn(obj_v) || is_ctor_obj(vm, obj_v)) && in_names(FN_POISONED, kname) && find_prop(mut vm, root, key_id, true)?.kind == PROP_NONE {
+        let fp_gone: bool = vm.fn_objs.known_changed && vm.fn_objs.fn_proto != NO_OBJ && (is_gone(vm, vm.fn_objs.fn_proto, kname) || vm.prop_find(as_id(vm.fn_objs.fn_proto), key_id, true).kind != PROP_NONE)
+        if !fp_gone { return (SET_CALL, val_native(NAT_FN_POISON)) }
+    }
+    check_proto_write(mut vm, root, key_id, kname)?
+    if rkind == OBJ_WRAPPER && text_index(vm, root, kname).is_some() { fail readonly_err(mut vm, obj_v, key_id) }
+    if is_accessor_name(kname) { define_prop(mut vm, obj_v, key_id, val)?; return (SET_DONE, 0u64) }
+    if has_own_slot {
+        if is_fn(obj_v) && key_id == vm.wk.prototype && is_class(vm, obj_v) {
+            fail refuse(mut vm, "Cannot assign to read only property 'prototype' of class")
+        }
+    } else {
+        if vm.accessors.len() > 0u64 && (key_id == vm.wk.name || key_id == vm.wk.length) && (is_fn(obj_v) || is_ctor_obj(vm, obj_v)) {
+            let (sk, sv) = inherited_setter(mut vm, root, key_id, root)?
+            if sk != SET_DONE { return (sk, sv) }
+        }
+        if (key_id == vm.wk.name || key_id == vm.wk.length || (key_id == vm.wk.prototype && is_ctor_obj(vm, obj_v) && obj_v != vm.fn_objs.fn_proto)) && (is_fn(obj_v) || is_ctor_obj(vm, obj_v)) {
+            fail readonly_err(mut vm, obj_v, key_id)
+        } else if kname == "__proto__" && (!is_obj(obj_v) || inherits_builtins(mut vm, root)?) {
+            let root_oid: u32 = if vm.lib_protos.is_empty() { NO_PID } else { vm.lib_protos[LIB_OBJECT] }
+            let proto_custom: bool = vm.fn_objs.known_changed && root_oid != NO_PID && (is_gone(vm, val_obj(root_oid), kname) || vm.prop_find(root_oid, key_id, true).kind != PROP_NONE)
+            if !proto_custom {
+                // Assigning a primitive does nothing
+                if val == VAL_NULL || is_object_value(val) { change_proto(mut vm, obj_v, val)? }
+                return (SET_DONE, 0u64)
+            }
+            let (sk, sv) = inherited_setter(mut vm, root_oid, key_id, root)?
+            if sk != SET_DONE { return (sk, sv) }
+        } else if vm.accessors.len() > 0u64 || names_changed(vm, key_id) || has_readonly_proto(mut vm, ri)? {
+            let (sk, sv) = inherited_setter(mut vm, root, key_id, root)?
+            if sk != SET_DONE { return (sk, sv) }
+            if names_changed(vm, key_id) && (!is_obj(obj_v) || inherits_builtins(mut vm, root)?) {
+                let poid: u32 = if is_obj(obj_v) { if rkind == OBJ_DATE { proto_oid_of_owner(vm, "Date") } else { NO_PID } } else { proto_oid_of(vm, obj_v) }
+                if poid != NO_PID && poid != root {
+                    let (pk, pv) = inherited_setter(mut vm, poid, key_id, root)?
+                    if pk != SET_DONE { return (pk, pv) }
+                }
+                if !vm.lib_protos.is_empty() && root != vm.lib_protos[LIB_OBJECT] {
+                    let (rk, rv) = inherited_setter(mut vm, vm.lib_protos[LIB_OBJECT], key_id, root)?
+                    if rk != SET_DONE { return (rk, rv) }
+                }
+            }
+        }
+    }
+    if (is_native_fn(obj_v) || (is_obj(obj_v) && is_builtin_proto_obj(vm, root))) && deletes_by_mark(vm, obj_v, key_id) && slot_of(vm, root.to_u64(), key_id).is_none() && !is_gone(vm, obj_v, kname) {
+        // What the engine had there was not enumerable
+        vm.obj_set_by_id_checked(root, key_id, val)?
+        set_attr(mut vm, root, ATTR_HIDDEN, attr_ids(vm, key_id).hidden, key_id, true)?
+        return (SET_DONE, 0u64)
+    }
+    vm.obj_set_by_id_checked(root, key_id, val)?
+    (SET_DONE, 0u64)
+}
+
+/// The setter or proxy that a write of `key` to object `oid` has to invoke. Fails if `oid` inherits a property
+/// from `from` that cannot be assigned to, or has such an accessor.
+priv fn inherited_setter(mut vm: Vm, from: u32, key: u32, oid: u32) -> (u8, u64) fails { JsError } {
+    let h: PropHit = find_prop(mut vm, from, key, true)?
+    if h.kind == PROP_PROXY { return (SET_PROXY, h.val) }
+    if h.kind == PROP_CHAR || inherits_readonly(vm, h, key, oid) { fail readonly_err(mut vm, val_obj(oid), key) }
+    // An accessor made by a descriptor can have `undefined` as its setter
+    if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { return (SET_CALL, h.val) }
+    if h.kind == PROP_ACCESSOR || h.kind == PROP_HALF_ACCESSOR {
+        let of: str = if oid == NO_PID { "#<Object>" } else { receiver_label(mut vm, val_obj(oid)) }
+        fail refuse(mut vm, "Cannot set property ${shown_key(vm.strings[key.to_u64()])} of ${of} which has only a getter")
+    }
+    (SET_DONE, 0u64)
+}
+
+/// Is closure `f` a class?
+priv fn is_class(vm: Vm, f: u64) -> bool {
+    if is_native_fn(f) { return false }
+    let props: u32 = vm.closures[as_id(f).to_u64()].props_oid
+    if props == NO_PID { return false }
+    let .Some(sl) = slot_of(vm, props.to_u64(), vm.wk.prototype) else { return false }
+    let p: u64 = vm.objects[props.to_u64()].slots[sl.to_u64()]
+    is_obj(p) && vm.objects[as_id(p).to_u64()].kind == OBJ_CLASS_PROTO
+}
+
+/// `super.key = val`: returns the parent's setter/proxy still to be called with `this`, or defines the property on `this`.
+priv fn super_setter(mut vm: Vm, base: u64, this_v: u64, key_id: u32, val: u64) -> (u8, u64) fails { JsError } {
+    let root: u32 = own_props(vm, base)
+    if root != NO_PID {
+        let (sk, sv) = inherited_setter(mut vm, root, key_id, NO_PID)?
+        if sk != SET_DONE { return (sk, sv) }
+    }
+    if is_proxy_val(vm, this_v) { return (SET_PROXY, this_v) }
+    let kname: str = vm.strings[key_id.to_u64()].clone()
+    if !is_internal_name(kname) && ((is_arr(this_v) && (key_index(kname).is_some() || key_id == vm.wk.length)) || (is_num_ta(this_v) && names_element(kname)) || (is_regex(this_v) && key_id == vm.wk.last_index)) {
+        let _ = put_value(mut vm, this_v, val_str(key_id), val)?
+        return (SET_DONE, 0u64)
+    }
+    let own: u32 = make_props(mut vm, this_v)?
+    if vm.objects[own.to_u64()].kind == OBJ_WRAPPER && text_index(vm, own, kname).is_some() { fail readonly_err(mut vm, this_v, key_id) }
+    vm.obj_set_by_id_checked(own, key_id, val)?
+    (SET_DONE, 0u64)
+}
+
+/// Write a property from native code, running a setter or proxy trap if there is one.
+pub fn Vm.set_prop(mut vm: Vm, obj_v: u64, key_id: u32, val: u64) fails { JsError } {
+    let (sk, sv) = prop_set_raw(mut vm, obj_v, key_id, val)?
+    if sk == SET_PROXY {
+        proxy_set_or_throw(mut vm, sv, key_id, val, obj_v)?
+    } else if sk == SET_CALL {
+        let args: [u64; 1] = [val]
+        let _ = vm.call_val(sv, obj_v, args)?
+    }
+}
+
+@cold
+priv fn odd_prototype(mut vm: Vm) -> JsError { vm_throw_type_err(mut vm, "An array, function, Map or other built-in value as the prototype of an object is not supported") }
+
+/// Replace the prototype of object `oid`.
+priv fn set_proto(mut vm: Vm, oid: u32, proto: u64) fails { JsError } {
+    if replace_proto(mut vm, oid, proto)? { bump_proto_epoch(mut vm) }
+}
+
+/// The same without `bump_proto_epoch`, which the caller has to see to. Returns whether the prototype is a different
+/// one now.
+priv fn replace_proto(mut vm: Vm, oid: u32, proto: u64) -> bool fails { JsError } {
+    if proto != VAL_NULL && !is_object_value(proto) { fail vm_throw_type_err(mut vm, "Object prototype may only be an Object or null: ${vm.brief(proto)}") }
+    if proto != VAL_NULL && !is_obj(proto) { fail odd_prototype(mut vm) }
+    let oi: u64 = oid.to_u64()
+    if proto == VAL_NULL && object_get_proto(mut vm, val_obj(oid))? == VAL_NULL { return false }
+    if vm.objects[oi].kind == OBJ_MODULE_NS { fail vm_throw_type_err(mut vm, "Cannot set prototype of Module namespace object") }
+    if val_obj(oid) == (proto_of_ctor(mut vm, vm.object_ctor_val)?) { fail vm_throw_type_err(mut vm, "Immutable prototype object 'Object.prototype' cannot have their prototype set") }
+    let plain: bool = vm.objects[oi].kind == OBJ_PLAIN || vm.objects[oi].kind == OBJ_NULL_PROTO
+    // Plain objects reach `Object.prototype` without a prototype link
+    let next: u32 = if proto == VAL_NULL { if plain { NO_PID } else { null_proto(mut vm)? } } else if proto == (proto_of_ctor(mut vm, vm.object_ctor_val)?) { NO_PID } else { as_id(proto) }
+    let kind: u8 = if !plain { vm.objects[oi].kind } else if proto == VAL_NULL { OBJ_NULL_PROTO } else { OBJ_PLAIN }
+    if next == vm.objects[oi].proto && kind == vm.objects[oi].kind { return false }
+    write_link(mut vm, oid, next)?
+    vm.objects[oi].kind = kind
+    true
+}
+
+/// Let object `oid`, which can be the one with the properties of a function, inherit from object `next` or nothing.
+priv fn link_proto(mut vm: Vm, oid: u32, next: u32) fails { JsError } {
+    write_link(mut vm, oid, next)?
+    bump_proto_epoch(mut vm)
+}
+
+/// `link_proto` without `bump_proto_epoch`.
+priv fn write_link(mut vm: Vm, oid: u32, next: u32) fails { JsError } {
+    let oi: u64 = oid.to_u64()
+    if vm.shapes[vm.objects[oi].shape_id.to_u64()].level != OPEN { fail vm_throw_type_err(mut vm, "#<Object> is not extensible") }
+    if next != NO_PID {
+        if next == oid || chain_has(mut vm, next, oid)? { fail vm_throw_type_err(mut vm, "Cyclic __proto__ value") }
+        check_chain_depth(mut vm, next)?
+        vm.objects[next.to_u64()].is_proto = true
+    }
+    if is_builtin_proto_obj(vm, oid) { note_known_change(mut vm) }
+    vm.objects[oi].proto = next
+    if vm.iter_protos.contains(oid) { vm.fn_objs.iter_return = true }
+    gc_redo_obj(mut vm, oi)
+}
+
+/// Fail if object `oid` has so many prototypes that lookups from an object below it would give up.
+priv fn check_chain_depth(mut vm: Vm, oid: u32) fails { JsError } {
+    let cur: u32 = oid
+    for i in 1u64..MAX_PROTO_DEPTH {
+        cur = vm.objects[cur.to_u64()].proto
+        if cur == NO_PID { return charge_links(mut vm, i)? }
+    }
+    fail vm_throw_range_err(mut vm, "Prototype chain too deep")
+}
+
+/// `arr.length = n`
+priv fn set_array_length(mut vm: Vm, aid: u64, val: u64) fails { JsError } {
+    if aid >= vm.arrays.len() || !vm.arrays[aid].alive { return }
+    let f: f64 = 0.0
+    if needs_prim(val) {
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        for r in [val_arr(aid.to_u32()), val] { vm.temp_roots.push(r) }
+        // The standard converts it twice: ToUint32(val) must equal ToNumber(val)
+        let u: u32 = val_to_u32(val_f64(vm.to_num(val)?))
+        f = vm.to_num(val)?
+        if u.to_f64() != f { fail vm_throw_range_err(mut vm, "Invalid array length") }
+    } else { f = vm_num(vm, val) }
+    if arr_length_readonly(vm, aid) { fail refuse(mut vm, "Cannot assign to read only property 'length' of object '[object Array]'") }
+    if !(f >= 0.0 && f <= 4_294_967_295.0 && f == f.floor()) { fail vm_throw_range_err(mut vm, "Invalid array length") }
+    let n: u64 = f.to_u64()
+    let cur: u64 = vm.arrays[aid].elems.len()
+    if n <= cur {
+        if shrink_array_checked(mut vm, aid, n)? is .Some(at) {
+            fail refuse(mut vm, "Cannot delete property '${at}' of [object Array]")
+        }
+        return
+    }
+    grow_arr(mut vm, aid, n)?
+}
+
+// ---------------------------------------------------------------------------
+// Own keys
+// ---------------------------------------------------------------------------
+
+/// Canonical array index spelled by `s` ("0", "17", not "017"), as used for key ordering.
+priv fn key_index(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10u64 || (s.len() > 1u64 && s.byte(0) == '0') { return .None }
+    let n: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10u64 + (c - '0').to_u64()
+    }
+    if n < 4_294_967_295u64 { .Some(n) } else { .None }
+}
+
+/// Enumerable own string keys of object `oid` in JS order: integer keys ascending, then insertion order.
+/// Accessors appear under their public name.
+pub fn Vm.own_keys(mut vm: Vm, oid: u32) -> Vec<u32> fails { JsError } { vm.own_keys_of(oid, false)? }
+
+/// Slot names of the own properties with string keys of object `oid`, including the non-enumerable ones when `all`.
+pub fn Vm.own_keys_of(mut vm: Vm, oid: u32, all: bool) -> Vec<u32> fails { JsError } { own_key_ids(mut vm, oid, all, false)? }
+
+/// Slot names of the own properties of object `oid`: those with string keys, or those with symbols.
+priv fn own_key_ids(mut vm: Vm, oid: u32, all: bool, symbols: bool) -> Vec<u32> fails { JsError } {
+    let oi: u64 = oid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive { return [] }
+    // The global shape contains guest descriptors. Never enumerate the host binding table.
+    let kind: u8 = vm.objects[oi].kind
+    let sid: u64 = vm.objects[oi].shape_id.to_u64()
+    if sid >= vm.shapes.len() { return [] }
+    let raw: Vec<u32> = vm.shapes[sid].keys.clone()
+    charge_steps(mut vm, raw.len())?
+    let special: bool = false
+    let start: u64 = 0u64  // position after the hidden keys
+    for i in 0u64..raw.len() {
+        let s: str = vm.strings[raw[i].to_u64()]
+        let b: u8 = if s.is_empty() { 0u8 } else { s.byte(0) }
+        if (b >= '0' && b <= '9') || b == 1u8 { special = true }
+        if !all && b == 1u8 && s == KEY_HIDDEN_END { start = i + 1u64 }
+    }
+    if !special && symbols { return [] }
+    if !special && (all || kind == OBJ_PLAIN || kind == OBJ_NULL_PROTO || kind == OBJ_MODULE_NS) { return raw }
+    let ints: Vec<u64> = []
+    if !symbols && kind == OBJ_WRAPPER && is_str(vm.objects[oi].slots[0u64]) {
+        let n: u64 = vm.str_u16[as_id(vm.objects[oi].slots[0u64]).to_u64()].to_u64()
+        charge_steps(mut vm, n)?
+        for i in 0u64..n { ints.push((i << 32u64) | vm.intern_checked("${i}")?.to_u64()) }
+    }
+    let names: Vec<u32> = []
+    let hidden: Map<u32, u32> = Map.new()     // made non-enumerable one by one, by Object.defineProperty
+    if !all && special {
+        for k in raw {
+            let s: str = vm.strings[k.to_u64()]
+            if s.starts_with(ATTR_HIDDEN) && vm.str_intern.get_cloned(s[ACC_LEN..s.len()].clone()) is .Some(h) { hidden.insert(h, 1u32) }
+        }
+    }
+    let accessors: Map<u32, u32> = Map.new()  // a getter and a setter are one property
+    for i in start..raw.len() {
+        let k: u32 = raw[i]
+        let s: str = vm.strings[k.to_u64()].clone()
+        if !all && (kind == OBJ_FN_PROTO || kind == OBJ_CLASS_PROTO) && k == vm.wk.constructor { continue }
+        if is_accessor_name(s) {
+            s = s[ACC_LEN..s.len()].clone()
+            if s.starts_with(KEY_PRIVATE) { continue }
+            k = vm.intern_checked(s)?
+            if accessors.contains(k) { continue }
+            accessors.insert(k, 1u32)
+        } else if !symbols && is_internal_name(s) { continue }
+        if s.starts_with(KEY_SYMBOL) != symbols { continue }
+        if hidden.contains(k) || (!all && oid == vm.global_this_oid && !is_listed(vm, val_obj(oid), oid, k)) { continue }
+        if key_index(s) is .Some(n) { ints.push((n << 32u64) | k.to_u64()) } else { names.push(k) }
+    }
+    sort_u64_asc(mut ints)
+    let out: Vec<u32> = Vec.with_capacity(ints.len() + names.len())
+    for p in ints { out.push((p & 0xFFFF_FFFFu64).to_u32()) }
+    for n in names { out.push(n) }
+    out
+}
+
+/// Slot names of the enumerable own properties of any value that `Object.keys` lists, as strings.
+pub fn Vm.enum_keys(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    let out: Vec<u64> = []
+    if is_proxy_val(vm, v) {
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        let keys: Vec<u64> = proxy_own_keys(mut vm, v)?
+        for k in keys { vm.temp_roots.push(k) }
+        for k in keys {
+            if is_symbol(k) { continue }
+            let kid: u32 = made_key(mut vm, k)?
+            if proxy_get_own_prop(mut vm, v, kid)? is .Some(d) && d.enumerable {
+                out.push(val_str(kid))
+            }
+        }
+        return out
+    }
+    let oid: u32 = own_props(vm, v)
+    if is_obj(v) || is_fn(v) {
+        if oid == NO_PID { return out }
+        for k in vm.own_keys(oid)? {
+            if is_fn(v) && k == vm.wk.prototype { continue }
+            out.push(val_str(k))
+        }
+        return out
+    }
+    let n: u64 = if is_arr(v) { vm.arrays[as_id(v).to_u64()].elems.len() }
+        else if is_str(v) { vm.str_u16[as_id(v).to_u64()].to_u64() }
+        else if is_ta(v) { ta_len(vm, v) }
+        else { 0u64 }
+    charge_steps(mut vm, n)?
+    for i in 0u64..n {
+        if is_arr(v) && !arr_has_own_elem(vm, as_id(v).to_u64(), i) { continue }
+        let kid: u32 = vm.intern_checked("${i}")?
+        if is_arr(v) && oid != NO_PID && has_slot(vm, oid, attr_ids(vm, kid).hidden) { continue }
+        out.push(val_str(kid))
+    }
+    if oid != NO_PID {
+        for k in vm.own_keys(oid)? {
+            if is_arr(v) && key_index(vm.strings[k.to_u64()]) is .Some(idx) && idx < n { continue }
+            out.push(val_str(k))
+        }
+    }
+    out
+}
+
+/// Is the owning typed array `v` still in use?
+priv fn ta_alive(vm: Vm, v: u64) -> bool {
+    let tid: u64 = as_id(v).to_u64()
+    match as_ta_kind(v) {
+        TA_F32 => tid < vm.f32_alive.len() && vm.f32_alive[tid],
+        TA_F64 => tid < vm.f64_alive.len() && vm.f64_alive[tid],
+        TA_I32 => tid < vm.i32_alive.len() && vm.i32_alive[tid],
+        TA_U32 => tid < vm.u32_alive.len() && vm.u32_alive[tid],
+        TA_U16 => tid < vm.u16_alive.len() && vm.u16_alive[tid],
+        TA_I16 => tid < vm.i16_alive.len() && vm.i16_alive[tid],
+        TA_U8 => tid < vm.u8_alive.len() && vm.u8_alive[tid],
+        _ => false,
+    }
+}
+
+/// Element count of a typed array (0 for Map, Set, Promise and RegExp).
+pub fn ta_len(vm: Vm, v: u64) -> u64 {
+    let tid: u64 = as_id(v).to_u64()
+    match as_ta_kind(v) {
+        TA_F32 => vm.f32_arrays[tid].len(),
+        TA_F64 => vm.f64_arrays[tid].len(),
+        TA_I32 => vm.i32_arrays[tid].len(),
+        TA_U32 => vm.u32_arrays[tid].len(),
+        TA_U16 => vm.u16_arrays[tid].len(),
+        TA_I16 => vm.i16_arrays[tid].len(),
+        TA_U8 => vm.u8_arrays[tid].len(),
+        TA_VIEW => {
+            // The embedding program may have shortened the storage, or a resizable ArrayBuffer may have grown/shrunk
+            let w: TaView = vm.ta_views[tid]
+            let total: u64 = ta_bytes(vm, w.store)
+            let esz: u64 = ta_elem_bytes(w.kind)
+            if w.len == std.u64.MAX {
+                if w.off <= total { (total - w.off) / esz } else { 0u64 }
+            } else if !w.fixed && store_is_resizable(vm, w.store) {
+                if w.off <= total && w.len <= (total - w.off) / esz { w.len } else { 0u64 }
+            } else {
+                let fits: u64 = if w.off < total { (total - w.off) / esz } else { 0u64 }
+                if w.len < fits { w.len } else { fits }
+            }
+        },
+        _ => 0u64,
+    }
+}
+
+/// Copy the enumerable own properties of `src` onto object `dst`: by assignment (`Object.assign`), or as new
+/// own properties when `define` (`{...src}`).
+/// Enumerable own keys of `v`, symbols included, as slot names.
+priv fn copied_keys(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    let out: Vec<u64> = vm.enum_keys(v)?
+    for s in own_symbols(mut vm, v, false)? { out.push(slot_key(s)) }
+    out
+}
+
+/// The enumerable own properties of `src` while they are read one after the other: code that runs for one of them
+/// may take away the others.
+@derive(Copy)
+priv struct PropWalk {
+    src: u64
+    ran: bool   // code ran since the keys were listed
+}
+
+priv fn walk_of(src: u64) -> PropWalk { PropWalk { src, ran: false } }
+
+/// The value of the slot name `key` that `copied_keys` listed, or None when it is gone.
+priv fn walk_value(mut vm: Vm, mut w: PropWalk, key: u64) -> Option<u64> fails { JsError } {
+    if is_proxy_val(vm, w.src) {
+        w.ran = true
+        return .Some(vm.get_prop(w.src, as_id(key))?)
+    }
+    if w.ran && !is_enumerable(vm, w.src, as_id(key), vm.strings[as_id(key).to_u64()]) { return .None }
+    let oid: u32 = own_props(vm, w.src)
+    w.ran = w.ran || (oid != NO_PID && vm.prop_find(oid, as_id(key), false).kind == PROP_ACCESSOR)
+    .Some(own_value(mut vm, w.src, key)?)
+}
+
+pub fn Vm.copy_own_props(mut vm: Vm, dst: u64, src: u64, define: bool) fails { JsError } {
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(dst)
+    vm.temp_roots.push(src)
+    defer vm.temp_roots.truncate(mark)
+    // `Object.assign` calls setters that `dst` inherits
+    let copied: u64 = if is_obj(dst) && vm.objects[as_id(dst).to_u64()].proto == NO_PID { copy_in_loop(mut vm, dst, src) } else { 1000u64 }
+    if copied < 1000u64 { charge_steps(mut vm, copied)?; return }
+    let keys: Vec<u64> = copied_keys(mut vm, src)?
+    // Each key is looked for among those copied before it
+    charge_steps(mut vm, keys.len() * (keys.len() / 1024u64))?
+    for k in keys { vm.temp_roots.push(k) }
+    let held: u64 = vm.temp_roots.len()
+    let walk: PropWalk = walk_of(src)
+    for kv in keys {
+        let .Some(v) = walk_value(mut vm, mut walk, kv)? else { continue }
+        vm.temp_roots.push(v)
+        if define { define_prop(mut vm, dst, as_id(kv), v)? } else if put_value(mut vm, dst, kv, v)? { walk.ran = true }
+        vm.temp_roots.truncate(held)
+    }
+}
+
+/// Allocate a JS array holding `items`, keeping them alive while the allocation may collect garbage.
+pub fn Vm.new_array_of(mut vm: Vm, items: Vec<u64>) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    for it in items { vm.temp_roots.push(it) }
+    defer vm.temp_roots.truncate(mark)
+    let cost: u64 = 32u64 + items.len() * 8u64
+    vm.charge_mem(cost)?
+    let aid: u32 = vm.alloc_arr_charged(items.len(), cost)
+    for it in items { vm.arrays[aid.to_u64()].elems.push(it); gc_wrote_arr(mut vm, aid.to_u64(), it) }
+    val_arr(aid)
+}
+
+// ---------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------
+
+/// OP_CLASS_INIT: attach `proto_v` to class `cls` and link both to the superclass.
+priv fn op_class_init(mut vm: Vm, protos: [RuntimeProto], cls: u64, proto_v: u64, sup: u64, extends_: bool) fails { JsError } {
+    if !is_fn(cls) || is_native_fn(cls) || !is_obj(proto_v) { fail JsError.BadBytecode { msg: "class without a constructor" } }
+    let props: u32 = make_props(mut vm, cls)?
+    let pi: u64 = as_id(proto_v).to_u64()
+    vm.objects[pi].kind = OBJ_CLASS_PROTO
+    vm.obj_set_by_id_checked(props, vm.wk.prototype, proto_v)?
+    vm.obj_set_by_id_checked(as_id(proto_v), vm.wk.constructor, cls)?
+    if !extends_ { return }
+    if sup == VAL_NULL { return set_proto(mut vm, as_id(proto_v), VAL_NULL)? }
+    if is_native_fn(sup) {
+        let parent: u32 = if err_index_of_ctor(as_id(sup)) is .Some(ei) { vm.err_protos[ei] }
+            else if has_native_storage(as_id(sup)) || is_wrapper_id(as_id(sup)) || as_id(sup) == NAT_CTOR_WEAK_REF || as_id(sup) == NAT_CTOR_FIN_REG || as_id(sup) == NAT_CTOR_ARRAY_BUFFER || as_id(sup) == NAT_CTOR_SHARED_ARRAY_BUFFER { as_id(proto_of_ctor(mut vm, sup)?) }
+            else if as_id(sup) == NAT_CTOR_ITERATOR { iter_proto(mut vm, IP_ITERATOR)? }
+            else { fail vm_throw_type_err(mut vm, "Extending this built-in class is not supported") }
+        vm.objects[pi].proto = parent
+        if parent != NO_PID { vm.objects[parent.to_u64()].is_proto = true }
+        bump_proto_epoch(mut vm)
+        gc_redo_obj(mut vm, pi)
+        return set_parent_fn(mut vm, cls, sup)?
+    }
+    if is_ctor_obj(vm, sup) && sup != vm.fn_objs.fn_proto {
+        let parent: u32 = as_id(proto_of_ctor(mut vm, sup)?)
+        vm.objects[pi].proto = parent
+        if parent != NO_PID { vm.objects[parent.to_u64()].is_proto = true }
+        bump_proto_epoch(mut vm)
+        gc_redo_obj(mut vm, pi)
+        return set_parent_fn(mut vm, cls, sup)?
+    }
+    if !is_fn(sup) || !is_constructor_fn(vm, protos, sup) {
+        fail vm_throw_type_err(mut vm, "Class extends value ${vm.brief(sup)} is not a constructor or null")
+    }
+    let sup_proto: u64 = closure_prototype(mut vm, as_id(sup), GEN_NONE)?
+    if sup_proto != VAL_NULL && !is_object_value(sup_proto) { fail vm_throw_type_err(mut vm, "Class extends value does not have valid prototype property ${vm.brief(sup_proto)}") }
+    set_proto(mut vm, as_id(proto_v), sup_proto)?
+    set_parent_fn(mut vm, cls, sup)?
+}
+
+/// The constructor of class `cid` returned a primitive: base classes ignore that, derived ones throw.
+@cold
+priv fn check_derived_result(mut vm: Vm, cid: u32) fails { JsError } {
+    let proto_v: u64 = closure_prototype(mut vm, cid, GEN_NONE)?
+    if !is_obj(proto_v) || vm.objects[as_id(proto_v).to_u64()].kind != OBJ_CLASS_PROTO || vm.objects[as_id(proto_v).to_u64()].proto == NO_PID { return }
+    fail vm_throw_type_err(mut vm, "Derived constructors may only return object or undefined")
+}
+
+/// These constructors return a value backed by a typed store or table.
+priv fn has_native_storage(nid: u32) -> bool {
+    ctor_elem(nid).is_some() || nid == NAT_CTOR_MAP || nid == NAT_CTOR_SET || nid == NAT_CTOR_WEAK_MAP || nid == NAT_CTOR_WEAK_SET || nid == NAT_CTOR_PROMISE || nid == NAT_CTOR_REGEX
+}
+
+/// A subclass can unlink its prototype from the built-in (Node's SafeMap/SafePromise
+/// does this after copying methods), or a script can call Object.setPrototypeOf(v, null).
+/// Internal slots still work but no longer imply inherited properties or membership in the built-in class.
+priv fn native_props_link(vm: Vm, v: u64) -> u32 {
+    if is_arr(v) {
+        let oid: u32 = vm.arrays[as_id(v).to_u64()].props_oid
+        return if oid != NO_PID && (vm.objects[oid.to_u64()].proto != NO_PID || vm.objects[oid.to_u64()].kind == OBJ_NULL_PROTO) { oid } else { NO_PID }
+    }
+    if !is_ta(v) || !any_side_props(vm) { return NO_PID }
+    let oid: u32 = own_props(vm, v)
+    if oid != NO_PID && (vm.objects[oid.to_u64()].proto != NO_PID || vm.objects[oid.to_u64()].kind == OBJ_NULL_PROTO) { oid } else { NO_PID }
+}
+
+priv fn detached_storage(mut vm: Vm, v: u64) -> bool fails { JsError } {
+    let oid: u32 = native_props_link(vm, v)
+    oid != NO_PID && !inherits_builtins(mut vm, oid)?
+}
+
+/// Preserve the native receiver and store the prototype link in its existing
+/// property object. GC and snapshots already follow that object.
+priv fn attach_native_proto(mut vm: Vm, receiver: u64, proto: u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(receiver)
+    vm.temp_roots.push(proto)
+    defer vm.temp_roots.truncate(mark)
+    let oid: u32 = make_props(mut vm, receiver)?
+    link_proto(mut vm, oid, as_id(proto))?
+}
+
+/// OP_SUPER_CALL of a built-in constructor on `this_v`. Expects `vm.protos` to be in place.
+priv fn op_super_call(mut vm: Vm, parent: u64, args: Vec<u64>, this_v: u64) -> u64 fails { JsError } {
+    if parent == val_native(NAT_CTOR_ITERATOR) || parent == vm.object_ctor_val { return this_v }
+    if (parent == vm.promise_ctor_val || parent == vm.array_ctor_val || (is_native_fn(parent) && has_native_storage(as_id(parent)))) && is_obj(this_v) {
+        let proto: u32 = vm.objects[as_id(this_v).to_u64()].proto
+        let this_arg: u64 = if parent == val_native(NAT_CTOR_REGEX) { parent } else { VAL_UNDEFINED }
+        let made: u64 = vm.call_val(parent, this_arg, args.view_of())?
+        if proto != NO_PID { attach_native_proto(mut vm, made, val_obj(proto))? }
+        return made
+    }
+    if is_native_fn(parent) && is_wrapper_id(as_id(parent)) && is_obj(this_v) {
+        let proto: u32 = vm.objects[as_id(this_v).to_u64()].proto
+        let nid: u32 = as_id(parent)
+        if !args.is_empty() { check_wrapped_arg(mut vm, nid, args[0])? }
+        let prim: u64 = vm.call_val(parent, VAL_UNDEFINED, args.view_of())?
+        let made: u64 = wrap_value(mut vm, prim)?
+        if proto != NO_PID { link_proto(mut vm, as_id(made), proto)? }
+        return made
+    }
+    if (parent == vm.date_ctor_val || parent == val_native(NAT_CTOR_WEAK_REF) || parent == val_native(NAT_CTOR_FIN_REG) || parent == val_native(NAT_CTOR_ARRAY_BUFFER) || parent == val_native(NAT_CTOR_SHARED_ARRAY_BUFFER)) && is_obj(this_v) {
+        let proto: u32 = vm.objects[as_id(this_v).to_u64()].proto
+        let made: u64 = vm.call_val(parent, VAL_UNDEFINED, args.view_of())?
+        if proto != NO_PID { link_proto(mut vm, as_id(made), proto)? }
+        return made
+    }
+    if is_native_fn(parent) && err_index_of_ctor(as_id(parent)).is_some() && is_obj(this_v) {
+        // The stack trace starts where `new` made this error, and not in the constructors of its class
+        let i: u64 = vm.frames.len()
+        while i > 0u64 && !vm.frames[i - 1u64].is_ctor { i -= 1u64 }
+        if i > 0u64 { vm.error_class = frame_target(vm, i - 1u64) }
+        let ev: u64 = vm.call_val(parent, VAL_UNDEFINED, args.view_of())?
+        let ei: u64 = as_id(ev).to_u64()
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(ev)
+        defer vm.temp_roots.truncate(mark)
+        vm.objects[as_id(this_v).to_u64()].kind = OBJ_ERROR
+        let keys: Vec<u32> = vm.shapes[vm.objects[ei].shape_id.to_u64()].keys.clone()
+        for i in 0u64..keys.len() { vm.obj_set_by_id_checked(as_id(this_v), keys[i], vm.objects[ei].slots[i])? }
+        return this_v
+    }
+    fail vm_throw_type_err(mut vm, "Super constructor is not a constructor")
+}
+
+/// Does `inst`'s prototype chain contain object `target`? None when that takes more than `most` links to tell,
+/// or when a Proxy is encountered.
+@inline(always)
+priv fn chain_looks(vm: Vm, inst: u32, target: u32, most: u64) -> Option<bool> {
+    if vm.objects[inst.to_u64()].kind == OBJ_PROXY { return .None }
+    let cur: u32 = vm.objects[inst.to_u64()].proto
+    for _ in 0u64..most {
+        if cur == NO_PID { return .Some(false) }
+        if cur == target { return .Some(true) }
+        if vm.objects[cur.to_u64()].kind == OBJ_PROXY { return .None }
+        cur = vm.objects[cur.to_u64()].proto
+    }
+    .None
+}
+
+/// True if `inst` or any object on its prototype chain is an ES Proxy.
+priv fn chain_has_proxy(vm: Vm, inst: u32) -> bool {
+    let cur: u32 = inst
+    for _ in 0u64..MAX_PROTO_DEPTH {
+        if cur == NO_PID { return false }
+        if vm.objects[cur.to_u64()].kind == OBJ_PROXY { return true }
+        cur = vm.objects[cur.to_u64()].proto
+    }
+    false
+}
+
+/// The same for any chain, charged when it is long.
+priv fn chain_has(mut vm: Vm, inst: u32, target: u32) -> bool fails { JsError } {
+    if chain_looks(vm, inst, target, FREE_LINKS) is .Some(r) { return r }
+    let r: bool = chain_looks(vm, inst, target, MAX_PROTO_DEPTH) ?? false
+    charge_steps(mut vm, MAX_PROTO_DEPTH / 8u64)?
+    r
+}
+
+/// Turn an engine-level failure into the JS exception a script can catch. Limits (steps, time, memory,
+/// call depth) and host traps are returned unchanged, so scripts cannot swallow them.
+priv fn catchable(mut vm: Vm, move e: JsError) -> u64 fails { JsError } {
+    match e {
+        JsError.JsThrow { val } => val,
+        JsError.TypeErr { msg } => vm_make_error(mut vm, "TypeError", msg)?,
+        JsError.Syntax { msg, .. } | JsError.Compile { msg } => vm_make_error(mut vm, "SyntaxError", msg)?,
+        JsError.Runtime { msg } if msg.starts_with("JSON.parse") => vm_make_error(mut vm, "SyntaxError", msg)?,
+        _ => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Map and Set tables
+// ---------------------------------------------------------------------------
+
+/// Key under which `v` is stored in a Map or Set, or None if no table can contain it. Never allocates.
+priv fn table_key(vm: Vm, v: u64) -> Option<u64> {
+    if is_str(v) {
+        let sid: u64 = as_id(v).to_u64()
+        if vm.str_is_interned[sid] { return .Some(v) }
+        let .Some(iid) = vm.str_intern.get_cloned(vm.strings[sid]) else { return .None }
+        return .Some(val_str(iid))
+    }
+    if is_big_heap(v) { return big_table_key(vm, v) }
+    .Some(num_key(v))
+}
+
+/// Numbers that are equal under SameValueZero get one representation: -0 becomes 0, 1.0 becomes 1.
+priv fn num_key(v: u64) -> u64 {
+    if is_f64(v) {
+        let f: f64 = as_f64_raw(v)
+        if f.is_nan() { return CANON_NAN }
+        if f >= -2_147_483_648.0 && f <= 2_147_483_647.0 && f == f.trunc() { return val_int(f.to_i32()) }
+    }
+    v
+}
+
+pub fn JsMap.get(m: JsMap, key: u64) -> Option<u64> {
+    let .Some(i) = m.index.get_cloned(key) else { return .None }
+    .Some(m.vals[i])
+}
+
+/// Insert or overwrite; true if the key is new.
+pub fn JsMap.put(mut m: JsMap, key: u64, val: u64) -> bool {
+    if m.index.claim(key, m.keys.len()) is .Some(i) { m.vals[i] = val; return false }
+    m.keys.push(key)
+    m.vals.push(val)
+    if m.seqs.len() > 0u64 { m.seqs.push(m.seqs[m.seqs.len() - 1u64] + 1u64) }
+    true
+}
+
+pub fn JsMap.del(mut m: JsMap, key: u64) -> bool {
+    let .Some(i) = m.index.remove(key) else { return false }
+    m.keys[i] = VAL_TDZ
+    m.vals[i] = VAL_UNDEFINED
+    // Compact once most positions are holes, so deletes stay O(1) amortised
+    if m.keys.len() > 32u64 && m.index.len() * 2u64 < m.keys.len() {
+        let n: u64 = m.index.len()
+        let keys: Vec<u64> = Vec.with_capacity(n)
+        let vals: Vec<u64> = Vec.with_capacity(n)
+        let seqs: Vec<u64> = Vec.with_capacity(n + 1u64)
+        m.index = m.index.new_like()
+        reserve_entries(mut m.index, n)
+        for j in 0u64..m.keys.len() {
+            let k: u64 = m.keys[j]
+            if k == VAL_TDZ { continue }
+            m.index.insert(k, keys.len())
+            keys.push(k)
+            vals.push(m.vals[j])
+            seqs.push(entry_seq(m.first, m.seqs, j))
+        }
+        seqs.push(entry_seq(m.first, m.seqs, m.keys.len()))
+        m.keys = keys
+        m.vals = vals
+        m.seqs = seqs
+    }
+    true
+}
+
+/// Entries a Map or Set has room for after `clear`, so that a table filled again and again does not allocate.
+/// `release_table` keeps charging for them.
+priv const KEPT_ENTRIES: u64 = 32u64
+
+/// Remove all entries.
+pub fn JsMap.clear(mut m: JsMap) {
+    if m.keys.cap() > KEPT_ENTRIES { m.wipe(); return }
+    if m.keys.is_empty() { return }
+    m.first = entry_seq(m.first, m.seqs, m.keys.len())
+    m.seqs = []
+    m.keys.clear()
+    m.vals.clear()
+    m.index.clear()
+}
+
+/// Remove all entries and give back their storage.
+pub fn JsMap.wipe(mut m: JsMap) {
+    m.first = entry_seq(m.first, m.seqs, m.keys.len())
+    m.seqs = []
+    m.keys = []
+    m.vals = []
+    m.index = m.index.new_like()
+}
+
+pub fn JsSet.add(mut s: JsSet, key: u64) {
+    s.index.insert(key, s.items.len())
+    s.append_item(key)
+}
+
+/// Add only if absent. The position has already been checked on a hit.
+pub fn JsSet.include(mut s: JsSet, key: u64) -> bool {
+    if s.index.claim(key, s.items.len()).is_some() { return false }
+    s.append_item(key)
+    true
+}
+
+priv fn JsSet.append_item(mut s: JsSet, key: u64) {
+    s.items.push(key)
+    if s.seqs.len() > 0u64 { s.seqs.push(s.seqs[s.seqs.len() - 1u64] + 1u64) }
+}
+
+pub fn JsSet.del(mut s: JsSet, key: u64) -> bool {
+    let .Some(i) = s.index.remove(key) else { return false }
+    s.items[i] = VAL_TDZ
+    if s.items.len() > 32u64 && s.index.len() * 2u64 < s.items.len() {
+        let n: u64 = s.index.len()
+        let items: Vec<u64> = Vec.with_capacity(n)
+        let seqs: Vec<u64> = Vec.with_capacity(n + 1u64)
+        s.index = s.index.new_like()
+        reserve_entries(mut s.index, n)
+        for j in 0u64..s.items.len() {
+            let k: u64 = s.items[j]
+            if k == VAL_TDZ { continue }
+            s.index.insert(k, items.len())
+            items.push(k)
+            seqs.push(entry_seq(s.first, s.seqs, j))
+        }
+        seqs.push(entry_seq(s.first, s.seqs, s.items.len()))
+        s.items = items
+        s.seqs = seqs
+    }
+    true
+}
+
+pub fn JsSet.clear(mut s: JsSet) {
+    if s.items.cap() > KEPT_ENTRIES { s.wipe(); return }
+    if s.items.is_empty() { return }
+    s.first = entry_seq(s.first, s.seqs, s.items.len())
+    s.seqs = []
+    s.items.clear()
+    s.index.clear()
+}
+
+pub fn JsSet.wipe(mut s: JsSet) {
+    s.first = entry_seq(s.first, s.seqs, s.items.len())
+    s.seqs = []
+    s.items = []
+    s.index = s.index.new_like()
+}
+
+/// An empty table without storage that hashes keys the same way.
+priv fn KeyTable.new_like(t: KeyTable) -> KeyTable { KeyTable { keys: [], at: [], count: 0u64, s0: t.s0, s1: t.s1 } }
+
+/// Number of the entry at position `p` of a table; one past the last position gives that of the next entry.
+priv fn entry_seq(first: u64, seqs: Vec<u64>, p: u64) -> u64 { if seqs.is_empty() { first + p } else { seqs[p] } }
+
+/// Position of the first of `n` entries numbered `from` or higher; `n` if there is none.
+priv fn entry_pos(first: u64, seqs: Vec<u64>, n: u64, from: u64) -> u64 {
+    if seqs.is_empty() { return if from > first { std.num.min(from - first, n) } else { 0u64 } }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if seqs[mid] < from { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Number of entries of Map or Set `t`, not counting deleted ones, that are numbered below `from`.
+priv fn entries_before(vm: Vm, t: u64, from: u64) -> u64 {
+    let id: u64 = as_id(t).to_u64()
+    let keys: view Vec<u64> = if is_map(t) { vm.maps[id].keys } else { vm.sets[id].items }
+    let end: u64 = if is_map(t) { entry_pos(vm.maps[id].first, vm.maps[id].seqs, keys.len(), from) } else { entry_pos(vm.sets[id].first, vm.sets[id].seqs, keys.len(), from) }
+    let n: u64 = 0u64
+    for p in 0u64..end { if keys[p] != VAL_TDZ { n += 1u64 } }
+    n
+}
+
+/// Position of the first entry of Map or Set `t` numbered `from` or higher, and of the first one that is not deleted.
+priv fn table_find(vm: Vm, t: u64, from: u64) -> (u64, u64) {
+    let id: u64 = as_id(t).to_u64()
+    let keys: view Vec<u64> = if is_map(t) { vm.maps[id].keys } else { vm.sets[id].items }
+    let start: u64 = if is_map(t) { entry_pos(vm.maps[id].first, vm.maps[id].seqs, keys.len(), from) } else { entry_pos(vm.sets[id].first, vm.sets[id].seqs, keys.len(), from) }
+    let p: u64 = start
+    while p < keys.len() && keys[p] == VAL_TDZ { p += 1u64 }
+    (start, p)
+}
+
+/// Key and value at position `p` of `t`, with the number of the entry that comes next; None past the end.
+priv fn table_entry(vm: Vm, t: u64, p: u64) -> Option<(u64, u64, u64)> {
+    let id: u64 = as_id(t).to_u64()
+    if is_set(t) {
+        if p >= vm.sets[id].items.len() { return .None }
+        return .Some((vm.sets[id].items[p], vm.sets[id].items[p], entry_seq(vm.sets[id].first, vm.sets[id].seqs, p) + 1u64))
+    }
+    if p >= vm.maps[id].keys.len() { return .None }
+    .Some((vm.maps[id].keys[p], vm.maps[id].vals[p], entry_seq(vm.maps[id].first, vm.maps[id].seqs, p) + 1u64))
+}
+
+/// Advance a loop over Map or Set `t` that has visited all entries numbered below `from`: the key and value
+/// of the next one, with the number to go on from.
+priv fn table_step(mut vm: Vm, t: u64, from: u64) -> Option<(u64, u64, u64)> fails { JsError } {
+    let (start, p) = table_find(vm, t, from)
+    if p - start >= 16u64 { charge_steps(mut vm, (p - start) / 16u64)? }
+    table_entry(vm, t, p)
+}
+
+/// `map.set(key, val)`
+pub fn Vm.map_put(mut vm: Vm, mid: u64, key: u64, val: u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(key)
+    vm.temp_roots.push(val)
+    defer vm.temp_roots.truncate(mark)
+    let k: u64 = set_key_canonical(mut vm, key)?
+    if !vm.gc_stress && vm.has_room(MAP_ENTRY_BYTES) {
+        if vm.maps[mid].put(k, val) {
+            vm.charge_mem(MAP_ENTRY_BYTES)?
+            vm.maps[mid].charged[0] += MAP_ENTRY_BYTES
+        }
+        gc_redo_map(mut vm, mid)
+        return
+    }
+    if !vm.maps[mid].index.contains(k) {
+        vm.temp_roots.push(k)
+        vm.charge_mem(MAP_ENTRY_BYTES)?
+        vm.maps[mid].charged[0] += MAP_ENTRY_BYTES
+    }
+    let _ = vm.maps[mid].put(k, val)
+    gc_redo_map(mut vm, mid)
+}
+
+/// Live entries of a Map in insertion order.
+pub fn Vm.map_pairs(vm: Vm, mid: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(vm.maps[mid].index.len())
+    for i in 0u64..vm.maps[mid].keys.len() {
+        if vm.maps[mid].keys[i] != VAL_TDZ { out.push((vm.maps[mid].keys[i], vm.maps[mid].vals[i])) }
+    }
+    out
+}
+
+/// Live items of a Set in insertion order.
+pub fn Vm.set_items(vm: Vm, sid: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(vm.sets[sid].index.len())
+    for it in vm.sets[sid].items { if it != VAL_TDZ { out.push(it) } }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Conversions that may run user code
+// ---------------------------------------------------------------------------
+
+/// ToPrimitive: run the object's own or inherited `toString` / `valueOf`. Expects `vm.protos` to be in place.
+pub fn Vm.to_primitive(mut vm: Vm, v: u64, want_string: bool) -> u64 fails { JsError } {
+    // Without a hint, dates (alone) convert to a string
+    vm.to_primitive_order(v, want_string || (is_obj(v) && vm.date_ms(v).is_some()), if want_string { "string" } else { "default" })?
+}
+
+/// ToPrimitive with the number hint.
+pub fn Vm.to_number_primitive(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    let p: u64 = vm.to_primitive_order(v, false, "number")?
+    if is_symbol(p) { fail symbol_convert_err(mut vm, "number") }
+    p
+}
+
+/// ToNumber, running `valueOf` and `toString` methods.
+pub fn Vm.to_num(mut vm: Vm, v: u64) -> f64 fails { JsError } {
+    if v < TAG_OBJ { return vm_to_number(vm, v) }
+    let p: u64 = vm.to_number_primitive(v)?
+    if is_big(p) { fail big_no_number(mut vm) }
+    vm_to_number(vm, p)
+}
+
+pub fn Vm.to_primitive_order(mut vm: Vm, v: u64, str_first: bool, hint: str) -> u64 fails { JsError } {
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    if v < TAG_OBJ || is_big(v) || is_symbol(v) { return v }
+    // Dates have such a method themselves
+    let given: bool = was_added(vm, v, vm.wk.sym_to_primitive) && vm.date_ms(v).is_none()
+    if !is_obj(v) && !given && !vm.fn_objs.known_changed && !names_changed(vm, vm.wk.to_string) && own_props(vm, v) == NO_PID {
+        if is_ta(v) { charge_steps(mut vm, ta_len(vm, v))? }
+        let s: str = if is_arr(v) { array_text(mut vm, v, false)? } else { vm.val_to_str(v) }
+        return val_str(vm.alloc_dyn_str(move s)?)
+    }
+    if vm.date_ms(v).is_some() { charge_steps(mut vm, 3u64)? }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    // So do symbols, and so does their wrapper
+    if given || find_prop(mut vm, own_props(vm, v), vm.wk.sym_to_primitive, false)?.kind != PROP_NONE || (wrapped(vm, v) is .Some(p) && is_symbol(p)) {
+        let f: u64 = vm.get_prop(v, vm.wk.sym_to_primitive)?
+        if f != VAL_UNDEFINED && f != VAL_NULL {
+            if !is_callable(vm, f) { fail vm_throw_type_err(mut vm, "${vm.brief(f)} is not a function") }
+            let args: [u64; 1] = [val_str(vm.intern(hint))]
+            let r: u64 = vm.call_val(f, v, args)?
+            if !is_object_value(r) { return r }
+            fail vm_throw_type_err(mut vm, "Cannot convert object to primitive value")
+        }
+    }
+    ordinary_to_primitive(mut vm, v, str_first)?
+}
+
+/// The same with only `toString` and `valueOf`.
+priv fn ordinary_to_primitive(mut vm: Vm, v: u64, str_first: bool) -> u64 fails { JsError } {
+    for step in 0u64..2u64 {
+        let key: u32 = if (step == 0u64) == str_first { vm.wk.to_string } else { vm.wk.value_of }
+        if has_date_method(mut vm, v, key)? {
+            if call_inherited_method(mut vm, v, key, 0u64, 0u64)? is .Some(r) { return r }
+        }
+        let f: u64 = vm.get_prop(v, key)?
+        if f != (if is_obj(v) { object_method(vm, key) } else { method_value(key) }) {
+            if !is_fn(f) { continue }
+            let none: [u64; 0] = []
+            let r: u64 = vm.call_val(f, v, none)?
+            if !is_object_value(r) { return r }
+        } else if key == vm.wk.to_string {
+            let r: u64 = built_in_text(mut vm, v)?
+            if !is_object_value(r) { return r }
+        }
+    }
+    fail vm_throw_type_err(mut vm, "Cannot convert object to primitive value")
+}
+
+/// What the built-in `toString` of object `v` returns. That of arrays calls their own `join`, and that of regular
+/// expressions reads their own `source` and `flags`.
+priv fn built_in_text(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    let is_list: bool = is_arr(v) || is_num_ta(v)
+    if is_num_ta(v) { charge_steps(mut vm, ta_len(vm, v))? }
+    let s: str = if is_list && (vm.fn_objs.known_changed || side_prop(vm, v, vm.wk.join).kind != PROP_NONE) {
+        let f: u64 = vm.get_prop(v, vm.wk.join)?
+        if is_fn(f) {
+            let none: [u64; 0] = []
+            return vm.call_val(f, v, none)?
+        }
+        object_tag(mut vm, v)?
+    } else if is_arr(v) {
+        array_text(mut vm, v, false)?
+    } else if wrapped(vm, v).is_some() {
+        // That of `Object.prototype`: those of the types answer before this
+        object_tag(mut vm, v)?
+    } else if is_regex(v) && has_side_props(vm, v) {
+        let source: str = vm.to_js_str(vm.get_prop(v, vm.intern("source"))?)?
+        "/${source}/${vm.to_js_str(vm.get_prop(v, vm.intern("flags"))?)?}"
+    } else if is_list {
+        vm.val_to_str(v)
+    } else {
+        tagged_text(mut vm, v)? ?? vm.val_to_str(v)
+    }
+    val_str(vm.alloc_dyn_str(move s)?)
+}
+
+/// ToString, running user `toString` methods (also on array elements).
+pub fn Vm.to_js_str(mut vm: Vm, v: u64) -> str fails { JsError } {
+    if is_arr(v) && own_props(vm, v) == NO_PID && !vm.fn_objs.known_changed && !was_added(vm, v, vm.wk.sym_to_primitive) { return array_text(mut vm, v, false)? }
+    if v < TAG_OBJ || is_big(v) { return prim_text(mut vm, v)? }
+    let p: u64 = vm.to_primitive(v, true)?
+    if is_symbol(p) { fail symbol_convert_err(mut vm, "string") }
+    prim_text(mut vm, p)?
+}
+
+/// ToString of the primitive `v`.
+priv fn prim_text(mut vm: Vm, v: u64) -> str fails { JsError } { if is_big(v) { big_text(mut vm, v, 10u32)? } else { vm.val_to_str(v) } }
+
+/// `v` as `console.log` prints it. That never fails, except for a limit.
+priv fn console_text(mut vm: Vm, v: u64) -> str fails { JsError } {
+    if is_symbol(v) { return symbol_text(vm, v) }
+    if is_arr(v) { return array_text(mut vm, v, true)? }
+    let r: Result<str, JsError> = try vm.to_js_str(v)
+    match r {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = catchable(mut vm, move e)?
+            vm.brief(v)
+        },
+    }
+}
+
+/// `Array.prototype.toString`, or the text for `console.log` when `shown`.
+priv fn array_text(mut vm: Vm, v: u64, shown: bool) -> str fails { JsError } {
+    let aid: u64 = as_id(v).to_u64()
+    charge_steps(mut vm, vm.arrays[aid].elems.len())?
+    // Objects run their `toString`, and a long BigInt has to be charged
+    let has_obj: bool = for e in vm.arrays[aid].elems {
+        if is_ref(e) || is_big_heap(e) || e == VAL_TDZ { break true }
+    } else { false }
+    if !has_obj {
+        let s: str = vm.val_to_str(v)
+        // val_to_str stops there
+        if s.len() > MAX_STR_BYTES { fail vm_throw_range_err(mut vm, "Invalid string length") }
+        return s
+    }
+    if vm.str_visiting.contains(v) { return "" }
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    let vmark: u64 = vm.str_visiting.len()
+    vm.str_visiting.push(v)
+    defer vm.str_visiting.truncate(vmark)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    let out: str = ""
+    for i in 0u64..vm.arrays[aid].elems.len() {
+        if i >= vm.arrays[aid].elems.len() { break }
+        if out.len() > MAX_STR_BYTES { fail vm_throw_range_err(mut vm, "Invalid string length") }
+        if i > 0u64 { out.push(",") }
+        let e: u64 = arr_elem_at(mut vm, v, aid, i)?
+        if e != VAL_NULL && e != VAL_UNDEFINED { out.push(if shown { console_text(mut vm, e)? } else { vm.to_js_str(e)? }) }
+    }
+    out
+}
+
+/// `list.toLocaleString(locales, options)`, where array `list` has the elements of `recv`.
+priv fn array_locale_text(mut vm: Vm, recv: u64, list: u64, args: [u64; 2]) -> str fails { JsError } {
+    if vm.str_visiting.contains(recv) { return "" }
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    let vmark: u64 = vm.str_visiting.len()
+    vm.str_visiting.push(recv)
+    defer vm.str_visiting.truncate(vmark)
+    let mark: u64 = vm.temp_roots.len()
+    for v in [recv, list, args[0], args[1]] { vm.temp_roots.push(v) }
+    defer vm.temp_roots.truncate(mark)
+    let key: u32 = vm.intern("toLocaleString")
+    let ai: u64 = as_id(list).to_u64()
+    let n: u64 = vm.arrays[ai].elems.len()
+    charge_steps(mut vm, n)?
+    let out: str = ""
+    for i in 0u64..n {
+        if out.len() > MAX_STR_BYTES { fail vm_throw_range_err(mut vm, "Invalid string length") }
+        if i > 0u64 { out.push(",") }
+        let e: u64 = if i < vm.arrays[ai].elems.len() { arr_elem_at(mut vm, list, ai, i)? } else { VAL_UNDEFINED }
+        if e == VAL_NULL || e == VAL_UNDEFINED { continue }
+        let text: u64 = call_method_of(mut vm, e, key, args)?
+        out.push(vm.to_js_str(text)?)
+    }
+    out
+}
+
+/// `v[key](...args)`
+priv fn call_method_of(mut vm: Vm, v: u64, key: u32, args: [u64]) -> u64 fails { JsError } {
+    let f: u64 = vm.get_prop(v, key)?
+    if !is_fn(f) { fail not_a_function(mut vm, f) }
+    vm.call_val(f, v, args)?
+}
+
+/// `[object Tag]` for an object that has a `Symbol.toStringTag`.
+priv fn tagged_text(mut vm: Vm, v: u64) -> Option<str> fails { JsError } {
+    if v == VAL_UNDEFINED || v == VAL_NULL { return .None }
+    let oid: u32 = own_props(vm, v)
+    if !was_added(vm, v, vm.wk.sym_to_string_tag)
+        && (oid == NO_PID || (find_prop(mut vm, oid, vm.wk.sym_to_string_tag, false)?.kind == PROP_NONE && (!is_obj(v) || chain_owner(vm, oid).is_empty()))) { return .None }
+    let tag: u64 = vm.get_prop(v, vm.wk.sym_to_string_tag)?
+    if is_str(tag) { .Some("[object ${vm.val_to_str(tag)}]") } else { .None }
+}
+
+/// `f[Symbol.toStringTag]` of async functions and generators
+priv fn function_tag(vm: Vm, protos: [RuntimeProto], f: u64) -> Option<str> {
+    if !is_fn(f) || is_native_fn(f) { return .None }
+    let pid: u64 = vm.closures[as_id(f).to_u64()].proto_id.to_u64()
+    if pid >= protos.len() { return .None }
+    let is_gen: bool = protos[pid].gen != GEN_NONE
+    if protos[pid].gen == GEN_ASYNC { .Some("AsyncGeneratorFunction") } else if is_gen { .Some("GeneratorFunction") } else if protos[pid].is_async { .Some("AsyncFunction") } else { .None }
+}
+
+/// Is `v` an ES `arguments` object?
+pub fn Vm.is_arguments_object(vm: Vm, v: u64) -> bool { is_kind(vm, v, OBJ_ARGUMENTS) }
+
+/// `Object.prototype.toString.call(v)`
+priv fn object_tag(mut vm: Vm, v: u64) -> str fails { JsError } {
+    let is_arr_v: bool = is_array_val(mut vm, v)?
+    if tagged_text(mut vm, v)? is .Some(t) { return t }
+    if wrapped_or_proto(vm, v) is .Some(p) && !is_symbol(p) && !is_big(p) { return "[object ${type_name(vm, p)}]" }
+    let t: str = if v == VAL_UNDEFINED { "Undefined" }
+        else if v == VAL_NULL { "Null" }
+        else if is_str(v) { "String" }
+        else if is_number(v) { "Number" }
+        else if is_bool(v) { "Boolean" }
+        else if is_big(v) { "BigInt" }
+        else if is_symbol(v) { "Symbol" }
+        else if is_arr_v { "Array" }
+        else if vm.is_arguments_object(v) { "Arguments" }
+        else if is_fn(v) || is_ctor_obj(vm, v) || is_proxy_callable(vm, v) {
+            if is_fn(v) { function_tag(vm, vm.protos.view_of(), v) ?? "Function" } else { "Function" }
+        }
+        else if vm.date_ms(v).is_some() { "Date" }
+        else if vm_is_error_obj(vm, v) { "Error" }
+        else if is_ta(v) { ctor_name(vm, ctor_of(vm, v)) }
+        else { "Object" }
+    "[object ${t}]"
+}
+
+/// `charge_scan` for the own properties of any value.
+priv fn charge_keys(mut vm: Vm, v: u64) fails { JsError } { charge_scan(mut vm, own_props(vm, v))? }
+
+/// Does `v` have its own property `ks`, whose interned id is `kid`, and does `Object.keys` list it?
+priv fn is_enumerable(vm: Vm, v: u64, kid: u32, ks: str) -> bool {
+    if !has_own_key(vm, v, kid, ks) { return false }
+    if (is_arr(v) || is_num_ta(v) || is_str(v)) && key_index(ks).is_some() {
+        if is_arr(v) {
+            let aoid: u32 = vm.arrays[as_id(v).to_u64()].props_oid
+            if aoid != NO_PID && kid != NO_PID && has_slot(vm, aoid, attr_ids(vm, kid).hidden) { return false }
+        }
+        return true
+    }
+    if is_obj(v) && text_index(vm, as_id(v), ks).is_some() { return true }
+    let oid: u32 = own_props(vm, v)
+    oid != NO_PID && kid != NO_PID && is_listed(vm, v, oid, kid)
+}
+
+/// Is property `key` of `v` enumerable? Object `oid` holds it. `own_key_ids` lists all of these.
+priv fn is_listed(vm: Vm, v: u64, oid: u32, key: u32) -> bool {
+    if is_fn(v) && key == vm.wk.prototype { return false }
+    let shape: u32 = vm.objects[oid.to_u64()].shape_id
+    if vm.shapes[shape.to_u64()].marked && vm.shape_find_slot(shape, attr_ids(vm, key).hidden).is_some() { return false }
+    if oid == vm.global_this_oid { return !is_language_global(vm.strings[key.to_u64()]) }
+    let kind: u8 = vm.objects[oid.to_u64()].kind
+    if (kind == OBJ_BUILTIN_PROTO && vm.shape_find_slot(shape, vm.wk.hidden_end).is_none()) || ((kind == OBJ_FN_PROTO || kind == OBJ_CLASS_PROTO) && key == vm.wk.constructor) { return false }
+    let .Some(end) = vm.shape_find_slot(shape, vm.wk.hidden_end) else { return true }
+    if vm.shape_find_slot(shape, key) is .Some(at) { return at > end }
+    let (g, s) = get_acc_pair(vm, key)
+    (vm.shape_find_slot(shape, g) ?? 0u32) > end || (vm.shape_find_slot(shape, s) ?? 0u32) > end
+}
+
+/// Is object value `proto` on the prototype chain of `v`?
+priv fn is_prototype_of(mut vm: Vm, proto: u64, v: u64) -> bool fails { JsError } {
+    if !is_object_value(v) || proto == v { return false }
+    if is_proxy_val(vm, v) {
+        let cur: u64 = v
+        for i in 0u64..MAX_PROTO_DEPTH {
+            cur = object_get_proto(mut vm, cur)?
+            if cur == VAL_NULL { charge_links(mut vm, i)?; return false }
+            if cur == proto { charge_links(mut vm, i)?; return true }
+        }
+        return false
+    }
+    if proto == (proto_of_ctor(mut vm, vm.object_ctor_val)?) { return if is_obj(v) { inherits_builtins(mut vm, as_id(v))? } else { !detached_storage(mut vm, v)? } }
+    if is_fn(v) {
+        if proto == (proto_of_ctor(mut vm, VAL_UNDEFINED)?) { return true }
+        if !is_callable(vm, proto) { return proto == proto_of_fns(mut vm, ctor_of_fn(vm, vm.protos.view_of(), v))? }
+    } else {
+        let next: u64 = object_get_proto(mut vm, v)?
+        if next == proto || (is_num_ta(v) && is_obj(proto) && chain_has(mut vm, as_id(next), as_id(proto))?) { return true }
+        if is_proxy_val(vm, next) { return is_prototype_of(mut vm, proto, next)? }
+        if is_fn(proto) || is_arr(proto) || is_arr(v) { return false }
+    }
+    let (a, b) = (own_props(vm, v), own_props(vm, proto))
+    a != NO_PID && b != NO_PID && chain_has(mut vm, a, b)?
+}
+
+/// Does `v` have its own property with the slot name `ks`? Expects `vm.protos` to be in place.
+priv fn has_own(vm: Vm, v: u64, ks: str) -> bool { has_own_key(vm, v, vm.str_intern.get_cloned(ks) ?? NO_PID, ks) }
+
+/// The same for the property key `key` of a script.
+priv fn has_own_prop(mut vm: Vm, v: u64, key: u64) -> bool fails { JsError } {
+    if is_proxy_val(vm, v) { return proxy_get_own_prop(mut vm, v, made_key(mut vm, key)?)?.is_some() }
+    let (kid, ks) = found_key(mut vm, key)?
+    charge_keys(mut vm, v)?
+    if kid == NO_PID { has_own_key(vm, v, kid, ks) } else { has_own_key(vm, v, kid, vm.strings[kid.to_u64()]) }
+}
+
+/// `has_own` for the interned id `kid` of `ks`, which is NO_PID when it has none.
+priv fn has_own_key(vm: Vm, v: u64, kid: u32, ks: str) -> bool {
+    let oid: u32 = own_props(vm, v)
+    if oid != NO_PID && kid != NO_PID {
+        if slot_of(vm, oid.to_u64(), kid).is_some() { return true }
+        if oid == vm.global_this_oid && vm.globals.contains(kid) { return true }
+        if vm.accessors.len() > 0u64 && vm.accessors.get_cloned(kid) is .Some(p) {
+            let (g, s) = unpack_acc(p)
+            if slot_of(vm, oid.to_u64(), g).is_some() || slot_of(vm, oid.to_u64(), s).is_some() { return true }
+        }
+    }
+    if is_obj(v) && has_only_slots(vm, as_id(v)) { return false }
+    if is_gone(vm, v, ks) { return false }
+    let fn_like: bool = is_fn(v) || is_ctor_obj(vm, v)
+    if fn_like && (ks == "name" || ks == "length") { return true }
+    if fn_like && ks == KEY_SPECIES && has_species_getter(vm, v) { return true }
+    if fn_like && ks == "prototype" { return if is_native_fn(v) { as_id(v) != NAT_CTOR_PROXY && (is_constructor_id(as_id(v)) || is_wrapper_id(as_id(v)) || as_id(v) == NAT_CTOR_SYMBOL || as_id(v) == NAT_CTOR_BIGINT) } else { has_prototype(vm, vm.protos.view_of(), v) } }
+    if is_native_fn(v) && native_static(vm, as_id(v), ks) != VAL_UNDEFINED { return true }
+    if is_obj(v) {
+        let owner: str = proto_owner(vm, as_id(v))
+        return text_index(vm, as_id(v), ks).is_some() || has_method(owner, ks) || has_getter(owner, ks) || has_proto_symbol(owner, ks)
+    }
+    if is_fn(v) { return false }
+    if ks == "length" { return is_arr(v) || is_str(v) }
+    if ks == "lastIndex" { return is_regex(v) }
+    let .Some(i) = key_index(ks) else { return false }
+    if is_arr(v) { return arr_has_own_elem(vm, as_id(v).to_u64(), i) }
+    let n: u64 = if is_str(v) { vm.str_u16[as_id(v).to_u64()].to_u64() }
+        else if is_ta(v) { ta_len(vm, v) }
+        else { 0u64 }
+    i < n
+}
+
+/// Methods every object inherits. `args` start at `arg_base`.
+priv fn call_object_method(mut vm: Vm, recv: u64, name: str, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    let a0: u64 = if argc > 0u64 { vm.regs[arg_base] } else { VAL_UNDEFINED }
+    match name {
+        "hasOwnProperty" => {
+            .Some(val_bool(has_own_prop(mut vm, recv, a0)?))
+        },
+        "propertyIsEnumerable" => {
+            if is_proxy_val(vm, recv) {
+                let kid: u32 = made_key(mut vm, a0)?
+                return .Some(val_bool(proxy_get_own_prop(mut vm, recv, kid)? is .Some(d) && d.enumerable))
+            }
+            let k: str = vm.to_key_str(a0)?
+            charge_keys(mut vm, recv)?
+            .Some(val_bool(is_enumerable(vm, recv, vm.str_intern.get_cloned(k) ?? NO_PID, k)))
+        },
+        "isPrototypeOf" => .Some(val_bool(is_prototype_of(mut vm, recv, a0)?)),
+        "valueOf" => .Some(recv),
+        "toString" => .Some(built_in_text(mut vm, recv)?),
+        "toLocaleString" => {
+            let none: [u64; 0] = []
+            .Some(call_method_of(mut vm, recv, vm.wk.to_string, none)?)
+        },
+        _ => .None,
+    }
+}
+
+/// `f.call(...)`, `f.apply(...)`, `f.bind(...)`, `f.toString()`
+priv fn call_function_method(mut vm: Vm, recv: u64, name: str, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    let this_v: u64 = if argc > 0u64 { vm.regs[arg_base] } else { VAL_UNDEFINED }
+    match name {
+        "call" => {
+            let args: Vec<u64> = []
+            for i in 1u64..argc { args.push(vm.regs[arg_base + i]) }
+            .Some(vm.call_val(recv, this_v, args.view_of())?)
+        },
+        "apply" => {
+            let list: u64 = if argc > 1u64 { vm.regs[arg_base + 1u64] } else { VAL_UNDEFINED }
+            let args: Vec<u64> = if list == VAL_UNDEFINED || list == VAL_NULL { [] } else {
+                need_object(mut vm, list, "CreateListFromArrayLike")?
+                array_like_items(mut vm, list)?
+            }
+            .Some(vm.call_val(recv, this_v, args.view_of())?)
+        },
+        "bind" => {
+            let args: Vec<u64> = [recv]
+            for i in 0u64..argc { args.push(vm.regs[arg_base + i]) }
+            if argc == 0u64 { args.push(VAL_UNDEFINED) }
+            let mark: u64 = vm.temp_roots.len()
+            for a in args { vm.temp_roots.push(a) }
+            defer vm.temp_roots.truncate(mark)
+            let h: u64 = js_helper(mut vm, JS_BIND)?
+            let bound: u64 = vm.call_val(h, VAL_UNDEFINED, args.view_of())?
+            if !is_fn(bound) || is_native_fn(bound) { fail js_runtime_err("invalid built-in helper") }
+            vm.temp_roots.push(bound)
+            let fname: u64 = vm.get_prop(recv, vm.wk.name)?
+            vm.temp_roots.push(fname)
+            let lv: u64 = vm.get_prop(recv, vm.wk.length)?
+            let flen: f64 = if is_number(lv) { to_integer_or_inf(vm, lv) } else { 0.0 }
+            let left: f64 = flen - (args.len() - 2u64).to_f64()
+            let props: u32 = make_props(mut vm, bound)?
+            let shown: u64 = val_str(vm.alloc_dyn_str("bound ${if is_str(fname) { vm.val_to_str(fname) } else { "" }}")?)
+            vm.temp_roots.push(shown)
+            vm.obj_set_by_id_checked(props, vm.intern_checked(KEY_NAME)?, shown)?
+            vm.obj_set_by_id_checked(props, vm.intern_checked(KEY_LENGTH)?, val_f64(if left > 0.0 { left } else { 0.0 }))?
+            let given: Vec<u64> = [recv]
+            for i in 2u64..args.len() { given.push(args[i]) }
+            let list: u64 = vm.new_array_of(given)?
+            vm.temp_roots.push(list)
+            vm.obj_set_by_id_checked(props, vm.intern_checked(KEY_BOUND)?, list)?
+            .Some(bound)
+        },
+        "toString" => .Some(val_str(vm.alloc_dyn_str(vm.val_to_str(recv))?)),
+        _ => .None,
+    }
+}

@@ -27,14 +27,14 @@ fn append_complete(mut text: str, mut fragment: std.bytes.Bytes, input: std.byte
     let start = 0u64
     if out.len() > 8192u64 {
         start = out.len() - 8192u64
-        while start < out.len() && out.byte(start - 1u64) != 10u8 { start += 1u64 }
+        while start > 0u64 && start < out.len() && out.byte(start - 1u64) != 10u8 { start += 1u64 }
     }
     text = out.to_str_range(start, out.len()) catch { _ => "" }
 }
 
 pub fn drain_core_logs(mut logs: ManagedLogs, mut child: std.sys.IoChild) {
     let rounds = 0u64
-    while rounds < 4u64 {
+    while rounds < 64u64 {
         let stdout = std.bytes.Bytes.new()
         let stderr = std.bytes.Bytes.new()
         let n = child.read_stdout_within(mut stdout, 0u64) catch { _ => 0u64 }

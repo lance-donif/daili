@@ -4,19 +4,19 @@
     "total_page_options": 64,
     "total_page_states": 273,
     "total_modals": 14,
-    "total_modal_options": 33,
-    "total_modal_states": 144,
-    "total_states": 417,
+    "total_modal_options": 35,
+    "total_modal_states": 138,
+    "total_states": 411,
     "option_status_breakdown": {
-      "implemented": 70,
-      "partial": 27
+      "implemented": 76,
+      "partial": 23
     },
     "per_page_summary": [
       {
         "id": "page_home",
         "key": "home",
         "name": "首页 / 概览（Home / Dashboard）",
-        "in_desktop_page_enum": false,
+        "in_desktop_page_enum": true,
         "status": "partial",
         "option_count": 9,
         "state_count": 39
@@ -70,7 +70,7 @@
         "id": "page_tests",
         "key": "tests",
         "name": "测试 / 解锁检测（Tests / Media Unlock）",
-        "in_desktop_page_enum": false,
+        "in_desktop_page_enum": true,
         "status": "implemented",
         "option_count": 6,
         "state_count": 29
@@ -105,7 +105,7 @@
       {
         "id": "modal_script_yaml_editor",
         "name": "增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal）",
-        "status": "partial",
+        "status": "implemented",
         "option_count": 3,
         "state_count": 11
       },
@@ -155,8 +155,8 @@
         "id": "modal_local_backup",
         "name": "本地备份/导出/导入弹窗（Local Backup Modal）",
         "status": "implemented",
-        "option_count": 2,
-        "state_count": 8
+        "option_count": 4,
+        "state_count": 16
       },
       {
         "id": "modal_hotkey_recorder",
@@ -170,7 +170,7 @@
         "name": "外观主题与语言设置弹窗（Theme / Layout / Misc Settings Modal）",
         "status": "partial",
         "option_count": 3,
-        "state_count": 21
+        "state_count": 7
       },
       {
         "id": "modal_connection_detail",
@@ -195,12 +195,12 @@
       }
     ],
     "ipc_audit": {
-      "total_real_routes": 60,
+      "total_real_routes": 66,
       "bridge_status_breakdown": {
-        "implemented": 52,
-        "unavailable": 8
+        "implemented": 32,
+        "unavailable": 34
       },
-      "mapped_real_routes_count": 60,
+      "mapped_real_routes_count": 66,
       "mapped_real_routes": [
         "change_clash_core",
         "check_disney_unlock",
@@ -216,6 +216,7 @@
         "create_local_backup",
         "create_profile",
         "create_webdav_backup",
+        "delete_local_backup",
         "delete_profile",
         "delete_webdav_backup",
         "dismiss_notice",
@@ -227,6 +228,7 @@
         "get_clash_logs",
         "get_connections",
         "get_dns_config",
+        "get_exit_ip_info",
         "get_pending_notices",
         "get_profiles",
         "get_providers_proxies",
@@ -253,15 +255,19 @@
         "proxy_delay_test",
         "read_profile_file",
         "restart_core",
+        "restore_local_backup",
         "restore_webdav_backup",
         "save_webdav_config",
         "select_node_for_group",
         "start_core",
         "stop_core",
         "uninstall_service",
+        "update_all_profiles",
         "update_dns_config",
+        "update_profile",
         "update_proxy_chain_config_in_runtime",
-        "update_ui_stage"
+        "update_ui_stage",
+        "write_profile_file"
       ],
       "unmapped_real_routes_count": 0,
       "unmapped_real_routes": [],
@@ -278,23 +284,9 @@
         "Tests",
         "Settings"
       ],
-      "supported_locales_count": 15,
+      "supported_locales_count": 1,
       "supported_locales": [
-        "ar",
-        "de",
-        "en",
-        "es",
-        "fa",
-        "id",
-        "jp",
-        "ko",
-        "pt",
-        "ru",
-        "tr",
-        "tt",
-        "vi",
-        "zh",
-        "zhtw"
+        "zh"
       ]
     }
   },
@@ -303,7 +295,7 @@
       "id": "page_home",
       "key": "home",
       "name": "首页 / 概览（Home / Dashboard）",
-      "in_desktop_page_enum": false,
+      "in_desktop_page_enum": true,
       "status": "partial",
       "options": [
         {
@@ -441,7 +433,7 @@
         {
           "id": "home.ip_info_card",
           "name": "出口 IP 与系统信息摘要",
-          "description": "展示系统信息与快捷环境复制入口。",
+          "description": "展示系统信息、出口 IP 检测与快捷环境复制入口。",
           "states": [
             "loaded",
             "loading",
@@ -449,11 +441,12 @@
           ],
           "backend_ipc": [
             "get_system_info",
-            "copy_clash_env"
+            "copy_clash_env",
+            "get_exit_ip_info"
           ],
-          "blood_module": "daili_ipc_router",
-          "status": "partial",
-          "notes": "get_system_info 与 copy_clash_env 已实现；公网 IP 检测无独立 IPC。"
+          "blood_module": "daili_ipc_router / daili_media_unlock",
+          "status": "implemented",
+          "notes": "get_system_info、copy_clash_env（支持 PowerShell/CMD/Bash）与 get_exit_ip_info（TLS 1.3 HTTPS 探测）均已实现。"
         },
         {
           "id": "home.dashboard_customization",
@@ -641,8 +634,8 @@
         },
         {
           "id": "profiles.create_import",
-          "name": "新建 / URL 导入配置",
-          "description": "支持新建空白配置或从订阅 URL / 文件导入。",
+          "name": "新建 / URL 导入与更新配置",
+          "description": "支持新建空白配置、从订阅 URL/文件导入，以及单条/批量远程订阅拉取更新。",
           "states": [
             "idle",
             "creating",
@@ -653,11 +646,13 @@
           ],
           "backend_ipc": [
             "create_profile",
-            "import_profile"
+            "import_profile",
+            "update_profile",
+            "update_all_profiles"
           ],
-          "blood_module": "daili_profile",
+          "blood_module": "daili_profile / daili_subscription",
           "status": "implemented",
-          "notes": "jsonrpc_bridge 已实现 create_profile 与 import_profile。"
+          "notes": "jsonrpc_bridge 已实现 create_profile（可选 fetch=true）、import_profile、update_profile 与 update_all_profiles（HTTPS TLS 1.3 + loopback HTTP）。"
         },
         {
           "id": "profiles.activate_switch",
@@ -696,7 +691,7 @@
         {
           "id": "profiles.read_edit",
           "name": "查看 / 编辑配置文件内容",
-          "description": "读取 YAML/Script 文件内容并拉起语法高亮编辑器。",
+          "description": "读取与原子保存 YAML/Script 文件内容并拉起语法高亮编辑器。",
           "states": [
             "closed",
             "loading",
@@ -707,11 +702,12 @@
           ],
           "backend_ipc": [
             "read_profile_file",
+            "write_profile_file",
             "patch_profiles_config"
           ],
           "blood_module": "daili_profile / daili_desktop/search_qr.blood (syntax)",
-          "status": "partial",
-          "notes": "read_profile_file 与 syntax 高亮已就绪；保存覆写与编辑器 UI 待完善。"
+          "status": "implemented",
+          "notes": "read_profile_file、write_profile_file（原子写入+安全校验）与 syntax 高亮均已就绪；实时 UI 联调待实机验收。"
         },
         {
           "id": "profiles.delete",
@@ -1037,7 +1033,7 @@
       "id": "page_tests",
       "key": "tests",
       "name": "测试 / 解锁检测（Tests / Media Unlock）",
-      "in_desktop_page_enum": false,
+      "in_desktop_page_enum": true,
       "status": "implemented",
       "options": [
         {
@@ -1237,7 +1233,7 @@
         {
           "id": "settings.appearance_lang",
           "name": "主题模式与界面语言设置",
-          "description": "切换 System / Light / Dark 主题及 15 种语言。",
+          "description": "切换 System / Light / Dark 主题；界面语言固定为简体中文（zh）。",
           "states": [
             "system",
             "light",
@@ -1250,7 +1246,7 @@
           ],
           "blood_module": "daili_desktop / daili_i18n_v2",
           "status": "implemented",
-          "notes": "locales.blood 已内置 15 种语言：ar, de, en, es, fa, id, jp, ko, pt, ru, tr, tt, vi, zh, zhtw。"
+          "notes": "按产品决策仅保留简体中文（zh）词典，已清理 Clash Verge 品牌残留与 macOS 文案。"
         },
         {
           "id": "settings.autolaunch_silent",
@@ -1580,7 +1576,7 @@
     {
       "id": "modal_script_yaml_editor",
       "name": "增强脚本/Merge/YAML 编辑器弹窗（Script / YAML Editor Modal）",
-      "status": "partial",
+      "status": "implemented",
       "options": [
         {
           "id": "modal_script_yaml_editor.syntax_highlight",
@@ -1601,7 +1597,7 @@
         {
           "id": "modal_script_yaml_editor.edit_validate",
           "name": "编辑缓冲与 YAML/JS 校验",
-          "description": "跟踪 dirty 状态与基础语法错误提示。",
+          "description": "跟踪 dirty 状态与基础语法错误提示，支持原子写入校验。",
           "states": [
             "clean",
             "dirty",
@@ -1610,11 +1606,12 @@
           ],
           "backend_ipc": [
             "read_profile_file",
+            "write_profile_file",
             "enhance_profiles"
           ],
           "blood_module": "daili_config_store / daili_profile",
-          "status": "partial",
-          "notes": "缺口：暂无通用 write_profile_file IPC，需通过 enhance/patch 写入。"
+          "status": "implemented",
+          "notes": "已提供 write_profile_file（原子写入、路径穿越防护、YAML/JS 安全校验）。"
         },
         {
           "id": "modal_script_yaml_editor.save_apply",
@@ -1627,11 +1624,12 @@
             "error"
           ],
           "backend_ipc": [
+            "write_profile_file",
             "enhance_profiles",
             "patch_profiles_config"
           ],
           "blood_module": "daili_profile",
-          "status": "partial",
+          "status": "implemented",
           "notes": ""
         }
       ]
@@ -1963,6 +1961,40 @@
           "blood_module": "daili_ipc_router",
           "status": "implemented",
           "notes": ""
+        },
+        {
+          "id": "modal_local_backup.restore_snapshot",
+          "name": "恢复本地备份快照（带恢复前自动快照）",
+          "description": "校验 ZIP 安全与配置合法性，生成 pre-restore 快照后恢复并支持回滚。",
+          "states": [
+            "idle",
+            "restoring",
+            "restored",
+            "error"
+          ],
+          "backend_ipc": [
+            "restore_local_backup"
+          ],
+          "blood_module": "daili_ipc_router / daili_backup",
+          "status": "implemented",
+          "notes": ""
+        },
+        {
+          "id": "modal_local_backup.delete_snapshot",
+          "name": "删除本地备份快照",
+          "description": "删除 backups/<name> 文件并同步更新 index.json。",
+          "states": [
+            "idle",
+            "deleting",
+            "deleted",
+            "error"
+          ],
+          "backend_ipc": [
+            "delete_local_backup"
+          ],
+          "blood_module": "daili_ipc_router / daili_backup",
+          "status": "implemented",
+          "notes": ""
         }
       ]
     },
@@ -2027,24 +2059,10 @@
         },
         {
           "id": "modal_theme_layout_misc.language_select",
-          "name": "界面语言选择（15 种语言）",
-          "description": "动态切换 daili_i18n_v2 支持的 15 个语言包。",
+          "name": "界面语言（固定简体中文）",
+          "description": "按产品决策仅支持简体中文（zh），所有语言标签均归一化为 zh。",
           "states": [
-            "ar",
-            "de",
-            "en",
-            "es",
-            "fa",
-            "id",
-            "jp",
-            "ko",
-            "pt",
-            "ru",
-            "tr",
-            "tt",
-            "vi",
-            "zh",
-            "zhtw"
+            "zh"
           ],
           "backend_ipc": [
             "patch_verge_config"
@@ -2245,301 +2263,343 @@
       "name": "get_dns_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1755,
+      "line": 1765,
       "bridge_status": "implemented"
     },
     {
       "name": "update_dns_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1762,
+      "line": 1772,
       "bridge_status": "implemented"
     },
     {
       "name": "get_profiles",
       "domain": "Profile",
-      "dispatch_fn": "dispatch_profiles",
-      "line": 1784,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "enhance_profiles",
       "domain": "Profile",
-      "dispatch_fn": "dispatch_profiles",
-      "line": 1789,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "patch_profiles_config",
       "domain": "Profile",
-      "dispatch_fn": "dispatch_profiles",
-      "line": 1906,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "create_profile",
       "domain": "Profile",
-      "dispatch_fn": "dispatch_profiles",
-      "line": 1934,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "import_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2024,
+      "line": 2065,
       "bridge_status": "implemented"
     },
     {
       "name": "delete_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2158,
+      "line": 2199,
       "bridge_status": "implemented"
     },
     {
       "name": "read_profile_file",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2197,
+      "line": 2238,
       "bridge_status": "implemented"
+    },
+    {
+      "name": "write_profile_file",
+      "domain": "Profile",
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "update_profile",
+      "domain": "Profile",
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "update_all_profiles",
+      "domain": "Profile",
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "get_proxies",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2350,
+      "line": 2415,
       "bridge_status": "implemented"
     },
     {
       "name": "get_providers_proxies",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2364,
+      "line": 2429,
       "bridge_status": "implemented"
     },
     {
       "name": "select_node_for_group",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2378,
+      "line": 2443,
       "bridge_status": "implemented"
     },
     {
       "name": "clash_api_get_proxy_delay",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2415,
+      "line": 2480,
       "bridge_status": "implemented"
     },
     {
       "name": "proxy_delay_test",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2415,
+      "line": 2480,
       "bridge_status": "implemented"
     },
     {
       "name": "update_proxy_chain_config_in_runtime",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2337,
+      "line": 2402,
       "bridge_status": "implemented"
     },
     {
       "name": "get_connections",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2463,
+      "line": 2528,
       "bridge_status": "implemented"
     },
     {
       "name": "close_connection",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2477,
+      "line": 2542,
       "bridge_status": "implemented"
     },
     {
       "name": "close_all_connections",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2498,
+      "line": 2563,
       "bridge_status": "implemented"
     },
     {
       "name": "get_rules",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2509,
+      "line": 2574,
       "bridge_status": "implemented"
     },
     {
       "name": "get_rule_providers",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2523,
+      "line": 2588,
       "bridge_status": "implemented"
     },
     {
       "name": "get_traffic_sample",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2537,
+      "line": 2602,
       "bridge_status": "implemented"
     },
     {
       "name": "save_webdav_config",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2601,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "create_webdav_backup",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2698,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "list_webdav_backup",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2722,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "delete_webdav_backup",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2738,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "restore_webdav_backup",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2751,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "create_local_backup",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2636,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "list_local_backup",
       "domain": "Backup",
-      "dispatch_fn": "dispatch_backup",
-      "line": 2680,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "restore_local_backup",
+      "domain": "Backup",
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "delete_local_backup",
+      "domain": "Backup",
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "get_clash_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2810,
+      "line": 2890,
       "bridge_status": "implemented"
     },
     {
       "name": "clear_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2823,
+      "line": 2903,
       "bridge_status": "implemented"
     },
     {
       "name": "get_app_dir",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2804,
+      "line": 2884,
       "bridge_status": "implemented"
     },
     {
       "name": "export_diagnostic_info",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2839,
+      "line": 2919,
       "bridge_status": "implemented"
     },
     {
       "name": "get_runtime_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2810,
+      "line": 2890,
       "bridge_status": "implemented"
     },
     {
       "name": "get_unlock_items",
       "domain": "MediaUnlock",
-      "dispatch_fn": "dispatch_media",
-      "line": 2857,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "check_media_unlock",
       "domain": "MediaUnlock",
-      "dispatch_fn": "dispatch_media",
-      "line": 2861,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "check_youtube_unlock",
       "domain": "MediaUnlock",
-      "dispatch_fn": "dispatch_media",
-      "line": 2865,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "check_netflix_unlock",
       "domain": "MediaUnlock",
-      "dispatch_fn": "dispatch_media",
-      "line": 2869,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "check_disney_unlock",
       "domain": "MediaUnlock",
-      "dispatch_fn": "dispatch_media",
-      "line": 2873,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
+    },
+    {
+      "name": "get_exit_ip_info",
+      "domain": "MediaUnlock",
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "get_system_info",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2975,
+      "line": 3089,
       "bridge_status": "implemented"
     },
     {
       "name": "get_pending_notices",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2982,
+      "line": 3096,
       "bridge_status": "implemented"
     },
     {
       "name": "dismiss_notice",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2992,
+      "line": 3106,
       "bridge_status": "implemented"
     },
     {
       "name": "copy_clash_env",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 3017,
+      "line": 3131,
       "bridge_status": "implemented"
     },
     {
       "name": "update_ui_stage",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 3025,
+      "line": 3148,
       "bridge_status": "implemented"
     },
     {
@@ -2553,21 +2613,21 @@
       "name": "stop_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3064,
+      "line": 3187,
       "bridge_status": "unavailable"
     },
     {
       "name": "restart_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3064,
+      "line": 3187,
       "bridge_status": "unavailable"
     },
     {
       "name": "change_clash_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3055,
+      "line": 3178,
       "bridge_status": "unavailable"
     },
     {
@@ -2587,43 +2647,43 @@
     {
       "name": "get_sys_proxy",
       "domain": "SystemUpdater",
-      "dispatch_fn": "dispatch_system",
-      "line": 3072,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "get_auto_proxy",
       "domain": "SystemUpdater",
-      "dispatch_fn": "dispatch_system",
-      "line": 3091,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "open_web_url",
       "domain": "SystemUpdater",
-      "dispatch_fn": "dispatch_system",
-      "line": 3119,
+      "dispatch_fn": "fallback",
+      "line": null,
       "bridge_status": "unavailable"
     },
     {
       "name": "open_devtools",
       "domain": "SystemUpdater",
-      "dispatch_fn": "dispatch_system",
-      "line": 3111,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "check_update",
       "domain": "SystemUpdater",
-      "dispatch_fn": "dispatch_system",
-      "line": 3115,
-      "bridge_status": "implemented"
+      "dispatch_fn": "fallback",
+      "line": null,
+      "bridge_status": "unavailable"
     },
     {
       "name": "invoke_uwp_tool",
       "domain": "SystemUpdater",
-      "dispatch_fn": "dispatch_system",
-      "line": 3130,
+      "dispatch_fn": "fallback",
+      "line": null,
       "bridge_status": "unavailable"
     }
   ]

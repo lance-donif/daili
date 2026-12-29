@@ -1,0 +1,2211 @@
+namespace bloodjs
+
+// Built-in functions that may call back into JS: JSON, Map, Set, typed arrays, RegExp results and Object statics.
+
+/// ToString of argument `i`, `"undefined"` when missing.
+priv fn str_arg(mut vm: Vm, arg_base: u64, argc: u64, i: u64) -> str fails { JsError } {
+    if i < argc { vm.to_js_str(vm.regs[arg_base + i])? } else { "undefined" }
+}
+
+priv fn arg_or_undef(vm: Vm, arg_base: u64, argc: u64, i: u64) -> u64 { if i < argc { vm.regs[arg_base + i] } else { VAL_UNDEFINED } }
+
+/// ToIntegerOrInfinity of argument `i`, or `dflt` when missing or undefined.
+priv fn int_arg(vm: Vm, arg_base: u64, argc: u64, i: u64, dflt: f64) -> f64 {
+    let v: u64 = arg_or_undef(vm, arg_base, argc, i)
+    if v == VAL_UNDEFINED { dflt } else { to_integer_or_inf(vm, v) }
+}
+
+/// ToIntegerOrInfinity of any value, which can run code of the script.
+priv fn whole_num(mut vm: Vm, v: u64) -> f64 fails { JsError } {
+    if v < TAG_OBJ { return to_integer_or_inf(vm, v) }
+    let n: f64 = vm.to_num(v)?
+    to_integer_or_inf(vm, val_f64(n))
+}
+
+/// Position argument of a string method, clamped to the string, as a byte offset.
+priv fn pos_arg(vm: Vm, s: str, arg_base: u64, argc: u64, i: u64, dflt: f64) -> u64 {
+    let f: f64 = int_arg(vm, arg_base, argc, i, dflt)
+    if f <= 0.0 { 0u64 } else if f >= s.len().to_f64() { s.len() } else { byte_of_unit(s, f.to_u64()) }
+}
+
+// ---------------------------------------------------------------------------
+// JSON.stringify
+// ---------------------------------------------------------------------------
+
+priv struct JsonWriter {
+    out: std.bytes.Bytes
+    seen: Vec<u64>      // the objects around the value being written
+    keys: Vec<u64>      // the keys by which each of them is in the one before it: a string, or the index in an array
+    key: u64            // that of the value being written
+    indent: str
+    replacer: PairCallback
+    only: Vec<(u64, bool)>  // filter keys and whether a plain object can omit each one
+    filtered: bool
+    max_bytes: u64
+}
+
+/// Check the implicit prototypes once per serialization. Looking up slots
+/// without calling getters lets the generic writer perform all observable work.
+priv fn plain_json_prototypes(vm: Vm) -> bool {
+    if vm.lib_protos.is_empty() { return true }
+    vm.prop_find(vm.lib_protos[LIB_OBJECT], vm.wk.to_json, false).kind == PROP_NONE &&
+        vm.prop_find(vm.lib_protos[LIB_ARRAY], vm.wk.to_json, false).kind == PROP_NONE
+}
+
+// A proxy for an array can expose an arbitrary length. Snapshot it
+// once. JSON visits the elements one at a time, so a getter can throw
+// long before we would reach the declared length or the step limit.
+priv fn json_proxy_length(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    let length: u64 = vm.get_prop(v, vm.wk.length)?
+    let n: f64 = whole_num(mut vm, length)?
+    if n > 0.0 { std.num.min(n, 9_007_199_254_740_991.0).to_u64() } else { 0u64 }
+}
+
+/// `JSON.stringify(v, replacer, space)`, or None when that is `undefined`.
+pub fn Vm.json_text(mut vm: Vm, v: u64, replacer: u64, space: u64) -> Option<str> fails { JsError } {
+    let max_bytes: u64 = if vm.memory_limit > 0u64 && vm.memory_limit < MAX_STR_BYTES { vm.memory_limit } else { MAX_STR_BYTES }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if max_bytes < 256u64 { max_bytes } else { 1024u64 })
+    let seen: Vec<u64> = Vec.with_capacity(8)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    vm.temp_roots.push(replacer)
+    defer vm.temp_roots.truncate(mark)
+    // Replacer keys are a snapshot. Read getters, proxy traps and
+    // wrapper conversions in order, before converting the space value.
+    let callable: bool = is_callable(vm, replacer)
+    let filtered: bool = !callable && is_object_value(replacer) && is_array_val(mut vm, replacer)?
+    let only: Vec<(u64, bool)> = []
+    if filtered {
+        let known: KeyTable = KeyTable.with_key(vm.sip_key)
+        let array: bool = is_arr(replacer)
+        let list: u64 = as_id(replacer).to_u64()
+        let n: u64 = if array { vm.arrays[list].elems.len() } else { json_proxy_length(mut vm, replacer)? }
+        if array { charge_steps(mut vm, n)? }
+        for i in 0u64..n {
+            if !array { charge_steps(mut vm, 1u64)? }
+            let k: u64 = if array { arr_elem_at(mut vm, replacer, list, i)? } else { like_item(mut vm, replacer, i)? }
+            if !is_str(k) && !is_number(k) && !(wrapped(vm, k) is .Some(p) && (is_str(p) || is_number(p))) { continue }
+            let inner: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(k)
+            let id: u64 = val_str(vm.intern_checked(slot_name(vm.to_js_str(k)?))?)
+            vm.temp_roots.truncate(inner)
+            if !known.contains(id) {
+                known.insert(id, 1u64)
+                only.push((id, !answers_to(vm, as_id(id))))
+                vm.temp_roots.push(id)
+            }
+        }
+    }
+    let gap: u64 = json_unwrapped(mut vm, space)?
+    let indent: str = json_indent(vm, gap)
+    if v == VAL_UNDEFINED && !callable { return .None }
+    if !callable && !filtered && indent.is_empty() && plain_json_prototypes(vm) {
+        let work: u64 = 0u64
+        let plain: Result<bool, JsError> = try json_compact(vm, v, mut out, vm.start_depth(MAX_JSON_DEPTH, JSON_TEXT_FRAME), mut seen, max_bytes, mut work)
+        charge_steps(mut vm, work + out.len() / 256u64)?
+        if plain? { return .Some(out.to_str() ?? "null") }
+        out.clear()
+        seen.clear()
+    }
+    let cb: PairCallback = pair_callback(mut vm, if callable { replacer } else { VAL_UNDEFINED })
+    let w: JsonWriter = JsonWriter { out, seen, keys: [], key: VAL_UNDEFINED, indent, replacer: move cb, only: move only, filtered, max_bytes }
+    let holder: u64 = VAL_UNDEFINED
+    if callable {
+        vm.charge_mem(80u64)?
+        let h: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 80u64)
+        holder = val_obj(h)
+        vm.temp_roots.push(holder)
+        vm.obj_set_by_id_checked(h, vm.intern(""), v)?
+    }
+    let pv: u64 = json_prepare(mut vm, mut w, holder, VAL_UNDEFINED, v)?
+    if json_omits(vm, pv) { return .None }
+    json_write(mut vm, mut w, pv, 0u64)?
+    .Some(w.out.to_str() ?? "null")
+}
+
+priv fn json_indent(vm: Vm, space: u64) -> str {
+    if is_number(space) {
+        let n: f64 = to_integer_or_inf(vm, space)
+        return if n < 1.0 { "" } else if n >= 10.0 { "          " } else { "          "[0u64..n.to_u64()].clone() }
+    }
+    if is_str(space) { return str_utf16_slice(vm.val_to_str(space), 0u64, 10u64) }
+    ""
+}
+
+/// Values JSON leaves out of objects and writes as `null` in arrays.
+priv fn json_omits(vm: Vm, v: u64) -> bool { v == VAL_UNDEFINED || is_fn(v) || is_symbol(v) || is_ctor_obj(vm, v) || is_proxy_callable(vm, v) }
+
+/// JSON's key list is a snapshot, but an earlier callback can change
+/// the object. Recheck the current slot and descriptors on each use,
+/// including after a reviver returns. Numeric keys can be reordered.
+priv fn json_data_slot(mut vm: Vm, holder: u64, kid: u32, i: u64) -> bool {
+    if !is_obj(holder) || vm.no_fast_paths || as_id(holder) == vm.global_this_oid { return false }
+    let id: u64 = as_id(holder).to_u64()
+    if vm.objects[id].kind != OBJ_PLAIN || vm.objects[id].is_proto || i >= vm.objects[id].slots.len() { return false }
+    let sid: u32 = vm.objects[id].shape_id
+    let si: u64 = sid.to_u64()
+    vm.shapes[si].level == OPEN && i < vm.shapes[si].keys.len() && vm.shapes[si].keys[i] == kid && plain_shape(mut vm, sid)
+}
+
+// A filter can ask for the same properties on many different objects.
+// Recheck the current shape on every read. A previous property can
+// install a getter, delete a value, or change the prototype.
+priv fn json_filtered_value(mut vm: Vm, v: u64, k: u64, ordinary: bool) -> u64 fails { JsError } {
+    if is_obj(v) && !vm.no_fast_paths && looks_plain(vm, as_id(v)) {
+        let oi: u64 = as_id(v).to_u64()
+        let shape: u32 = vm.objects[oi].shape_id
+        if !vm.objects[oi].is_proto && plain_shape(mut vm, shape) {
+            if vm.shape_find_slot(shape, as_id(k)) is .Some(slot) {
+                if slot.to_u64() < vm.objects[oi].slots.len() { return vm.objects[oi].slots[slot.to_u64()] }
+            } else if ordinary && vm.objects[oi].proto == NO_PID && !vm.fn_objs.proto_dirty {
+                return VAL_UNDEFINED
+            }
+        }
+    }
+    own_value(mut vm, v, k)?
+}
+
+// An unmodified built-in prototype chain cannot supply a toJSON
+// hook. An accessor is represented by a non-plain shape.
+priv fn json_no_hook(mut vm: Vm, v: u64) -> bool {
+    if vm.no_fast_paths || vm.fn_objs.proto_dirty { return false }
+    let i: u64 = as_id(v).to_u64()
+    if is_arr(v) { return vm.arrays[i].props_oid == NO_PID }
+    if !is_obj(v) || !looks_plain(vm, as_id(v)) || vm.objects[i].proto != NO_PID { return false }
+    let shape: u32 = vm.objects[i].shape_id
+    plain_shape(mut vm, shape) && (!vm.json_hooks || vm.shape_find_slot(shape, vm.wk.to_json).is_none())
+}
+
+/// Apply `toJSON` and the replacer to `holder[key]`, and unwrap a wrapper object.
+priv fn json_prepare(mut vm: Vm, mut w: JsonWriter, holder: u64, key: u64, v: u64) -> u64 fails { JsError } {
+    let has_receiver: bool = (is_object_value(v) || is_big(v)) && !json_no_hook(mut vm, v)
+    if !has_receiver && w.replacer.fun == VAL_UNDEFINED && vm.native_used + SMALL_STACK <= vm.native_stack { return v }
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    let r: u64 = v
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(v)
+    let hook: u64 = if has_receiver { vm.get_prop(v, vm.wk.to_json)? } else { VAL_UNDEFINED }
+    let has_hook: bool = hook != VAL_UNDEFINED && is_callable(vm, hook)
+    if !has_hook && w.replacer.fun == VAL_UNDEFINED { return json_unwrapped(mut vm, r)? }
+    vm.temp_roots.push(hook)
+    // The caller already holds the object's slot name. Materialize
+    // an array index or unescape a key only for an actual callback.
+    let k: u64 = if is_str(key) {
+        let id: u32 = as_id(key)
+        if names_itself(vm, id) && vm.strings[id.to_u64()].len() < 128u64 { key }
+        else { val_str(vm.alloc_dyn_str(key_text(vm.strings[id.to_u64()]))?) }
+    } else if key == VAL_UNDEFINED {
+        val_str(vm.alloc_dyn_str("")?)
+    } else {
+        val_str(vm.alloc_dyn_str("${as_f64_raw(key).to_u64()}")?)
+    }
+    vm.temp_roots.push(k)
+    if has_hook {
+        let a: [u64; 1] = [k]
+        r = vm.call_val(hook, v, a)?
+        vm.temp_roots.push(r)
+    }
+    if w.replacer.fun != VAL_UNDEFINED {
+        r = apply_pair(mut w.replacer, mut vm, holder, k, r)?
+        vm.temp_roots.push(r)
+    }
+    json_unwrapped(mut vm, r)?
+}
+
+priv fn json_write(mut vm: Vm, mut w: JsonWriter, v: u64, depth: u64) fails { JsError } {
+    charge_steps(mut vm, 1u64)?
+    if w.out.len() > w.max_bytes {
+        fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: sat_add_u64(vm.memory_used, w.out.len()) }
+    }
+    if v == VAL_NULL || json_omits(vm, v) { w.out.push_str("null"); return }
+    if is_bool(v) { w.out.push_str(if v == VAL_TRUE { "true" } else { "false" }); return }
+    if is_number(v) { push_json_f64(mut w.out, val_to_f64(v)); return }
+    if is_big(v) { fail vm_throw_type_err(mut vm, "Do not know how to serialize a BigInt") }
+    charge_text(mut vm, v)?
+    if is_str(v) { json_escape_into(mut w.out, vm.strings[as_id(v).to_u64()]); return }
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    if w.seen.contains(v) { fail json_circular(mut vm, w, v) }
+    w.seen.push(v)
+    w.keys.push(w.key)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    let empty: bool = true
+    if is_array_val(mut vm, v)? {
+        w.out.push_byte('[')
+        if !is_arr(v) {
+            let n: u64 = json_proxy_length(mut vm, v)?
+            if n > 4_294_967_295u64 { fail vm_throw_range_err(mut vm, "Invalid array length") }
+            for i in 0u64..n {
+                let raw: u64 = vm.get_prop(v, vm.intern_checked("${i}")?)?
+                let ev: u64 = json_prepare(mut vm, mut w, v, val_f64(i.to_f64()), raw)?
+                if !empty { w.out.push_byte(',') }
+                empty = false
+                if !w.indent.is_empty() { push_json_indent(mut w.out, w.indent, depth + 1u64) }
+                vm.temp_roots.push(ev)
+                w.key = val_f64(i.to_f64())
+                json_write(mut vm, mut w, ev, depth + 1u64)?
+                vm.temp_roots.truncate(mark + 1u64)
+            }
+        } else {
+            let aid: u64 = as_id(v).to_u64()
+            let n: u64 = vm.arrays[aid].elems.len()
+            for i in 0u64..n {
+                let raw: u64 = arr_elem_at(mut vm, v, aid, i)?
+                let ev: u64 = json_prepare(mut vm, mut w, v, val_f64(i.to_f64()), raw)?
+                if !empty { w.out.push_byte(',') }
+                empty = false
+                if !w.indent.is_empty() { push_json_indent(mut w.out, w.indent, depth + 1u64) }
+                vm.temp_roots.push(ev)
+                w.key = val_f64(i.to_f64())
+                json_write(mut vm, mut w, ev, depth + 1u64)?
+                vm.temp_roots.truncate(mark + 1u64)
+            }
+        }
+        if !empty && !w.indent.is_empty() { push_json_indent(mut w.out, w.indent, depth) }
+        w.out.push_byte(']')
+    } else {
+        w.out.push_byte('{')
+        // The filter list is already rooted for the entire serialization.
+        let keys: Vec<u64> = if w.filtered { [] } else { vm.enum_keys(v)? }
+        let count: u64 = if w.filtered { w.only.len() } else { keys.len() }
+        // A getter or callback can remove every reference to a later key.
+        for k in keys { vm.temp_roots.push(k) }
+        let saved: u64 = vm.temp_roots.len()
+        for i in 0u64..count {
+            let k: u64 = if w.filtered { w.only[i].0 } else { keys[i] }
+            let raw: u64 = if w.filtered { json_filtered_value(mut vm, v, k, w.only[i].1)? }
+                else if json_data_slot(mut vm, v, as_id(k), i) { vm.objects[as_id(v).to_u64()].slots[i] }
+                else { own_value(mut vm, v, k)? }
+            let ev: u64 = json_prepare(mut vm, mut w, v, k, raw)?
+            if json_omits(vm, ev) { continue }
+            if !empty { w.out.push_byte(',') }
+            empty = false
+            if !w.indent.is_empty() { push_json_indent(mut w.out, w.indent, depth + 1u64) }
+            let kid: u32 = as_id(k)
+            if names_itself(vm, kid) { json_escape_into(mut w.out, vm.strings[kid.to_u64()]) }
+            else { json_escape_into(mut w.out, key_text(vm.strings[kid.to_u64()])) }
+            w.out.push_str(if w.indent.is_empty() { ":" } else { ": " })
+            vm.temp_roots.push(ev)
+            w.key = k
+            json_write(mut vm, mut w, ev, depth + 1u64)?
+            vm.temp_roots.truncate(saved)
+        }
+        if !empty && !w.indent.is_empty() { push_json_indent(mut w.out, w.indent, depth) }
+        w.out.push_byte('}')
+    }
+    w.seen.truncate(w.seen.len() - 1u64)
+    w.keys.truncate(w.keys.len() - 1u64)
+}
+
+/// Fast path for plain data. Counts the values and keys it visits in `work`. Returns false, leaving partial output, when a value needs `json_write`.
+priv fn json_compact(vm: Vm, v: u64, mut out: std.bytes.Bytes, depth: u64, mut seen: Vec<u64>, max_bytes: u64, mut work: u64) -> bool fails { JsError } {
+    work += 1u64
+    if v < TAG_BASE {
+        push_json_f64(mut out, as_f64_raw(v))
+        return true
+    }
+    let top: u64 = v & 0xFFFF_FFFF_0000_0000u64
+    if top == TAG_INT {
+        out.push_i64(as_i32_raw(v).to_i64())
+        return true
+    }
+    if top == TAG_STR {
+        json_escape_into(mut out, vm.strings[as_id(v).to_u64()])
+        return true
+    }
+    if v == VAL_TRUE { out.push_str("true"); return true }
+    if v == VAL_FALSE { out.push_str("false"); return true }
+    if v == VAL_NULL || v == VAL_UNDEFINED { out.push_str("null"); return true }
+    // `json_write` reports the error
+    if depth > MAX_JSON_DEPTH { return false }
+    if out.len() > max_bytes {
+        fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: sat_add_u64(vm.memory_used, out.len()) }
+    }
+    if top != TAG_ARR && top != TAG_OBJ { return false }
+    if seen.contains(v) { return false }
+    seen.push(v)
+    if top == TAG_ARR {
+        let aid: u64 = as_id(v).to_u64()
+        if vm.arrays[aid].props_oid != NO_PID { return false }
+        out.push_byte('[')
+        for i in 0u64..vm.arrays[aid].elems.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let ev: u64 = vm.arrays[aid].elems[i]
+            if ev == VAL_TDZ || !json_compact(vm, ev, mut out, depth + 1u64, mut seen, max_bytes, mut work)? { return false }
+        }
+        out.push_byte(']')
+    } else {
+        let oid: u64 = as_id(v).to_u64()
+        let kind: u8 = vm.objects[oid].kind
+        if (kind != OBJ_PLAIN && kind != OBJ_NULL_PROTO) || as_id(v) == vm.global_this_oid || is_ctor_obj(vm, v) { return false }
+        // A custom prototype may supply a hook. A hook on this object
+        // must run before looking at any children, including cyclic ones.
+        if vm.objects[oid].proto != NO_PID { return false }
+        let sid: u64 = vm.objects[oid].shape_id.to_u64()
+        if vm.json_hooks && vm.shapes[sid].keys.contains(vm.wk.to_json) { return false }
+        out.push_byte('{')
+        work += vm.shapes[sid].keys.len()
+        let emitted: bool = false
+        for i in 0u64..vm.shapes[sid].keys.len() {
+            let sv: u64 = vm.objects[oid].slots[i]
+            let kid: u64 = vm.shapes[sid].keys[i].to_u64()
+            // Integer keys sort first, and names starting with \x01 are not what they seem
+            let b: u8 = if vm.strings[kid].is_empty() { 0u8 } else { vm.strings[kid].byte(0) }
+            if b == 1u8 || (b >= '0' && b <= '9') { return false }
+            if sv == VAL_UNDEFINED { continue }
+            // Callable values can themselves carry a toJSON method.
+            if is_fn(sv) || (is_obj(sv) && is_ctor_obj(vm, sv)) { return false }
+            if emitted { out.push_byte(',') }
+            emitted = true
+            json_escape_into(mut out, vm.strings[kid])
+            out.push_byte(':')
+            if !json_compact(vm, sv, mut out, depth + 1u64, mut seen, max_bytes, mut work)? { return false }
+        }
+        out.push_byte('}')
+    }
+    seen.truncate(seen.len() - 1u64)
+    true
+}
+
+/// A host-call argument as it is now: objects are copied, because the host reads them only once the script
+/// pauses, and the script may change them before that.
+priv fn host_arg(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    if !is_obj(v) && !is_arr(v) && !is_ta(v) { return v }
+    let .Some(text) = vm.json_text(v, VAL_UNDEFINED, VAL_UNDEFINED)? else { return VAL_NULL }
+    charge_steps(mut vm, text.len() / 32u64)?
+    parse_json_str(mut vm, text)?
+}
+
+priv struct JsonWalk {
+    cb: PairCallback
+    records: JsonRecords
+    text: str
+}
+
+// The compiler passes `arguments` and rest parameters by list. An ordinary
+// closure with at most two registers for parameters cannot see the context.
+// Native, bound and proxy calls must always receive all three arguments.
+priv fn needs_json_context(vm: Vm, f: u64) -> bool {
+    if !is_fn(f) || is_native_fn(f) { return true }
+    let cid: u64 = as_id(f).to_u64()
+    if cid >= vm.closures.len() || !vm.closures[cid].alive { return true }
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    pid >= vm.protos.len() || vm.protos[pid].has_rest || vm.protos[pid].param_count >= 3u8
+}
+
+/// `JSON.parse(text, reviver)`: apply `f` to `holder[key]` after its children.
+priv fn json_revive(mut vm: Vm, holder: u64, kid: u32, mut walk: JsonWalk, slot: u64, original: Option<JsonRecord>) -> u64 fails { JsError } {
+    charge_steps(mut vm, 1u64)?
+    // JSON.parse limits the nesting, but the reviver can make the value cyclic
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let v: u64 = if is_arr(holder) {
+        arr_elem_at(mut vm, holder, as_id(holder).to_u64(), slot)?
+    } else if json_data_slot(mut vm, holder, kid, slot) {
+        vm.objects[as_id(holder).to_u64()].slots[slot]
+    } else {
+        vm.get_prop(holder, kid)?
+    }
+    vm.temp_roots.push(v)
+    let same: bool = original is .Some(rec) && vm_same_value(vm, rec.value, v)
+    // A prior call can replace the next value with a proxy. IsArray
+    // follows its target, but length, keys and child operations still
+    // go through the proxy. Snapshot the keys before calling any child.
+    if is_arr(v) || is_object_value(v) && is_array_val(mut vm, v)? {
+        let len: u64 = if is_arr(v) { vm.arrays[as_id(v).to_u64()].elems.len() } else { json_proxy_length(mut vm, v)? }
+        for i in 0u64..len { revive_child(mut vm, v, vm.intern_checked("${i}")?, mut walk, i, same)? }
+    } else if is_object_value(v) {
+        let keys: Vec<u64> = vm.enum_keys(v)?
+        for k in keys { vm.temp_roots.push(k) }
+        for i in 0u64..keys.len() { revive_child(mut vm, v, as_id(keys[i]), mut walk, i, same)? }
+    }
+    let key: u64 = key_value(mut vm, kid)?
+    if walk.records.tables.is_empty() { return apply_pair(mut walk.cb, mut vm, holder, key, v)? }
+    vm.temp_roots.push(key)
+    vm.charge_mem(64u64)?
+    let ctx: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.temp_roots.push(val_obj(ctx))
+    if same && !is_object_value(v) && original is .Some(record) {
+        let prop: u32 = vm.intern_checked("source")?
+        let text: u64 = val_str(vm.alloc_dyn_str(walk.text[record.begin..record.end].clone())?)
+        vm.temp_roots.push(text)
+        vm.obj_set_by_id_checked(ctx, prop, text)?
+    }
+    vm.call_val(walk.cb.fun, holder, [key, v, val_obj(ctx)])?
+}
+
+/// The reviver can change a later property. Ignore refused deletes and definitions, but propagate exceptions.
+priv fn revive_child(mut vm: Vm, holder: u64, key: u32, mut walk: JsonWalk, slot: u64, unchanged: bool) fails { JsError } {
+    let original: Option<JsonRecord> = if unchanged {
+        let table: u64 = if is_arr(holder) { 1u64 } else { 0u64 }
+        let k: u64 = if table == 0u64 { key.to_u64() } else { slot }
+        walk.records.tables[table].get_cloned((as_id(holder).to_u64() << 32u64) | k)
+    } else { .None }
+    let nv: u64 = json_revive(mut vm, holder, key, mut walk, slot, original)?
+    if nv != VAL_UNDEFINED && vm.native_used + MID_STACK <= vm.native_stack {
+        let id: u64 = as_id(holder).to_u64()
+        if json_data_slot(mut vm, holder, key, slot) {
+            vm.objects[id].slots[slot] = nv
+            gc_wrote_obj(mut vm, id, nv)
+            return
+        }
+        if is_arr(holder) && !vm.no_fast_paths && vm.arrays[id].level == OPEN && vm.arrays[id].props_oid == NO_PID
+            && slot < vm.arrays[id].elems.len() && vm.arrays[id].elems[slot] != VAL_TDZ {
+            vm.arrays[id].elems[slot] = nv
+            gc_wrote_arr(mut vm, id, nv)
+            return
+        }
+    }
+    if nv == VAL_UNDEFINED {
+        let _ = delete_own(mut vm, holder, key)?
+    } else {
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(nv)
+        defer vm.temp_roots.truncate(mark)
+        let _ = define_own(mut vm, holder, key, plain_desc(nv))?
+    }
+}
+
+priv fn json_parse_call(mut vm: Vm, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let text: str = str_arg(mut vm, arg_base, argc, 0u64)?
+    charge_steps(mut vm, text.len() / 32u64)?
+    let f: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let walk: JsonWalk = JsonWalk { cb: PairCallback { fun: f }, records: JsonRecords {}, text: "" }
+    let callable: bool = is_callable(vm, f)
+    if callable && needs_json_context(vm, f) { walk.records.tables = [Map.new(), Map.new()] }
+    defer release_mem(mut vm, walk.records.charged)
+    let v: u64 = read_json(mut vm, text, mut walk.records) catch {
+        JsError.Runtime { msg } if msg.starts_with("JSON.parse") => {
+            charge_steps(mut vm, text.len() / 32u64)?
+            fail vm_throw_syntax_err(mut vm, json_error_text(text) ?? msg)
+        },
+        e => fail e,
+    }
+    if !callable { return v }
+    vm.temp_roots.push(v)
+    vm.charge_mem(80u64)?
+    let h: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 80u64)
+    vm.temp_roots.push(val_obj(h))
+    let root: u32 = vm.intern("")
+    vm.obj_set_by_id_checked(h, root, v)?
+    let initial: Option<JsonRecord> = if walk.records.tables.is_empty() {
+        walk.cb = pair_callback(mut vm, f); .None
+    } else {
+        walk.text = move text; .Some(walk.records.root)
+    }
+    json_revive(mut vm, val_obj(h), root, mut walk, 0u64, initial)?
+}
+
+// ---------------------------------------------------------------------------
+// Map and Set
+// ---------------------------------------------------------------------------
+
+/// A new table of the kind `kind` that `Vm.maps` holds.
+priv fn alloc_map(mut vm: Vm, kind: u64) -> u64 fails { JsError } {
+    vm.charge_mem(TABLE_BYTES)?
+    vm.allocs_since_gc += 1
+    if vm.free_maps.len() > 0u64 {
+        let last: u64 = vm.free_maps.len() - 1u64
+        let id: u32 = vm.free_maps[last]
+        vm.free_maps.truncate(last)
+        let mi: u64 = id.to_u64()
+        vm.maps[mi].kind = kind
+        vm.maps[mi].charged[0] = TABLE_BYTES
+        vm.maps[mi].alive = true
+        vm.maps[mi].mark = GC_NEW
+        vm.gc_young.push(val_ta(kind, id))
+        return val_ta(kind, id)
+    }
+    vm.maps.push(JsMap { kind, keys: [], vals: [], index: KeyTable.with_key(vm.sip_key), charged: [TABLE_BYTES], alive: true, mark: GC_NEW })
+    let id: u32 = (vm.maps.len() - 1u64).to_u32()
+    vm.gc_young.push(val_ta(kind, id))
+    val_ta(kind, id)
+}
+
+/// JS array of `[a, b]` arrays.
+priv fn pairs_array(mut vm: Vm, pairs: Vec<(u64, u64)>) -> u64 fails { JsError } {
+    charge_steps(mut vm, pairs.len())?
+    let mark: u64 = vm.temp_roots.len()
+    for p in pairs { vm.temp_roots.push(p.0); vm.temp_roots.push(p.1) }
+    defer vm.temp_roots.truncate(mark)
+    // Charged up front, so nothing below can collect garbage
+    vm.charge_mem(32u64 + pairs.len() * 56u64)?
+    let out: u32 = vm.alloc_arr_charged(pairs.len(), 32u64 + pairs.len() * 8u64)
+    for p in pairs {
+        let pa: u32 = vm.alloc_arr_charged(2u64, 48u64)
+        vm.arrays[pa.to_u64()].elems.push(p.0); gc_wrote_arr(mut vm, pa.to_u64(), p.0)
+        vm.arrays[pa.to_u64()].elems.push(p.1); gc_wrote_arr(mut vm, pa.to_u64(), p.1)
+        vm.arrays[out.to_u64()].elems.push(val_arr(pa)); gc_wrote_arr(mut vm, out.to_u64(), val_arr(pa))
+    }
+    val_arr(out)
+}
+
+/// Construct a Set from a dense, built-in iterable. Build the index
+/// off to the side until every key is known to need no JS conversions.
+/// The live source roots every element and the bounded charge cannot
+/// collect. A miss goes through the usual iterator protocol from the start.
+priv fn packed_set(mut vm: Vm, src: u64) -> u64 fails { JsError } {
+    if vm.gc_stress || vm.fn_objs.known_changed || vm.jit_step_limit() != 0u64 { return VAL_TDZ }
+    let empty: bool = src == VAL_UNDEFINED || src == VAL_NULL
+    if empty {
+        if !vm.has_room(TABLE_BYTES) { return VAL_TDZ }
+        return val_set(vm.alloc_set()?)
+    }
+    let id: u64 = as_id(src).to_u64()
+    let array: bool = is_arr(src)
+    if array {
+        if id >= vm.arrays.len() || !vm.arrays[id].alive || vm.arrays[id].props_oid != NO_PID { return VAL_TDZ }
+    } else if !is_set(src) || id >= vm.sets.len() || !vm.sets[id].alive || has_side_props(vm, src) { return VAL_TDZ }
+    if !iterates_as_built_in(mut vm, src) { return VAL_TDZ }
+    let n: u64 = if array { vm.arrays[id].elems.len() } else { vm.sets[id].index.len() }
+    if n > 65536u64 || !vm.has_room(TABLE_BYTES + n * MAP_ENTRY_BYTES) { return VAL_TDZ }
+    let index: KeyTable = KeyTable.with_key(vm.sip_key)
+    let items: Vec<u64> = []
+    if array {
+        reserve_entries(mut index, n)
+        items.reserve(n)
+        for v in vm.arrays[id].elems {
+            if v == VAL_TDZ || is_big_heap(v) { return VAL_TDZ }
+            let .Some(k) = table_key(vm, v) else { return VAL_TDZ }
+            if claim_reserved(mut index, k, items.len()) { items.push(k) }
+        }
+        if items.len() != n {
+            trim_entries(mut index)
+            if n > 2u64 * items.len() + 8u64 { items = items.clone() }
+        }
+    } else {
+        let s: view JsSet = vm.sets[id]
+        // A dense source has the same canonical keys and order, so the
+        // entire probe table is reusable. Never share mutable storage.
+        if s.items.len() == n && s.index.keys.len() <= 4u64 * n + 8u64 {
+            for v in s.items { if is_big_heap(v) { return VAL_TDZ } }
+            index = KeyTable { keys: s.index.keys.clone(), at: s.index.at.clone(), count: n, s0: s.index.s0, s1: s.index.s1 }
+            items = s.items.clone()
+        } else {
+            reserve_entries(mut index, n)
+            items.reserve(n)
+            for v in s.items {
+                if v == VAL_TDZ { continue }
+                if is_big_heap(v) { return VAL_TDZ }
+                let _ = claim_reserved(mut index, v, items.len())
+                items.push(v)
+            }
+        }
+    }
+    let bytes: u64 = MAP_ENTRY_BYTES * items.len()
+    let sid: u32 = vm.alloc_set()?
+    vm.charge_mem(bytes)?
+    vm.sets[sid.to_u64()].items = move items
+    vm.sets[sid.to_u64()].index = move index
+    vm.sets[sid.to_u64()].charged[0] += bytes
+    val_set(sid)
+}
+
+/// `new Map(entries)`, `new Set(items)` and the weak ones, which `kind` tells apart.
+priv fn construct_table(mut vm: Vm, kind: u64, src: u64) -> u64 fails { JsError } {
+    if kind == TA_SET {
+        let packed: u64 = packed_set(mut vm, src)?
+        if packed != VAL_TDZ { return packed }
+    }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(src)
+    let table: u64 = if kind == TA_SET { val_set(vm.alloc_set()?) } else { alloc_map(mut vm, kind)? }
+    vm.temp_roots.push(table)
+    if src == VAL_UNDEFINED || src == VAL_NULL { return table }
+    let items: ItemSource = open_items(mut vm, src)?
+    while next_item(mut vm, mut items)? is .Some(it) {
+        let r: Result<(), JsError> = try {
+            let (k, v) = if kind == TA_MAP || kind == TA_WEAK_MAP { entry_of(mut vm, it)? } else { (it, VAL_TRUE) }
+            table_put(mut vm, table, k, v)?
+        }
+        if r is .Err(e) { fail stop_items(mut vm, items, move e) }
+    }
+    table
+}
+
+/// `table.set(k, v)`, or `table.add(k)`.
+priv fn table_put(mut vm: Vm, table: u64, k: u64, v: u64) fails { JsError } {
+    let id: u64 = as_id(table).to_u64()
+    if is_set(table) { return vm.set_add_val(id, k)? }
+    if is_weak(table) && !can_be_weak(vm, k) {
+        fail vm_throw_type_err(mut vm, if as_ta_kind(table) == TA_WEAK_MAP { "Invalid value used as weak map key" } else { "Invalid value used in weak set" })
+    }
+    vm.map_put(id, k, v)?
+}
+
+/// Can `v` be a key of a weak table? Everything can that is not equal to a value made elsewhere.
+priv fn can_be_weak(vm: Vm, v: u64) -> bool {
+    is_object_value(v) || (is_symbol(v) && !vm.strings[as_id(v).to_u64()].starts_with(SYM_REGISTERED))
+}
+
+/// Set the property that the `[key, value]` entry `it` describes.
+priv fn add_entry(mut vm: Vm, oid: u32, it: u64) fails { JsError } {
+    let (k, v) = entry_of(mut vm, it)?
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(k)
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    vm.obj_set_by_id_checked(oid, vm.intern_checked(vm.to_key_str(k)?)?, v)?
+}
+
+/// Key and value of one `[key, value]` entry.
+priv fn entry_of(mut vm: Vm, pair: u64) -> (u64, u64) fails { JsError } {
+    if is_arr(pair) {
+        let e: view Vec<u64> = vm.arrays[as_id(pair).to_u64()].elems
+        return (if e.len() > 0u64 { e[0] } else { VAL_UNDEFINED }, if e.len() > 1u64 { e[1] } else { VAL_UNDEFINED })
+    }
+    if !is_object_value(pair) { fail vm_throw_type_err(mut vm, "Iterator value ${vm.brief(pair)} is not an entry object") }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(pair)
+    defer vm.temp_roots.truncate(mark)
+    let k: u64 = own_value(mut vm, pair, val_str(vm.intern_checked("0")?))?
+    vm.temp_roots.push(k)
+    (k, own_value(mut vm, pair, val_str(vm.intern_checked("1")?))?)
+}
+
+/// `table.forEach(cb, thisArg)`: skips entries deleted, and visits entries added, while it runs.
+priv fn table_for_each(mut vm: Vm, recv: u64, cb: u64, this_arg: u64) fails { JsError } {
+    if !is_callable(vm, cb) { fail not_a_function(mut vm, cb) }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(recv)
+    vm.temp_roots.push(cb)
+    vm.temp_roots.push(this_arg)
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(VAL_UNDEFINED)
+    vm.temp_roots.push(VAL_UNDEFINED)
+    let from: u64 = 0u64
+    while table_step(mut vm, recv, from)? is .Some((k, v, next)) {
+        charge_steps(mut vm, 1u64)?
+        vm.temp_roots[mark + 3u64] = k
+        vm.temp_roots[mark + 4u64] = v
+        let args: [u64; 3] = [v, k, recv]
+        let _ = vm.call_val(cb, this_arg, args)?
+        from = next
+    }
+}
+
+priv fn call_table_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    let id: u64 = as_id(recv).to_u64()
+    let map: bool = !is_set(recv)
+    if id >= (if map { vm.maps.len() } else { vm.sets.len() }) || !(if map { vm.maps[id].alive } else { vm.sets[id].alive }) { return .None }
+    let k: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    let adds: bool = is_set(recv) || as_ta_kind(recv) == TA_WEAK_SET
+    if key_id == vm.wk.get && !adds {
+        let .Some(tk) = table_key(vm, k) else { return .Some(VAL_UNDEFINED) }
+        return .Some(vm.maps[id].get(tk) ?? VAL_UNDEFINED)
+    }
+    if key_id == (if adds { vm.wk.add } else { vm.wk.set }) {
+        table_put(mut vm, recv, k, if adds { VAL_TRUE } else { arg_or_undef(vm, arg_base, argc, 1u64) })?
+        return .Some(recv)
+    }
+    if key_id == vm.wk.has {
+        let .Some(tk) = table_key(vm, k) else { return .Some(VAL_FALSE) }
+        return .Some(val_bool(if map { vm.maps[id].index.contains(tk) } else { vm.sets[id].index.contains(tk) }))
+    }
+    if key_id == vm.wk.delete {
+        let .Some(tk) = table_key(vm, k) else { return .Some(VAL_FALSE) }
+        let gone: bool = if map { vm.maps[id].del(tk) } else { vm.sets[id].del(tk) }
+        if gone { release_table(mut vm, recv) }
+        return .Some(val_bool(gone))
+    }
+    if is_weak(recv) { return .None }
+    if key_id == vm.wk.clear {
+        clear_table(mut vm, recv)
+        return .Some(VAL_UNDEFINED)
+    }
+    if key_id == vm.wk.for_each {
+        table_for_each(mut vm, recv, k, arg_or_undef(vm, arg_base, argc, 1u64))?
+        return .Some(VAL_UNDEFINED)
+    }
+    iterator_method(mut vm, recv, key_id)?
+}
+
+/// `table.clear()`
+priv fn clear_table(mut vm: Vm, recv: u64) {
+    let id: u64 = as_id(recv).to_u64()
+    if is_map(recv) { vm.maps[id].clear() } else { vm.sets[id].clear() }
+    release_table(mut vm, recv)
+}
+
+/// Give back the memory charged for entries that a Map or Set no longer stores. Deleted ones count until
+/// the table is compacted, and so does the room that a small table keeps when it is cleared.
+priv fn release_table(mut vm: Vm, recv: u64) {
+    let id: u64 = as_id(recv).to_u64()
+    let map: bool = !is_set(recv)
+    let was: u64 = if map { vm.maps[id].charged[0] } else { vm.sets[id].charged[0] }
+    let len: u64 = if map { vm.maps[id].keys.len() } else { vm.sets[id].items.len() }
+    let room: u64 = if map { vm.maps[id].keys.cap() } else { vm.sets[id].items.cap() }
+    let now: u64 = TABLE_BYTES + MAP_ENTRY_BYTES * (if room <= KEPT_ENTRIES { room } else { len })
+    if now >= was { return }
+    release_mem(mut vm, was - now)
+    if map { vm.maps[id].charged[0] = now } else { vm.sets[id].charged[0] = now }
+}
+
+// ---------------------------------------------------------------------------
+// Typed arrays
+// ---------------------------------------------------------------------------
+
+/// Allocate a zeroed typed array of `n` elements that owns them.
+priv fn new_ta(mut vm: Vm, kind: u64, n: u64) -> u64 fails { JsError } {
+    let bytes: u64 = n * ta_elem_bytes(kind) + 32u64
+    if n > MAX_NEW_ELEMS {
+        if vm.memory_limit == 0u64 { fail vm_throw_range_err(mut vm, "Invalid typed array length") }
+        fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: bytes }
+    }
+    // `alloc_*_array` charges this itself: check the limit, and collect garbage if needed, beforehand
+    vm.charge_mem(bytes)?
+    release_mem(mut vm, bytes)
+    if n >= 16u64 { charge_steps(mut vm, n / 16u64)? }
+    match kind {
+        TA_F32 => { let b: Vec<f32> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0.0f32) }; vm.alloc_f32_array(move b) },
+        TA_F64 => { let b: Vec<f64> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0.0) }; vm.alloc_f64_array(move b) },
+        TA_I32 => { let b: Vec<i32> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0i32) }; vm.alloc_i32_array(move b) },
+        TA_U32 => { let b: Vec<u32> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0u32) }; vm.alloc_u32_array(move b) },
+        TA_U16 => { let b: Vec<u16> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0u16) }; vm.alloc_u16_array(move b) },
+        TA_I16 => { let b: Vec<i16> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0i16) }; vm.alloc_i16_array(move b) },
+        _ => { let b: Vec<u8> = Vec.with_capacity(n); for _ in 0u64..n { b.push(0u8) }; vm.alloc_u8_array(move b) },
+    }
+}
+
+/// `ta[i] = v`, converting `v` like the assignment does.
+priv fn ta_put(mut vm: Vm, ta: u64, i: u64, v: u64) fails { JsError } {
+    let n: u64 = to_elem(mut vm, ta, v)?
+    put_elem(mut vm, ta, i, n)
+}
+
+priv fn ta_from_items(mut vm: Vm, kind: u64, items: Vec<u64>) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    for it in items { vm.temp_roots.push(it) }
+    defer vm.temp_roots.truncate(mark)
+    let out: u64 = new_elems(mut vm, kind, items.len())?
+    ta_put_all(mut vm, out, 0u64, items)?
+    out
+}
+
+/// `ta.set(items, at)`. Converting an item can run code of the script, which must not free the others.
+priv fn ta_put_all(mut vm: Vm, ta: u64, at: u64, items: Vec<u64>) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(ta)
+    for it in items { vm.temp_roots.push(it) }
+    defer vm.temp_roots.truncate(mark)
+    for i in 0u64..items.len() { ta_put(mut vm, ta, at + i, items[i])? }
+}
+
+/// `Array.from(src, map_fn, this_arg)`, or that of constructor `ctor`. Each element is mapped before the next is read.
+priv fn array_from(mut vm: Vm, ctor: u64, src: u64, map_fn: u64, this_arg: u64) -> u64 fails { JsError } {
+    if map_fn != VAL_UNDEFINED && !is_callable(vm, map_fn) { fail not_a_function(mut vm, map_fn) }
+    let own: bool = makes_own_array(vm, ctor)
+    if own && map_fn == VAL_UNDEFINED { return vm.new_array_of(list_items(mut vm, src)?)? }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let like: bool = is_array_like(mut vm, src)?
+    // An array whose iterator a script removed
+    let from: u64 = if like && !is_obj(src) { vm.new_array_of(array_like_items(mut vm, src)?)? } else { src }
+    for r in [ctor, from, map_fn, this_arg] { vm.temp_roots.push(r) }
+    let n: u64 = if like { like_length(mut vm, from)? } else { 0u64 }
+    let out: u64 = if own { vm.new_array_of([])? } else { construct(mut vm, ctor, vm.new_array_of(if like { [val_f64(n.to_f64())] } else { [] })?, ctor)? }
+    vm.temp_roots.push(out)
+    let live: bool = is_arr(from) && (like || iterates_as_built_in(mut vm, from))
+    let items: ItemSource = if like || live { ItemSource { items: [], at: 0u64, src: NO_PID } } else { open_items(mut vm, from)? }
+    let i: u64 = 0u64
+    loop {
+        let it: u64 = if live {
+            let aid: u64 = as_id(from).to_u64()
+            if i >= vm.arrays[aid].elems.len() { break }
+            arr_elem_at(mut vm, from, aid, i)?
+        } else if like {
+            if i >= n { break }
+            like_item(mut vm, from, i)?
+        } else {
+            let .Some(next) = next_item(mut vm, mut items)? else { break }
+            next
+        }
+        charge_steps(mut vm, 1u64)?
+        let r: Result<(), JsError> = try {
+            let args: [u64; 2] = [it, val_int(i.to_i32())]
+            let v: u64 = if map_fn == VAL_UNDEFINED { it } else { vm.call_val(map_fn, this_arg, args)? }
+            put_item(mut vm, out, i, v, own)?
+        }
+        if r is .Err(e) { fail stop_items(mut vm, items, e.clone()) }
+        i += 1u64
+    }
+    if !own { vm.set_prop(out, vm.wk.length, val_f64(i.to_f64()))? }
+    out
+}
+
+/// `Array.of(...items)`, or that of constructor `ctor`.
+priv fn array_of(mut vm: Vm, ctor: u64, items: Vec<u64>) -> u64 fails { JsError } {
+    if makes_own_array(vm, ctor) { return vm.new_array_of(items)? }
+    let n: u64 = val_f64(items.len().to_f64())
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    for r in items { vm.temp_roots.push(r) }
+    let out: u64 = construct(mut vm, ctor, vm.new_array_of([n])?, ctor)?
+    vm.temp_roots.push(out)
+    for i in 0u64..items.len() { put_item(mut vm, out, i, items[i], false)? }
+    vm.set_prop(out, vm.wk.length, n)?
+    out
+}
+
+/// Do `Array.from` and `Array.of`, called on `ctor`, make an array of their own? They do for what `new` refuses.
+priv fn makes_own_array(vm: Vm, ctor: u64) -> bool {
+    ctor == vm.array_ctor_val || (native_ctor_id(vm, ctor) is .Some(nid) && !is_constructor_id(nid)) || !is_callable(vm, ctor) || !is_constructor_fn(vm, vm.protos.view_of(), ctor)
+}
+
+/// Make `v` element `i` of `out`, which has `i` elements when it is `own`.
+priv fn put_item(mut vm: Vm, out: u64, i: u64, v: u64, own: bool) fails { JsError } {
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(vm.temp_roots.len() - 1u64)
+    if own {
+        vm.charge_mem(8u64)?
+        vm.arrays[as_id(out).to_u64()].charged[0u64] += 8u64
+        arr_push(mut vm, as_id(out).to_u64(), v)
+        return
+    }
+    charge_steps(mut vm, 1u64)?
+    let key: u32 = vm.intern_checked("${i}")?
+    if !define_own(mut vm, out, key, plain_desc(v))? { fail not_definable(mut vm, out, key) }
+}
+
+/// Is `src` a value without an iterator, so that only its `length` tells which elements it has?
+priv fn is_array_like(mut vm: Vm, src: u64) -> bool fails { JsError } {
+    if src == VAL_UNDEFINED || src == VAL_NULL || iterates_as_built_in(mut vm, src) { return false }
+    let make: u64 = vm.get_prop(src, vm.wk.sym_iterator)?
+    make == VAL_UNDEFINED || make == VAL_NULL
+}
+
+/// Elements of an array, typed array, other iterable, or object with a `length`.
+priv fn list_items(mut vm: Vm, src: u64) -> Vec<u64> fails { JsError } {
+    if !is_array_like(mut vm, src)? { return vm_collect_iterable(mut vm, src)? }
+    array_like_items(mut vm, src)?
+}
+
+/// Elements of `src` from 0 to its `length`, whatever it iterates over.
+priv fn array_like_items(mut vm: Vm, src: u64) -> Vec<u64> fails { JsError } {
+    if is_arr(src) || is_num_ta(src) || is_str(src) { return built_in_items(mut vm, src)? }
+    let n: u64 = like_length(mut vm, src)?
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(src)
+    defer vm.temp_roots.truncate(mark)
+    let out: Vec<u64> = []
+    for i in 0u64..n {
+        let v: u64 = like_item(mut vm, src, i)?
+        vm.temp_roots.push(v)
+        out.push(v)
+    }
+    out
+}
+
+/// `length` of array-like `src`. Its elements are charged as steps.
+priv fn like_length(mut vm: Vm, src: u64) -> u64 fails { JsError } {
+    let lv: u64 = vm.get_prop(src, vm.wk.length)?
+    let lf: f64 = whole_num(mut vm, lv)?
+    if lf > 67_108_864.0 {
+        if vm.memory_limit == 0u64 { fail vm_throw_range_err(mut vm, "Invalid array length") }
+        fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: 1_000_000_000u64 }
+    }
+    let n: u64 = if lf <= 0.0 { 0u64 } else { lf.to_u64() }
+    charge_steps(mut vm, n)?
+    n
+}
+
+priv fn like_item(mut vm: Vm, src: u64, i: u64) -> u64 fails { JsError } {
+    let key: str = "${i}"
+    if vm.str_intern.get_cloned(key) is .Some(k) { return vm.get_prop(src, k)? }
+    // A proxy may synthesize a key that has never been interned.
+    if is_obj(src) && (chain_has_proxy(vm, as_id(src)) || finds_char(vm, src, key)) {
+        vm.get_prop(src, vm.intern_checked(key)?)?
+    } else { VAL_UNDEFINED }
+}
+
+/// `new Float32Array(...)` and friends
+priv fn construct_ta(mut vm: Vm, kind: u64, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let a: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    if buffer_store(vm, a) is .Some(store) { return ta_over_buffer(mut vm, kind, a, store, arg_base, argc)? }
+    if is_num_ta(a) { return ta_slice(mut vm, a, 0u64, ta_len(vm, a), kind)? }
+    if is_ref(a) && !is_symbol(a) { return ta_from_items(mut vm, kind, list_items(mut vm, a)?)? }
+    let n: f64 = whole_num(mut vm, a)?
+    if n < 0.0 || n > 9_007_199_254_740_991.0 { fail vm_throw_range_err(mut vm, "Invalid typed array length: ${vm.brief(a)}") }
+    if n > 67_108_864.0 {
+        if vm.memory_limit == 0u64 { fail vm_throw_range_err(mut vm, "Array buffer allocation failed") }
+        fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: 1_000_000_000u64 }
+    }
+    new_elems(mut vm, kind, n.to_u64())?
+}
+
+/// A new typed array of type `kind` with the `n` elements of `ta` from `from`.
+priv fn ta_slice(mut vm: Vm, ta: u64, from: u64, n: u64, kind: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(ta)
+    defer vm.temp_roots.truncate(mark)
+    check_same_content(mut vm, kind, elem_kind(vm, ta))?
+    charge_steps(mut vm, n)?
+    let out: u64 = new_elems(mut vm, kind, n)?
+    ta_copy(mut vm, out, 0u64, ta, from, n)
+    out
+}
+
+/// The constructor that `slice` and the like make their result with, if it is not the built-in one for the elements
+/// of `ta`: ES2025 `SpeciesConstructor`. Finding it can run code of the script.
+priv fn ta_species(mut vm: Vm, ta: u64) -> Option<u64> fails { JsError } {
+    let own: u64 = val_native(elem_ctor(elem_kind(vm, ta)))
+    let ctor: u64 = vm.get_prop(ta, vm.wk.constructor)?
+    if ctor == VAL_UNDEFINED || (ctor == own && !species_changed(vm, own)) { return .None }
+    if !is_object_value(ctor) { fail vm_throw_type_err(mut vm, "The .constructor property is not an object") }
+    let species: u64 = vm.get_prop(ctor, vm.wk.sym_species)?
+    if species == VAL_UNDEFINED || species == VAL_NULL || species == own { .None } else { .Some(species) }
+}
+
+/// Did a script give the built-in constructor `ctor` of typed arrays another `Symbol.species` than itself?
+priv fn species_changed(vm: Vm, ctor: u64) -> bool {
+    let key: u32 = vm.wk.sym_species
+    !vm.native_props.is_empty() && (side_prop(vm, ctor, key).kind != PROP_NONE || inherited_static(vm, ctor, key).val != val_native(NAT_SPECIES_SELF))
+}
+
+/// `new species(...args)` for method `name` of `ta`: a typed array of at least `least` elements, BigInts if those of
+/// `ta` are.
+priv fn ta_by_species(mut vm: Vm, ta: u64, name: str, species: u64, args: [u64], least: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(species)
+    defer vm.temp_roots.truncate(mark)
+    let made: u64 = construct_direct(mut vm, species, args, species)?
+    if !is_num_ta(made) { fail vm_throw_type_err(mut vm, "Method %TypedArray%.prototype.${name} called on incompatible receiver ${shown_receiver(mut vm, made)?}") }
+    need_elems(mut vm, made, name)?
+    check_same_content(mut vm, elem_kind(vm, ta), elem_kind(vm, made))?
+    if ta_len(vm, made) < least { fail vm_throw_type_err(mut vm, "Derived TypedArray constructor created an array which was too small") }
+    made
+}
+
+/// Fail if the buffer of `ta` is detached, or too short for it by now.
+priv fn need_elems(mut vm: Vm, ta: u64, name: str) fails { JsError } {
+    if store_detached(vm, store_of(vm, ta).0) || ta_view_oob(vm, ta) { fail vm_throw_type_err(mut vm, "Cannot perform %TypedArray%.prototype.${name} on a detached ArrayBuffer") }
+}
+
+/// The array of `n` elements that method `name` of `ta` fills and returns. `ta` must be rooted.
+@inline(never)
+priv fn ta_result(mut vm: Vm, ta: u64, name: str, n: u64) -> u64 fails { JsError } {
+    let .Some(species) = ta_species(mut vm, ta)? else { return new_elems(mut vm, elem_kind(vm, ta), n)? }
+    let args: [u64; 1] = [val_f64(n.to_f64())]
+    ta_by_species(mut vm, ta, name, species, args, n)?
+}
+
+/// `ta.slice(from, to)`
+priv fn ta_slice_like(mut vm: Vm, ta: u64, from: u64, to: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(ta)
+    defer vm.temp_roots.truncate(mark)
+    let n: u64 = if to > from { to - from } else { 0u64 }
+    charge_steps(mut vm, n)?
+    let out: u64 = ta_result(mut vm, ta, "slice", n)?
+    if n == 0u64 { return out }
+    let count: u64 = n
+    let len: u64 = ta_len(vm, ta)
+    if from + n > len {
+        // Finding the constructor or calling it has detached the buffer or made it shorter
+        need_elems(mut vm, ta, "slice")?
+        if from >= len { return out }
+        count = len - from
+    }
+    if store_of(vm, out).0 != store_of(vm, ta).0 {
+        ta_copy(mut vm, out, 0u64, ta, from, count)
+    } else {
+        // One by one: in the same buffer, an element may be overwritten before it is read
+        for i in 0u64..count { ta_copy(mut vm, out, i, ta, from + i, 1u64) }
+    }
+    out
+}
+
+/// Validate `recv.constructor` per ES2025 `SpeciesConstructor` (without Symbol.species).
+priv fn check_species_ctor(mut vm: Vm, recv: u64) fails { JsError } {
+    let ctor: u64 = vm.get_prop(recv, vm.wk.constructor)?
+    if ctor != VAL_UNDEFINED && !is_object_value(ctor) {
+        fail vm_throw_type_err(mut vm, "constructor property is not an object")
+    }
+}
+
+/// Callback methods of typed arrays; the callback receives the typed array itself.
+priv fn ta_callback(mut vm: Vm, recv: u64, name: str, cb: u64, init: u64, has_init: bool) -> u64 fails { JsError } {
+    vm.enter_native(SMALL_STACK)?
+    defer vm.native_used -= SMALL_STACK
+    if !is_callable(vm, cb) { fail not_a_function(mut vm, cb) }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(recv)
+    vm.temp_roots.push(cb)
+    vm.temp_roots.push(init)
+    defer vm.temp_roots.truncate(mark)
+    let n: u64 = ta_len(vm, recv)
+    let back: bool = name == "reduceRight" || name == "findLast" || name == "findLastIndex"
+    let folds: bool = name == "reduce" || name == "reduceRight"
+    if folds && !has_init && n == 0u64 { fail vm_throw_type_err(mut vm, "Reduce of empty array with no initial value") }
+    let made: u64 = if name == "map" { ta_result(mut vm, recv, name, n)? } else { VAL_UNDEFINED }
+    vm.temp_roots.push(made)
+    let acc: u64 = init
+    let bigs: bool = holds_bigs(vm, recv)
+    let out: Vec<u64> = []
+    for step in 0u64..n {
+        charge_steps(mut vm, 1u64)?
+        let i: u64 = if back { n - 1u64 - step } else { step }
+        let iv: u64 = val_f64(i.to_f64())
+        let item: u64 = if bigs { ta_elem(mut vm, recv, i)? } else { op_get_elem_slow(vm, recv, iv, 0u32) }
+        if bigs { vm.temp_roots.push(item) }
+        if folds {
+            if step == 0u64 && !has_init { acc = item; vm.temp_roots[mark + 2u64] = acc; continue }
+            let a: [u64; 4] = [acc, item, iv, recv]
+            acc = vm.call_val(cb, VAL_UNDEFINED, a)?
+            vm.temp_roots[mark + 2u64] = acc
+            continue
+        }
+        let a: [u64; 3] = [item, iv, recv]
+        let r: u64 = vm.call_val(cb, init, a)?
+        let hit: bool = vm.is_truthy(r)
+        match name {
+            "map" => ta_put(mut vm, made, i, r)?,
+            "filter" => if hit { out.push(item) },
+            "some" => if hit { return VAL_TRUE },
+            "every" => if !hit { return VAL_FALSE },
+            "find" => if hit { return item },
+            "findLast" => if hit { return item },
+            "findIndex" => if hit { return iv },
+            "findLastIndex" => if hit { return iv },
+            _ => {},
+        }
+    }
+    match name {
+        "map" => made,
+        "filter" => {
+            made = ta_result(mut vm, recv, name, out.len())?
+            ta_put_all(mut vm, made, 0u64, out)?
+            made
+        },
+        "some" => VAL_FALSE,
+        "every" => VAL_TRUE,
+        "findIndex" => val_int(-1i32),
+        "findLastIndex" => val_int(-1i32),
+        "reduce" => acc,
+        "reduceRight" => acc,
+        _ => VAL_UNDEFINED,
+    }
+}
+
+/// Overwrite elements of `recv` from index `at`.
+priv fn ta_store(mut vm: Vm, recv: u64, at: u64, items: Vec<u64>) {
+    for i in 0u64..items.len() { put_elem(mut vm, recv, at + i, items[i]) }
+}
+
+/// Direct typed-slice fill for standalone numeric TypedArrays (falls back for views/shared buffers).
+@inline(never)
+@overflow(wrap)
+priv fn ta_fill_direct(mut vm: Vm, recv: u64, st: u64, en: u64, val: u64) -> bool {
+    if !is_ta(recv) || (!vm.ta_buffers.is_empty() && vm.ta_buffers.contains(recv)) { return false }
+    let kind: u64 = as_ta_kind(recv)
+    let tid: u64 = as_id(recv).to_u64()
+    match kind {
+        TA_U8 => {
+            if tid >= vm.u8_arrays.len() || !vm.u8_alive[tid] || en > vm.u8_arrays[tid].len() { return false }
+            let fv: u8 = vm_i32(vm, val).to_u8()
+            let v: Vec<u8> = std.mem.take(mut vm.u8_arrays[tid])
+            defer { vm.u8_arrays[tid] = std.mem.take(mut v) }
+            let sl: [u8] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        TA_F32 => {
+            if tid >= vm.f32_arrays.len() || !vm.f32_alive[tid] || en > vm.f32_arrays[tid].len() { return false }
+            let fv: f32 = vm_num(vm, val).to_f32()
+            let v: Vec<f32> = std.mem.take(mut vm.f32_arrays[tid])
+            defer { vm.f32_arrays[tid] = std.mem.take(mut v) }
+            let sl: [f32] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        TA_I32 => {
+            if tid >= vm.i32_arrays.len() || !vm.i32_alive[tid] || en > vm.i32_arrays[tid].len() { return false }
+            let fv: i32 = vm_i32(vm, val)
+            let v: Vec<i32> = std.mem.take(mut vm.i32_arrays[tid])
+            defer { vm.i32_arrays[tid] = std.mem.take(mut v) }
+            let sl: [i32] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        TA_F64 => {
+            if tid >= vm.f64_arrays.len() || !vm.f64_alive[tid] || en > vm.f64_arrays[tid].len() { return false }
+            let fv: f64 = vm_num(vm, val)
+            let v: Vec<f64> = std.mem.take(mut vm.f64_arrays[tid])
+            defer { vm.f64_arrays[tid] = std.mem.take(mut v) }
+            let sl: [f64] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        TA_U32 => {
+            if tid >= vm.u32_arrays.len() || !vm.u32_alive[tid] || en > vm.u32_arrays[tid].len() { return false }
+            let fv: u32 = vm_u32(vm, val)
+            let v: Vec<u32> = std.mem.take(mut vm.u32_arrays[tid])
+            defer { vm.u32_arrays[tid] = std.mem.take(mut v) }
+            let sl: [u32] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        TA_U16 => {
+            if tid >= vm.u16_arrays.len() || !vm.u16_alive[tid] || en > vm.u16_arrays[tid].len() { return false }
+            let fv: u16 = vm_i32(vm, val).to_u16()
+            let v: Vec<u16> = std.mem.take(mut vm.u16_arrays[tid])
+            defer { vm.u16_arrays[tid] = std.mem.take(mut v) }
+            let sl: [u16] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        TA_I16 => {
+            if tid >= vm.i16_arrays.len() || !vm.i16_alive[tid] || en > vm.i16_arrays[tid].len() { return false }
+            let fv: i16 = vm_i32(vm, val).to_i16()
+            let v: Vec<i16> = std.mem.take(mut vm.i16_arrays[tid])
+            defer { vm.i16_arrays[tid] = std.mem.take(mut v) }
+            let sl: [i16] = v.slice_mut(st, en)
+            for elem in mut sl { elem = fv }
+            true
+        },
+        _ => false,
+    }
+}
+
+@inline(never)
+priv fn ta_val_lt(a: u64, b: u64) -> bool {
+    let x: f64 = val_to_f64(a)
+    let y: f64 = val_to_f64(b)
+    if x.is_nan() { return false }
+    if y.is_nan() { return true }
+    x < y || (x == 0.0 && y == 0.0 && std.f64.to_bits(x) > std.f64.to_bits(y))
+}
+
+@inline(never)
+priv fn sort_ta_vals(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return }
+    let start: u64 = n / 2u64
+    let end: u64 = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start -= 1u64
+        } else {
+            end -= 1u64
+            let t: u64 = xs[end]; xs[end] = xs[0]; xs[0] = t
+        }
+        let root: u64 = start
+        loop {
+            let ch: u64 = root * 2u64 + 1u64
+            if ch >= end { break }
+            if ch + 1u64 < end && ta_val_lt(xs[ch], xs[ch + 1u64]) { ch += 1u64 }
+            if !ta_val_lt(xs[root], xs[ch]) { break }
+            let t: u64 = xs[root]; xs[root] = xs[ch]; xs[ch] = t
+            root = ch
+        }
+    }
+}
+
+@inline(never)
+priv fn sort_ta_bigs(vm: Vm, mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return }
+    let start: u64 = n / 2u64
+    let end: u64 = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start -= 1u64
+        } else {
+            end -= 1u64
+            let t: u64 = xs[end]; xs[end] = xs[0]; xs[0] = t
+        }
+        let root: u64 = start
+        loop {
+            let ch: u64 = root * 2u64 + 1u64
+            if ch >= end { break }
+            if ch + 1u64 < end && big_compare(vm, xs[ch], xs[ch + 1u64]) < 0i32 { ch += 1u64 }
+            if !(big_compare(vm, xs[root], xs[ch]) < 0i32) { break }
+            let t: u64 = xs[root]; xs[root] = xs[ch]; xs[ch] = t
+            root = ch
+        }
+    }
+}
+
+priv fn call_ta_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    vm.enter_native(MID_STACK)?
+    defer vm.native_used -= MID_STACK
+    let name: str = vm.strings[key_id.to_u64()].clone()
+    if !in_names(TYPED_ARRAY_METHODS, name) { return .None }
+    if iterator_method(mut vm, recv, key_id)? is .Some(it) { return .Some(it) }
+    let kind: u64 = elem_kind(vm, recv)
+    let n: u64 = ta_len(vm, recv)
+    let mark_fill: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark_fill)
+    if name == "fill" {
+        let item: u64 = to_elem(mut vm, recv, arg_or_undef(vm, arg_base, argc, 0u64))?
+        vm.temp_roots.push(item)
+        if argc > 0u64 { vm.regs[arg_base] = item }
+        numeric_args(mut vm, arg_base, argc, 1u64, 3u64)?
+    }
+    if name == "copyWithin" { numeric_args(mut vm, arg_base, argc, 0u64, 3u64)? }
+    if name == "slice" || name == "subarray" { numeric_args(mut vm, arg_base, argc, 0u64, 2u64)? }
+    if name == "set" && argc > 1u64 && !is_number(vm.regs[arg_base + 1u64]) {
+        numeric_args(mut vm, arg_base, argc, 1u64, 2u64)?
+        // That may have run code that detached or resized the buffer
+        n = ta_len(vm, recv)
+    }
+    let a0: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    match name {
+        "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "reduce" | "reduceRight" => {
+            return .Some(ta_callback(mut vm, recv, name, a0, arg_or_undef(vm, arg_base, argc, 1u64), argc > 1u64)?)
+        },
+        "fill" => {
+            let st: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 1u64, 0.0), n)
+            let en: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 2u64, n.to_f64()), n)
+            charge_steps(mut vm, n)?
+            a0 = to_elem(mut vm, recv, a0)?
+            if st < en && !ta_fill_direct(mut vm, recv, st, en, a0) {
+                for i in st..en { put_elem(mut vm, recv, i, a0) }
+            }
+            return .Some(recv)
+        },
+        "set" => {
+            let at: f64 = int_arg(vm, arg_base, argc, 1u64, 0.0)
+            if at < 0.0 { fail vm_throw_range_err(mut vm, "offset is out of bounds") }
+            if n == 0u64 { need_elems(mut vm, recv, name)? }
+            if is_num_ta(a0) {
+                let count: u64 = ta_len(vm, a0)
+                if count == 0u64 { need_elems(mut vm, a0, name)? }
+                if at + count.to_f64() > n.to_f64() { fail vm_throw_range_err(mut vm, "offset is out of bounds") }
+                check_same_content(mut vm, kind, elem_kind(vm, a0))?
+                charge_steps(mut vm, count)?
+                ta_copy(mut vm, recv, at.to_u64(), a0, 0u64, count)
+                return .Some(VAL_UNDEFINED)
+            }
+            if is_obj(a0) {
+                let lv: u64 = vm.get_prop(a0, vm.wk.length)?
+                let lf: f64 = whole_num(mut vm, lv)?
+                let count_f: f64 = if lf <= 0.0 { 0.0 } else { lf }
+                if at + count_f > n.to_f64() { fail vm_throw_range_err(mut vm, "offset is out of bounds") }
+                let count: u64 = count_f.to_u64()
+                charge_steps(mut vm, count)?
+                // Getters and conversions of an item run before the next is read
+                for i in 0u64..count { ta_put(mut vm, recv, at.to_u64() + i, like_item(mut vm, a0, i)?)? }
+                return .Some(VAL_UNDEFINED)
+            }
+            if is_arr(a0) {
+                let aid: u64 = as_id(a0).to_u64()
+                let count: u64 = vm.arrays[aid].elems.len()
+                if at + count.to_f64() > n.to_f64() { fail vm_throw_range_err(mut vm, "offset is out of bounds") }
+                charge_steps(mut vm, count)?
+                let has_big: bool = holds_bigs(vm, recv)
+                let fast: bool = !has_big && for j in 0u64..count { if needs_prim(vm.arrays[aid].elems[j]) { break false } } else { true }
+                if fast {
+                    for i in 0u64..count { put_elem(mut vm, recv, at.to_u64() + i, vm.arrays[aid].elems[i]) }
+                } else {
+                    for i in 0u64..count {
+                        let v: u64 = if i < vm.arrays[aid].elems.len() { vm.arrays[aid].elems[i] } else { VAL_UNDEFINED }
+                        ta_put(mut vm, recv, at.to_u64() + i, v)?
+                    }
+                }
+                return .Some(VAL_UNDEFINED)
+            }
+            let items: Vec<u64> = array_like_items(mut vm, a0)?
+            if at + items.len().to_f64() > n.to_f64() { fail vm_throw_range_err(mut vm, "offset is out of bounds") }
+            ta_put_all(mut vm, recv, at.to_u64(), items)?
+            return .Some(VAL_UNDEFINED)
+        },
+        "toString" => return .Some(built_in_text(mut vm, recv)?),
+        "subarray" | "slice" => {
+            let st: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 0u64, 0.0), n)
+            let en: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 1u64, n.to_f64()), n)
+            if name == "slice" { return .Some(ta_slice_like(mut vm, recv, st, en)?) }
+            return .Some(ta_subarray(mut vm, recv, st, if arg_or_undef(vm, arg_base, argc, 1u64) == VAL_UNDEFINED { .None } else { .Some(en) }, n)?)
+        },
+        "copyWithin" => {
+            let to: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 0u64, 0.0), n)
+            let st: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 1u64, 0.0), n)
+            let en: u64 = clamp_rel_index(int_arg(vm, arg_base, argc, 2u64, n.to_f64()), n)
+            let room: u64 = n - to
+            let count: u64 = if en <= st { 0u64 } else if en - st > room { room } else { en - st }
+            charge_steps(mut vm, count)?
+            ta_copy(mut vm, recv, to, recv, st, count)
+            return .Some(recv)
+        },
+        _ => {},
+    }
+    // The rest work on a copy of the elements
+    let items: Vec<u64> = built_in_items(mut vm, recv)?
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    if name == "sort" {
+        if holds_bigs(vm, recv) { for b in items { vm.temp_roots.push(b) } }
+        if a0 != VAL_UNDEFINED {
+            if !is_callable(vm, a0) { fail vm_throw_type_err(mut vm, "The comparison function must be either a function or undefined: ${vm.brief(a0)}") }
+            ta_store(mut vm, recv, 0u64, arr_stable_sort_with_cmp(mut vm, move items, a0, false) { _, v, at => try v.exec_plainly(at) }?)
+            return .Some(recv)
+        }
+        if holds_bigs(vm, recv) { sort_ta_bigs(vm, mut items) } else { sort_ta_vals(mut items) }
+        ta_store(mut vm, recv, 0u64, items)
+        return .Some(recv)
+    }
+    if n == 0u64 && (name == "includes" || name == "indexOf" || name == "lastIndexOf") {
+        return .Some(if name == "includes" { VAL_FALSE } else { val_int(-1i32) })
+    }
+    let tmp: u64 = vm.new_array_of(items)?
+    vm.temp_roots.push(tmp)
+    let .Some(r) = call_builtin_method(mut vm, tmp, key_id, arg_base, argc)? else { return .None }
+    if name == "reverse" {
+        ta_store(mut vm, recv, 0u64, vm.arrays[as_id(tmp).to_u64()].elems.clone())
+        return .Some(recv)
+    }
+    .Some(r)
+}
+
+// ---------------------------------------------------------------------------
+// RegExp
+// ---------------------------------------------------------------------------
+
+/// Regex steps the running program may still use: they count towards its step budget.
+priv fn regex_allowance(vm: Vm) -> u64 {
+    if vm.step_budget == 0u64 { 10_000_000u64 } else if vm.steps_used >= vm.step_budget { 0u64 } else { vm.step_budget - vm.steps_used }
+}
+
+/// Fail if `bytes` more would pass the memory limit, for storage that is freed before the call ends.
+pub fn Vm.check_room(mut vm: Vm, bytes: u64) fails { JsError } {
+    vm.charge_mem(bytes)?
+    release_mem(mut vm, bytes)
+}
+
+priv fn regex_compile_steps(pat: str, flags: str) -> u64 {
+    // With /i, a property is looked up for each character of `FOLD_EXTRAS`
+    let props: bool = flags.contains("i") && (pat.contains("\\p{") || pat.contains("\\P{"))
+    1u64 + (if props { pat.len() * 32u64 } else { pat.len() / 2u64 })
+}
+
+/// What compiling a pattern costs the script, in steps and in room. Returns the native stack it needs.
+priv fn charge_regex_compile(mut vm: Vm, pat: str, flags: str) -> u64 fails { JsError } {
+    charge_steps(mut vm, regex_compile_steps(pat, flags))?
+    vm.check_room(pat.len() * RE_NODE_BYTES)?
+    regex_stack(pat)
+}
+
+/// Compile a pattern the script built or wrote. The program goes at the end of the call, so its memory is only checked.
+priv fn vm_regex_compile(mut vm: Vm, pat: str, flags: str) -> Regex fails { JsError } {
+    let stack: u64 = charge_regex_compile(mut vm, pat, flags)?
+    vm.enter_native(stack)?
+    defer vm.native_used -= stack
+    regex_compile(pat, flags)?
+}
+
+priv fn wall_clock_ns() -> u64 { std.perf.now_ns() }
+
+/// Next match of `sc`, charged to the program.
+priv fn vm_regex_next(mut vm: Vm, mut sc: RegexScan, text: str) -> Option<ReMatch> fails { JsError } {
+    let from: u64 = sc.pos
+    let r: Result<Option<ReMatch>, JsError> = try vm_regex_run(mut vm, mut sc, text)
+    if r is .Err(e) && e is .MemoryLimitExceeded { .. } && vm.allocs_since_gc > 0u64 {
+        // The stacks may fit once unused values are gone
+        gc_full(mut vm, false)
+        sc.pos = from
+        return vm_regex_run(mut vm, mut sc, text)?
+    }
+    r?
+}
+
+priv fn vm_regex_run(mut vm: Vm, mut sc: RegexScan, text: str) -> Option<ReMatch> fails { JsError } {
+    let allowed: u64 = regex_allowance(vm)
+    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else if vm.memory_used >= vm.memory_limit { 0u64 } else { vm.memory_limit - vm.memory_used }
+    let lim: ReLimits = ReLimits.of(allowed, free)
+    lim.deadline_ns = vm.deadline_ns
+    lim.clock = wall_clock_ns
+    let r: Result<Option<ReMatch>, JsError> = try sc.next(text, mut lim)
+    // Reports running out of steps or time as the program's own limit
+    charge_steps(mut vm, allowed - lim.left() + 1u64)?
+    r?
+}
+
+/// First match at or after byte `start`.
+priv fn vm_regex_exec(mut vm: Vm, pat: str, flags: str, text: str, start: u64) -> Option<ReMatch> fails { JsError } {
+    let sc: RegexScan = RegexScan { prog: vm_regex_take(mut vm, pat, flags)?, pos: start, done: false }
+    defer vm_regex_keep(mut vm, move sc.prog)
+    vm_regex_next(mut vm, mut sc, text)?
+}
+
+/// Compiled patterns kept, one for each value of `regex_slot`, and the longest pattern kept: at most 2.5 MB for a VM.
+const REGEX_CACHE: u64 = 32u64
+const MAX_CACHED_PATTERN: u64 = 512u64
+
+@overflow(wrap)
+priv fn regex_slot(pat: str, flags: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64 ^ flags.len()
+    let bytes: [u8] = pat
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01B3u64 }
+    (h ^ (h >> 29)) % REGEX_CACHE
+}
+
+/// Return the slot of the exact pair, or REGEX_CACHE on a miss.
+priv fn regex_cached(vm: Vm, pat: str, flags: str) -> u64 {
+    if pat.len() > MAX_CACHED_PATTERN || vm.regex_cache.is_empty() { return REGEX_CACHE }
+    let slot: u64 = regex_slot(pat, flags)
+    if vm.regex_cache[slot] is .Some(re) && re.pattern == pat && re.flags == flags { return slot }
+    REGEX_CACHE
+}
+
+/// `vm_regex_compile`, or the same pattern compiled earlier, for the same steps. Give it back with `vm_regex_keep`.
+priv fn vm_regex_take(mut vm: Vm, pat: str, flags: str) -> Regex fails { JsError } {
+    let slot: u64 = regex_cached(vm, pat, flags)
+    if slot < REGEX_CACHE && std.mem.take(mut vm.regex_cache[slot]) is .Some(re) { return checked_program(mut vm, move re)? }
+    vm_regex_compile(mut vm, pat, flags)?
+}
+
+/// Even a cached program must have room to compile and pay the same
+/// steps and stack allowance. The pattern and flags never change.
+priv fn checked_program(mut vm: Vm, move prog: Regex) -> Regex fails { JsError } {
+    charge_steps(mut vm, prog.compile_steps)?
+    vm.check_room(prog.pattern.len() * RE_NODE_BYTES)?
+    vm.enter_native(prog.stack_bytes)?
+    vm.native_used -= prog.stack_bytes
+    prog
+}
+
+priv fn vm_regex_take_rid(mut vm: Vm, rid: u64) -> Regex fails { JsError } {
+    if vm.regexes[rid].prog.is_some() {
+        if std.mem.take(mut vm.regexes[rid].prog) is .Some(re) { return checked_program(mut vm, move re)? }
+    }
+    // Look up a literal directly. Only a miss needs owned copies across
+    // the mutable call to the compiler.
+    let slot: u64 = regex_cached(vm, vm.regexes[rid].pattern, vm.regexes[rid].flags)
+    if slot < REGEX_CACHE && std.mem.take(mut vm.regex_cache[slot]) is .Some(re) { return checked_program(mut vm, move re)? }
+    vm_regex_compile(mut vm, vm.regexes[rid].pattern.clone(), vm.regexes[rid].flags.clone())?
+}
+
+priv fn vm_regex_keep_rid(mut vm: Vm, rid: u64, move prog: Regex) {
+    if prog.pattern.len() > MAX_CACHED_PATTERN { return }
+    if rid < vm.regexes.len() && vm.regexes[rid].alive {
+        if vm.regexes[rid].used {
+            vm.regexes[rid].prog = .Some(move prog)
+            return
+        }
+        vm.regexes[rid].used = true
+    }
+    vm_regex_keep(mut vm, move prog)
+}
+
+/// Keep a compiled pattern for the next time.
+priv fn vm_regex_keep(mut vm: Vm, move prog: Regex) {
+    if prog.pattern.len() > MAX_CACHED_PATTERN { return }
+    if vm.regex_cache.is_empty() {
+        vm.regex_cache.reserve(REGEX_CACHE)
+        for _ in 0u64..REGEX_CACHE { vm.regex_cache.push(.None) }
+    }
+    let slot: u64 = regex_slot(prog.pattern, prog.flags)
+    vm.regex_cache[slot] = .Some(move prog)
+}
+
+/// Byte where `lastIndex` of a /g or /y regex points in `text`, past the end if it does.
+priv fn regex_start(mut vm: Vm, rid: u64, text: str, ascii: bool = false) -> u64 fails { JsError } {
+    let li: u64 = vm.regexes[rid].last_index.to_u64()
+    if li == 0u64 { return 0u64 }
+    if ascii { return if li > text.len() { text.len() + 1u64 } else { li } }
+    let units: u64 = str_utf16_len(text)
+    if li > units { return text.len() + 1u64 }
+    if units == text.len() { return li }
+    // Finding a place in text that is not ASCII takes reading it from the start
+    charge_steps(mut vm, text.len() / 64u64)?
+    let at: u64 = byte_of_unit(text, li)
+    // With /u, the middle of a surrogate pair is the start of its character
+    if vm.regexes[rid].flags.contains("u") && unit_of_byte(text, at) > li { at - 4u64 } else { at }
+}
+
+/// Write `lastIndex` of a regex, which `Object.freeze` or `Object.defineProperty` makes read-only.
+priv fn set_last_index(mut vm: Vm, rid: u32, to: u32) fails { JsError } {
+    let v: u64 = val_regex(rid)
+    if has_side_props(vm, v) {
+        let oid: u32 = own_props(vm, v)
+        if level_of(vm, v) == FROZEN || (oid != NO_PID && is_readonly(vm, vm.objects[oid.to_u64()].shape_id, vm.wk.last_index)) {
+            fail readonly_err(mut vm, v, vm.wk.last_index)
+        }
+    }
+    vm.regexes[rid.to_u64()].last_index = to
+}
+
+/// Run a regex as `re.exec(text)` does, reading and updating `lastIndex` for /g and /y.
+priv fn regex_step_sid(mut vm: Vm, rid: u64, sid: u64, ascii: bool, collect: bool = true) -> Option<ReMatch> fails { JsError } {
+    let flg: view str = vm.regexes[rid].flags
+    let tracked: bool = flg.contains("g") || flg.contains("y")
+    let tlen: u64 = vm.strings[sid].len()
+    let start: u64 = if tracked {
+        let li: u64 = vm.regexes[rid].last_index.to_u64()
+        if li == 0u64 { 0u64 }
+        else if ascii { if li > tlen { tlen + 1u64 } else { li } }
+        else {
+            let units: u64 = vm.str_u16[sid].to_u64()
+            if li > units { tlen + 1u64 }
+            else {
+                charge_steps(mut vm, tlen / 64u64)?
+                seek_text(mut vm.text_position, vm.strings[sid], sid, units, li)
+                if vm.text_position.unit < li && !vm.regexes[rid].flags.contains("u") { vm.text_position.byte + 4u64 }
+                else { vm.text_position.byte }
+            }
+        }
+    } else {
+        0u64
+    }
+    if start > tlen {
+        set_last_index(mut vm, rid.to_u32(), 0u32)?
+        return .None
+    }
+    let prog: Regex = vm_regex_take_rid(mut vm, rid)?
+    let sc: RegexScan = RegexScan { prog: move prog, pos: start, done: false }
+    defer vm_regex_keep_rid(mut vm, rid, move sc.prog)
+    // `sc.next` never touches `vm`, so temporarily taking `vm.strings[sid]` around it is 100% GC-safe
+    let allowed: u64 = regex_allowance(vm)
+    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else if vm.memory_used >= vm.memory_limit { 0u64 } else { vm.memory_limit - vm.memory_used }
+    let lim: ReLimits = ReLimits.of(allowed, free)
+    lim.deadline_ns = vm.deadline_ns
+    lim.clock = wall_clock_ns
+    let text_owned: str = std.mem.take(mut vm.strings[sid])
+    let r: Result<Option<ReMatch>, JsError> = try sc.next(text_owned, mut lim)
+    vm.strings[sid] = move text_owned
+    if collect && r is .Err(e) && e is .MemoryLimitExceeded { .. } && vm.allocs_since_gc > 0u64 {
+        gc_full(mut vm, false)
+        sc.pos = start
+        sc.done = false
+        let free2: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else if vm.memory_used >= vm.memory_limit { 0u64 } else { vm.memory_limit - vm.memory_used }
+        lim = ReLimits.of(allowed, free2)
+        lim.deadline_ns = vm.deadline_ns
+        lim.clock = wall_clock_ns
+        let text_owned2: str = std.mem.take(mut vm.strings[sid])
+        r = try sc.next(text_owned2, mut lim)
+        vm.strings[sid] = move text_owned2
+    }
+    charge_steps(mut vm, allowed - lim.left() + 1u64)?
+    let m_opt: Option<ReMatch> = r?
+    if tracked {
+        let li: u32 = if m_opt is .Some(m) {
+            if ascii { m.end.to_u32() } else { seek_byte(mut vm.text_position, vm.strings[sid], sid, vm.str_u16[sid].to_u64(), m.end).to_u32() }
+        } else {
+            0u32
+        }
+        set_last_index(mut vm, rid.to_u32(), li)?
+    }
+    m_opt
+}
+
+priv fn regex_step(mut vm: Vm, rid: u64, text: str) -> Option<ReMatch> fails { JsError } {
+    let flg: view str = vm.regexes[rid].flags
+    let tracked: bool = flg.contains("g") || flg.contains("y")
+    let start: u64 = if tracked { regex_start(mut vm, rid, text, false)? } else { 0u64 }
+    if start > text.len() {
+        set_last_index(mut vm, rid.to_u32(), 0u32)?
+        return .None
+    }
+    let prog: Regex = vm_regex_take_rid(mut vm, rid)?
+    let sc: RegexScan = RegexScan { prog: move prog, pos: start, done: false }
+    let res: Result<Option<ReMatch>, JsError> = try vm_regex_next(mut vm, mut sc, text)
+    vm_regex_keep_rid(mut vm, rid, move sc.prog)
+    let r: Option<ReMatch> = res?
+    if tracked { set_last_index(mut vm, rid.to_u32(), if r is .Some(m) { unit_of_byte(text, m.end).to_u32() } else { 0u32 })? }
+    r
+}
+
+/// Match result array with `index`, `input` and `groups`.
+priv fn match_to_js_array(mut vm: Vm, input: u64, text: str, m: ReMatch, index: u64, split: bool = false) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(input)
+    defer vm.temp_roots.truncate(mark)
+    charge_steps(mut vm, m.groups.len())?
+    let items: Vec<u64> = Vec.with_capacity(m.groups.len())
+    let ascii_in: bool = is_str(input) && vm.str_u16[as_id(input).to_u64()].to_u64() == text.len()
+    for g in m.groups {
+        let v: u64 = if g is .Some((a, b)) {
+            if ascii_in {
+                val_str(vm.alloc_dyn_str_units(text[a..b].clone(), b - a)?)
+            } else if split && str_has_js_escape(text[a..b]) {
+                // A capture can span both halves, or just one of them.
+                let units: Vec<u16> = str_to_utf16_vec(text[a..b])
+                vm.alloc_utf16_str(units.view_of())?
+            } else {
+                val_str(vm.alloc_dyn_str(text[a..b].clone())?)
+            }
+        } else {
+            VAL_UNDEFINED
+        }
+        vm.temp_roots.push(v)
+        items.push(v)
+    }
+    let arr: u64 = vm.new_array_of(items)?
+    vm.temp_roots.push(arr)
+    let props: u32 = make_props(mut vm, arr)?
+    if vm.re_match_keys[0] == 0u32 {
+        vm.re_match_keys = [vm.intern("index"), vm.intern("input"), vm.intern("groups"), vm.intern("indices")]
+    }
+    vm.obj_set_by_id_checked(props, vm.re_match_keys[0], val_f64(index.to_f64()))?
+    vm.obj_set_by_id_checked(props, vm.re_match_keys[1], input)?
+    vm.obj_set_by_id_checked(props, vm.re_match_keys[2], groups_object(mut vm, m, items)?)?
+    if m.has_indices { vm.obj_set_by_id_checked(props, vm.re_match_keys[3], match_indices(mut vm, text, m, index)?)? }
+    arr
+}
+
+/// Array of the `[start, end]` of each group, for flag `d`.
+priv fn match_indices(mut vm: Vm, text: str, m: ReMatch, index: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let items: Vec<u64> = []
+    for g in m.groups {
+        let v: u64 = VAL_UNDEFINED
+        if g is .Some((a, b)) {
+            // A group in a lookaround can lie outside the match
+            let (lo, hi) = (std.num.min(a, m.start), std.num.max(b, m.start))
+            charge_steps(mut vm, 1u64 + (hi - lo) / 64u64)?
+            let from: u64 = if a < m.start { index - str_utf16_len(text[a..m.start]) } else { index + str_utf16_len(text[m.start..a]) }
+            v = vm.new_array_of([val_f64(from.to_f64()), val_f64((from + str_utf16_len(text[a..b])).to_f64())])?
+        }
+        vm.temp_roots.push(v)
+        items.push(v)
+    }
+    let arr: u64 = vm.new_array_of(items)?
+    vm.temp_roots.push(arr)
+    let props: u32 = make_props(mut vm, arr)?
+    vm.obj_set_by_id_checked(props, vm.intern("groups"), groups_object(mut vm, m, items)?)?
+    arr
+}
+
+/// Object holding the named groups of a match, or undefined if the pattern has none. `vals` are the values of all groups.
+priv fn groups_object(mut vm: Vm, m: ReMatch, vals: [u64]) -> u64 fails { JsError } {
+    if m.named_groups.is_empty() { return VAL_UNDEFINED }
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.objects[oid.to_u64()].kind = OBJ_NULL_PROTO
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(oid))
+    defer vm.temp_roots.truncate(mark)
+    for g in m.named_groups {
+        vm.obj_set_by_id_checked(oid, vm.intern_checked(g.0)?, vals[g.1.to_u64()])?
+    }
+    val_obj(oid)
+}
+
+/// Match result array with `index`, `input` and `groups`, reading captures directly from `vm.strings[sid]` without cloning the full input.
+priv fn match_to_js_array_sid(mut vm: Vm, input: u64, sid: u64, m: ReMatch, index: u64, ascii: bool) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(input)
+    defer vm.temp_roots.truncate(mark)
+    charge_steps(mut vm, m.groups.len())?
+    let items: Vec<u64> = Vec.with_capacity(m.groups.len())
+    for g in m.groups {
+        let v: u64 = if g is .Some((a, b)) {
+            let sub: str = vm.strings[sid][a..b].clone()
+            if ascii {
+                val_str(vm.alloc_dyn_str_units(move sub, b - a)?)
+            } else {
+                val_str(vm.alloc_dyn_str(move sub)?)
+            }
+        } else {
+            VAL_UNDEFINED
+        }
+        vm.temp_roots.push(v)
+        items.push(v)
+    }
+    let arr: u64 = vm.new_array_of(items)?
+    vm.temp_roots.push(arr)
+    if vm.re_match_keys[0] == 0u32 {
+        vm.re_match_keys = [vm.intern("index"), vm.intern("input"), vm.intern("groups"), vm.intern("indices")]
+    }
+    let grp_v: u64 = groups_object(mut vm, m, items)?
+    vm.temp_roots.push(grp_v)
+    if !m.has_indices {
+        let shape: u32 = vm.re_match_shape
+        if shape == NO_PID {
+            let s1: u32 = vm.shape_transition_checked(0u32, vm.re_match_keys[0])?
+            let s2: u32 = vm.shape_transition_checked(s1, vm.re_match_keys[1])?
+            let s3: u32 = vm.shape_transition_checked(s2, vm.re_match_keys[2])?
+            shape = s3
+            if vm.shapes[shape.to_u64()].owner == NO_PID { vm.re_match_shape = shape }
+        }
+        if vm.shapes[shape.to_u64()].owner == NO_PID {
+            vm.charge_mem(88u64)?
+            let vals: [u64; 3] = [val_f64(index.to_f64()), input, grp_v]
+            let props: u32 = vm.alloc_obj_of(shape, vals, 88u64)
+            vm.arrays[as_id(arr).to_u64()].props_oid = props
+            gc_redo_arr(mut vm, as_id(arr).to_u64())
+            return arr
+        }
+    }
+    let props: u32 = make_props(mut vm, arr)?
+    vm.obj_set_by_id_checked(props, vm.re_match_keys[0], val_f64(index.to_f64()))?
+    vm.obj_set_by_id_checked(props, vm.re_match_keys[1], input)?
+    vm.obj_set_by_id_checked(props, vm.re_match_keys[2], grp_v)?
+    if m.has_indices { vm.obj_set_by_id_checked(props, vm.re_match_keys[3], match_indices(mut vm, vm.strings[sid].clone(), m, index)?)? }
+    arr
+}
+
+/// Reuse a shape built by groups_object. Native code must never
+/// introduce a key or a shape while the driver holds table pointers.
+priv fn known_groups(vm: Vm, m: ReMatch) -> u32 {
+    let shape: u32 = 0u32
+    for j in 0u64..m.named_groups.len() {
+        let .Some(key) = vm.str_intern.get_cloned(m.named_groups[j].0) else { return NO_PID }
+        shape = next_shape(vm, shape, key)
+        if shape == NO_PID { return NO_PID }
+        let s: u64 = shape.to_u64()
+        if vm.shapes[s].owner != NO_PID || vm.shapes[s].marked || vm.shapes[s].keys.len() != j + 1u64
+            || vm.shapes[s].keys[j] != key { return NO_PID }
+    }
+    shape
+}
+
+/// An unmetered builtin test or exec. No collection, script callbacks
+/// or movement of tables used by the running machine code are allowed.
+/// Leave a failed request at the original lastIndex for the interpreter.
+priv fn regexp_in_loop(mut vm: Vm, recv: u64, key: u32, text: u64) -> u64 fails { JsError } {
+    if !is_regex(recv) || !is_str(text) || vm.gc_stress || vm.fn_objs.known_changed || vm.fn_objs.any_native_gone
+        || has_side_props(vm, recv) || vm.jit_step_limit() != 0u64 || (key != vm.wk.test_re && key != vm.wk.exec_re) { return VAL_TDZ }
+    let rid: u64 = as_id(recv).to_u64()
+    let sid: u64 = as_id(text).to_u64()
+    let stack: u64 = if vm.regexes[rid].prog is .Some(re) { re.stack_bytes } else { regex_stack(vm.regexes[rid].pattern) }
+    if vm.str_u16[sid].to_u64() != vm.strings[sid].len() || !vm.has_room(vm.regexes[rid].pattern.len() * RE_NODE_BYTES)
+        || vm.native_used + stack > vm.native_stack { return VAL_TDZ }
+    let before: u32 = vm.regexes[rid].last_index
+    // Once compiled, the matcher can borrow the immutable program
+    // in place. The ASCII byte offset is also the UTF-16 lastIndex.
+    let got: Option<ReMatch> = if vm.regexes[rid].prog is .Some(re) {
+        let tracked: bool = re.global || re.sticky
+        let start: u64 = if tracked { before.to_u64() } else { 0u64 }
+        let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else { vm.memory_limit - vm.memory_used }
+        let lim: ReLimits = ReLimits.of(regex_allowance(vm), free)
+        let result: Option<ReMatch> = regex_exec_metered(re, vm.strings[sid], start, mut lim)?
+        if tracked { vm.regexes[rid].last_index = if result is .Some(hit) { hit.end.to_u32() } else { 0u32 } }
+        move result
+    } else { regex_step_sid(mut vm, rid, sid, true, false)? }
+    if key == vm.wk.test_re { return val_bool(got.is_some()) }
+    let .Some(m) = got else { return VAL_NULL }
+    let value: u64 = match_in_loop(mut vm, m, text)?
+    if value == VAL_TDZ { vm.regexes[rid].last_index = before }
+    value
+}
+
+/// Publish a complete ASCII match without moving tables pinned by native code.
+priv fn match_in_loop(mut vm: Vm, m: ReMatch, text: u64) -> u64 fails { JsError } {
+    let sid: u64 = as_id(text).to_u64()
+    let group_shape: u32 = known_groups(vm, m)
+    let named: u64 = if m.named_groups.is_empty() { 0u64 } else { 64u64 + m.named_groups.len() * 8u64 }
+    let objects: u64 = if named == 0u64 { 1u64 } else { 2u64 }
+    if !m.has_indices && group_shape != NO_PID && vm.re_match_shape != NO_PID && vm.shapes[vm.re_match_shape.to_u64()].owner == NO_PID
+        && (!vm.free_arrays.is_empty() || vm.arrays.cap() > vm.arrays.len())
+        && vm.free_objects.len() + (vm.objects.cap() - vm.objects.len()) >= objects {
+        let added: u64 = m.groups.len() - std.num.min(m.groups.len(), vm.free_strings.len())
+        let cost: u64 = 120u64 + named + m.groups.len() * 32u64
+        for g in m.groups { if g is .Some((a, b)) { cost += b - a } }
+        let need: u64 = vm.strings.len() + added
+        if vm.has_room(cost) && vm.strings.cap() >= need && vm.str_is_interned.cap() >= need
+            && vm.str_is_key.cap() >= need && vm.str_u16.cap() >= need {
+            // There is enough room for the whole result. Publish the
+            // three required properties and every capture before resuming.
+            let bytes: u64 = 32u64 + 8u64 * m.groups.len()
+            let aid: u32 = vm.alloc_arr_charged(m.groups.len(), bytes)
+            let arr: u64 = val_arr(aid)
+            vm.memory_used += bytes + 88u64 + named
+            for g in m.groups {
+                let item: u64 = if g is .Some((a, b)) {
+                    let sub: str = vm.strings[sid][a..b].clone()
+                    val_str(vm.alloc_dyn_str_units(move sub, b - a)?)
+                } else { VAL_UNDEFINED }
+                vm.arrays[aid.to_u64()].elems.push(item)
+            }
+            let groups: u64 = VAL_UNDEFINED
+            if named != 0u64 {
+                let values: Vec<u64> = Vec.with_capacity(m.named_groups.len())
+                for group in m.named_groups { values.push(vm.arrays[aid.to_u64()].elems[group.1.to_u64()]) }
+                let id: u32 = vm.alloc_obj_of(group_shape, values.view_of(), named)
+                vm.objects[id.to_u64()].kind = OBJ_NULL_PROTO
+                groups = val_obj(id)
+            }
+            let vals: [u64; 3] = [val_f64(m.start.to_f64()), text, groups]
+            vm.arrays[aid.to_u64()].props_oid = vm.alloc_obj_of(vm.re_match_shape, vals, 88u64)
+            gc_redo_arr(mut vm, aid.to_u64())
+            return arr
+        }
+    }
+    VAL_TDZ
+}
+
+/// RegExp.prototype.test obtains exec after converting the subject.
+/// The method may be inherited, an accessor or a callable proxy.
+priv fn custom_exec(vm: Vm, recv: u64) -> bool {
+    (vm.fn_objs.proto_dirty && regex_proto(vm) != NO_PID) || side_prop(vm, recv, vm.wk.exec_re).kind != PROP_NONE
+}
+
+priv fn call_regex_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    let rid: u64 = as_id(recv).to_u64()
+    if rid >= vm.regexes.len() || !vm.regexes[rid].alive || (key_id != vm.wk.test_re && key_id != vm.wk.exec_re) { return .None }
+    let a0: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    if is_str(a0) && (key_id == vm.wk.exec_re || !custom_exec(vm, recv)) {
+        let sid: u64 = as_id(a0).to_u64()
+        let ascii: bool = vm.str_u16[sid].to_u64() == vm.strings[sid].len()
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(a0)
+        defer vm.temp_roots.truncate(mark)
+        let r: Option<ReMatch> = regex_step_sid(mut vm, rid, sid, ascii)?
+        if key_id == vm.wk.test_re { return .Some(val_bool(r.is_some())) }
+        let .Some(m) = r else { return .Some(VAL_NULL) }
+        let idx: u64 = if ascii { m.start } else { seek_byte(mut vm.text_position, vm.strings[sid], sid, vm.str_u16[sid].to_u64(), m.start) }
+        return .Some(match_to_js_array_sid(mut vm, a0, sid, m, idx, ascii)?)
+    }
+    let text: str = vm.to_js_str(a0)?
+    if key_id == vm.wk.test_re && custom_exec(vm, recv) {
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(recv)
+        defer vm.temp_roots.truncate(mark)
+        let exec: u64 = vm.get_prop(recv, vm.wk.exec_re)?
+        if is_callable(vm, exec) {
+            vm.temp_roots.push(exec)
+            let args: [u64; 1] = [if is_str(a0) { a0 } else { val_str(vm.alloc_dyn_str(text)?) }]
+            let found: u64 = vm.call_val(exec, recv, args)?
+            if found != VAL_NULL && !is_object_value(found) { fail vm_throw_type_err(mut vm, "RegExp exec method returned something other than an Object or null") }
+            return .Some(val_bool(found != VAL_NULL))
+        }
+    }
+    let r: Option<ReMatch> = regex_step(mut vm, rid, text)?
+    if key_id == vm.wk.test_re { return .Some(val_bool(r.is_some())) }
+    let .Some(m) = r else { return .Some(VAL_NULL) }
+    let input: u64 = val_str(vm.alloc_dyn_str(text.clone())?)
+    .Some(match_to_js_array(mut vm, input, text, m, unit_of_byte(text, m.start))?)
+}
+
+// ---------------------------------------------------------------------------
+// Object statics
+// ---------------------------------------------------------------------------
+
+/// `src[key]` for an own key returned by `enum_keys`.
+priv fn own_value(mut vm: Vm, src: u64, key: u64) -> u64 fails { JsError } {
+    if is_str(src) && as_id(key) != vm.wk.length { return str_elem(mut vm, src, key, 0u32)? }
+    if is_num_ta(src) && elem_index(vm, key, 0u32) is .Some(i) { return ta_elem(mut vm, src, i)? }
+    if is_arr(src) && elem_index(vm, key, 0u32).is_some() { return op_get_elem_slow(vm, src, key, 0u32) }
+    vm.get_prop(src, as_id(key))?
+}
+
+/// `dst[key] = v` with a slot name as `key`. Returns whether that ran a setter.
+priv fn put_value(mut vm: Vm, dst: u64, key: u64, raw_v: u64) -> bool fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(dst)
+    vm.temp_roots.push(raw_v)
+    defer vm.temp_roots.truncate(mark)
+    let v: u64 = raw_v
+    let is_idx: bool = elem_index(vm, key, 0u32).is_some()
+    if is_num_ta(dst) && (is_idx || (is_str(key) && names_element(vm.strings[as_id(key).to_u64()]))) {
+        v = to_elem(mut vm, dst, v)?
+        vm.temp_roots.push(v)
+    }
+    let (sk, sv) = if is_idx { op_set_elem_charged(mut vm, dst, key, v, 0u32)? } else { op_set_named(mut vm, dst, as_id(key), v)? }
+    if sk == SET_PROXY {
+        proxy_set_or_throw(mut vm, sv, as_id(key), v, dst)?
+        return true
+    }
+    if sk == SET_CALL {
+        let a: [u64; 1] = [v]
+        let _ = vm.call_val(sv, dst, a)?
+        return true
+    }
+    false
+}
+
+/// Object.keys / values / entries, chosen by `nid`.
+priv fn object_list(mut vm: Vm, src: u64, nid: u32) -> u64 fails { JsError } {
+    let quick: u64 = list_in_loop(mut vm, src, nid)
+    if quick != VAL_TDZ { charge_steps(mut vm, array_len(vm, quick))?; return quick }
+    let keys: Vec<u64> = vm.enum_keys(src)?
+    if nid == NAT_OBJ_KEYS { return vm.new_array_of(key_values(mut vm, keys)?)? }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(src)
+    for k in keys { vm.temp_roots.push(k) }
+    let vals: Vec<u64> = []
+    let pairs: Vec<(u64, u64)> = []
+    let walk: PropWalk = walk_of(src)
+    for k in keys {
+        let .Some(v) = walk_value(mut vm, mut walk, k)? else { continue }
+        vm.temp_roots.push(v)
+        if nid == NAT_OBJ_VALUES { vals.push(v) } else { pairs.push((key_value(mut vm, as_id(k))?, v)) }
+    }
+    if nid == NAT_OBJ_VALUES { vm.new_array_of(vals)? } else { pairs_array(mut vm, pairs)? }
+}
+
+/// Object.create(proto, props)
+priv fn object_create(mut vm: Vm, proto: u64, props: u64) -> u64 fails { JsError } {
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(oid))
+    defer vm.temp_roots.truncate(mark)
+    // No lookup has come across the new object yet, but maybe across one that is a prototype from now on
+    let first: bool = is_obj(proto) && !vm.objects[as_id(proto).to_u64()].is_proto
+    if replace_proto(mut vm, oid, proto)? && first { bump_proto_epoch(mut vm) }
+    if props == VAL_UNDEFINED { return val_obj(oid) }
+    define_all(mut vm, val_obj(oid), props)?
+    val_obj(oid)
+}
+
+/// The slot names of the properties that Object.getOwnPropertyNames lists, in order.
+priv fn own_names(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    if is_proxy_val(vm, v) {
+        let out: Vec<u64> = []
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        let keys: Vec<u64> = proxy_own_keys(mut vm, v)?
+        for k in keys { vm.temp_roots.push(k) }
+        for k in keys {
+            if is_symbol(k) { continue }
+            out.push(val_str(made_key(mut vm, k)?))
+        }
+        return out
+    }
+    let out: Vec<u64> = []
+    let own: Vec<u32> = if own_props(vm, v) != NO_PID { vm.own_keys_of(own_props(vm, v), true)? } else { [] }
+    let ints: u64 = 0u64
+    let arr_n: u64 = if is_arr(v) { vm.arrays[as_id(v).to_u64()].elems.len() } else { 0u64 }
+    while ints < own.len() && key_index(vm.strings[own[ints].to_u64()]) is .Some(idx) {
+        if !(is_arr(v) && idx < arr_n) { out.push(val_str(own[ints])) }
+        ints += 1u64
+    }
+    if is_fn(v) || is_ctor_obj(vm, v) { for k in [vm.wk.length, vm.wk.name, vm.wk.prototype] { if has_own(vm, v, vm.strings[k.to_u64()].clone()) { out.push(val_str(k)) } } }
+    if is_native_fn(v) { for n in native_static_names(as_id(v)) { if !own.contains(vm.intern(n)) && !is_gone(vm, v, n) { out.push(val_str(vm.intern(n))) } } }
+    if is_regex(v) { out.push(val_str(vm.wk.last_index)) }
+    if is_obj(v) && as_id(v) == vm.global_this_oid {
+        // What the language has. What else is there is the host's, and not for scripts to find.
+        for k in vm.globals.keys_view().to_vec() {
+            if !own.contains(k) && !is_internal_name(vm.strings[k.to_u64()]) && !vm.strings[k.to_u64()].starts_with("__") && is_language_global(vm.strings[k.to_u64()]) { out.push(val_str(k)) }
+        }
+    }
+    if is_obj(v) {
+        let owner: str = proto_owner(vm, as_id(v))
+        if !owner.is_empty() {
+            let names: Vec<str> = with_methods(owner, { names => names.to_vec() })
+            for n in with_getters(owner, { names => names.to_vec() }) { names.push(n.clone()) }
+            for n in names { if !n.starts_with(KEY_SYMBOL) && !own.contains(vm.intern(n)) && !is_gone(vm, v, n) { out.push(val_str(vm.intern(n))) } }
+        }
+    }
+    charge_steps(mut vm, 1u64 + out.len() / 8u64)?
+    let n: u64 = if is_arr(v) { vm.arrays[as_id(v).to_u64()].elems.len() }
+        else if is_str(v) { vm.str_u16[as_id(v).to_u64()].to_u64() }
+        else if is_num_ta(v) { ta_len(vm, v) }
+        else { 0u64 }
+    charge_steps(mut vm, n)?
+    for i in 0u64..n {
+        if is_arr(v) && !arr_has_own_elem(vm, as_id(v).to_u64(), i) { continue }
+        out.push(val_str(vm.intern_checked("${i}")?))
+    }
+    if is_arr(v) || is_str(v) { out.push(val_str(vm.wk.length)) }
+    for k in own[ints..own.len()] { if !(is_fn(v) || is_ctor_obj(vm, v)) || (k != vm.wk.length && k != vm.wk.name && k != vm.wk.prototype) { out.push(val_str(k)) } }
+    out
+}
+
+/// Object.getPrototypeOf
+priv fn object_get_proto(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    if is_proxy_val(vm, v) { return proxy_get_proto(mut vm, v)? }
+    let protos: Vec<RuntimeProto> = std.mem.take(mut vm.protos)
+    let r: Result<u64, JsError> = try object_get_proto_with(mut vm, protos.view_of(), v)
+    vm.protos = std.mem.take(mut protos)
+    r?
+}
+
+priv fn object_get_proto_with(mut vm: Vm, protos: [RuntimeProto], v: u64) -> u64 fails { JsError } {
+    let storage: u32 = native_props_link(vm, v)
+    if storage != NO_PID {
+        let p: u32 = vm.objects[storage.to_u64()].proto
+        if p == NO_PID { return VAL_NULL }
+        return if vm.helper_fns.get_cloned("\x01null.prototype") == .Some(val_obj(p)) { VAL_NULL } else { val_obj(p) }
+    }
+    if is_obj(v) && !is_ctor_obj(vm, v) {
+        let proto: u32 = vm.objects[as_id(v).to_u64()].proto
+        let kind: u8 = vm.objects[as_id(v).to_u64()].kind
+        if proto != NO_PID { return if vm.helper_fns.get_cloned("\x01null.prototype") == .Some(val_obj(proto)) { VAL_NULL } else { val_obj(proto) } }
+        let root: u64 = proto_of_ctor(mut vm, vm.object_ctor_val)?
+        if kind == OBJ_NULL_PROTO || kind == OBJ_MODULE_NS || v == root { return VAL_NULL }
+        return if kind == OBJ_DATE { proto_of_ctor(mut vm, vm.date_ctor_val)? } else { root }
+    }
+    if is_fn(v) && !is_native_fn(v) {
+        if parent_fn(vm, v) is .Some(p) { return p }
+        return proto_of_fns(mut vm, ctor_of_fn(vm, protos, v))?
+    }
+    if v == vm.fn_objs.fn_proto {
+        let proto: u32 = vm.objects[as_id(v).to_u64()].proto
+        if proto != NO_PID { return if vm.helper_fns.get_cloned("\x01null.prototype") == .Some(val_obj(proto)) { VAL_NULL } else { val_obj(proto) } }
+        return proto_of_ctor(mut vm, vm.object_ctor_val)?
+    }
+    if is_native_fn(v) {
+        let nid: u32 = as_id(v)
+        if ctor_elem(nid).is_some() { return val_native(NAT_CTOR_TYPED_ARRAY) }
+        if nid > NAT_CTOR_FUNCTION && nid <= NAT_CTOR_ASYNC_GEN_FUNCTION { return val_native(NAT_CTOR_FUNCTION) }
+        // The other errors inherit from `Error`
+        if err_index_of_ctor(nid) is .Some(i) && i != ERR_ERROR { return val_native(NAT_CTOR_ERROR) }
+    }
+    proto_of_ctor(mut vm, if is_fn(v) || is_ctor_obj(vm, v) { VAL_UNDEFINED } else { ctor_of(vm, v) })?
+}
+
+/// The function that closure `f` inherits static members from, if it is not the prototype of all functions.
+priv fn parent_fn(vm: Vm, f: u64) -> Option<u64> {
+    if !is_fn(f) || is_native_fn(f) { return .None }
+    hidden_prop(vm, f, KEY_PARENT)
+}
+
+/// Let closure `f` inherit from function `parent`, or for undefined from the prototype of all functions. The parent's
+/// property object is the prototype of that of `f`, which also names and keeps alive the parent itself.
+priv fn set_parent_fn(mut vm: Vm, f: u64, parent: u64) fails { JsError } {
+    let props: u32 = make_props(mut vm, f)?
+    link_proto(mut vm, props, if parent == VAL_UNDEFINED || parent == VAL_NULL { NO_PID } else { make_props(mut vm, parent)? })?
+    let key: u32 = vm.intern_checked(KEY_PARENT)?
+    if parent == VAL_UNDEFINED { drop_slots(mut vm, props, [key])? } else { vm.obj_set_by_id_checked(props, key, parent)? }
+}
+
+/// What function `f` inherits under `key` from a native function, whose own members are not in slots.
+priv fn inherited_static(vm: Vm, f: u64, key: u32) -> PropHit {
+    let name: str = vm.strings[key.to_u64()]
+    if is_native_fn(f) {
+        // `Uint8Array` and the others inherit from the constructor they share
+        if ctor_elem(as_id(f)).is_none() { return NO_PROP }
+        let shared: u64 = val_native(NAT_CTOR_TYPED_ARRAY)
+        let given: PropHit = side_prop(vm, shared, key)
+        if given.kind != PROP_NONE || is_gone(vm, shared, name) { return given }
+        if key == vm.wk.sym_species { return PropHit { kind: PROP_ACCESSOR, val: val_native(NAT_SPECIES_SELF), ..NO_PROP } }
+        return data_hit(lib_method(LIB_TYPED_STATIC, name))
+    }
+    // Only the first function of the chain can be a native one
+    let (last, cur) = (NO_PID, own_props(vm, f))
+    for _ in 0u64..MAX_PROTO_DEPTH {
+        if cur == NO_PID || vm.objects[cur.to_u64()].proto == NO_PID { break }
+        last = cur
+        cur = vm.objects[cur.to_u64()].proto
+    }
+    if last == NO_PID { return NO_PROP }
+    let from: u64 = vm.obj_get_by_id(last, vm.str_intern.get_cloned(KEY_PARENT) ?? NO_PID)
+    if !is_native_fn(from) || is_gone(vm, from, name) { return NO_PROP }
+    let own: u64 = native_static(vm, as_id(from), name)
+    if own != VAL_UNDEFINED { data_hit(own) } else { inherited_static(vm, from, key) }
+}
+
+priv fn data_hit(val: u64) -> PropHit { if val == VAL_UNDEFINED { NO_PROP } else { PropHit { kind: PROP_DATA, val, ..NO_PROP } } }
+
+/// Object.setPrototypeOf for an object or null `proto`. Primitives stay as they are.
+priv fn change_proto(mut vm: Vm, v: u64, proto: u64) fails { JsError } {
+    if is_proxy_val(vm, v) {
+        if !proxy_set_proto(mut vm, v, proto)? {
+            fail vm_throw_type_err(mut vm, "'setPrototypeOf' on proxy: trap returned falsish")
+        }
+        return
+    }
+    if is_obj(v) { return set_proto(mut vm, as_id(v), proto)? }
+    if !is_object_value(v) || object_get_proto(mut vm, v)? == proto { return }
+    if is_ta(v) || is_arr(v) {
+        if !is_extensible(vm, v) { fail vm_throw_type_err(mut vm, "#<Object> is not extensible") }
+        let oid: u32 = make_props(mut vm, v)?
+        if proto == VAL_NULL {
+            link_proto(mut vm, oid, NO_PID)?
+            vm.objects[oid.to_u64()].kind = OBJ_NULL_PROTO
+            return
+        }
+        if !is_obj(proto) { fail odd_prototype(mut vm) }
+        let def_proto: u64 = proto_of_ctor(mut vm, ctor_of(vm, v))?
+        let next: u32 = if proto == def_proto { NO_PID } else { as_id(proto) }
+        link_proto(mut vm, oid, next)?
+        vm.objects[oid.to_u64()].kind = OBJ_PLAIN
+        return
+    }
+    let usual: bool = is_fn(v) && proto == proto_of_fns(mut vm, ctor_of_fn(vm, vm.protos.view_of(), v))?
+    if !is_fn(v) || is_native_fn(v) || !(usual || proto == VAL_NULL || is_callable(vm, proto) || is_obj(proto)) { fail vm_throw_type_err(mut vm, "Changing the prototype of this value to this one is not supported") }
+    // `super` in the class would still mean the old one
+    if is_class(vm, v) && parent_fn(vm, v).is_some() { fail vm_throw_type_err(mut vm, "Changing the parent of a class that extends another is not supported") }
+    set_parent_fn(mut vm, v, if usual { VAL_UNDEFINED } else { proto })?
+}
+
+/// Object statics; `a0` is known not to be null or undefined.
+priv fn call_object_static(mut vm: Vm, nid: u32, a0: u64, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let a1: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+    match nid {
+        NAT_OBJ_KEYS | NAT_OBJ_VALUES | NAT_OBJ_ENTRIES => object_list(mut vm, a0, nid)?,
+        NAT_OBJ_ASSIGN => {
+            let to: u64 = to_object(mut vm, a0)?
+            let mark: u64 = vm.temp_roots.len()
+            defer vm.temp_roots.truncate(mark)
+            vm.temp_roots.push(to)
+            for i in 1u64..argc { vm.copy_own_props(to, vm.regs[arg_base + i], false)? }
+            to
+        },
+        NAT_OBJ_HAS_OWN => {
+            val_bool(has_own_prop(mut vm, a0, a1)?)
+        },
+        NAT_OBJ_GET_OWN_PROP_NAMES => {
+            let names: Vec<u64> = own_names(mut vm, a0)?
+            vm.new_array_of(key_values(mut vm, names)?)?
+        },
+        NAT_OBJ_GET_PROTO => object_get_proto(mut vm, a0)?,
+        NAT_OBJ_SET_PROTO => {
+            if a1 != VAL_NULL && !is_object_value(a1) { fail vm_throw_type_err(mut vm, "Object prototype may only be an Object or null: ${vm.brief(a1)}") }
+            change_proto(mut vm, a0, a1)?
+            a0
+        },
+        // NAT_OBJ_REST: `{ a, b, ...rest } = src`, with the keys taken so far as second argument
+        _ => {
+            vm.charge_mem(64u64)?
+            let out: u64 = val_obj(vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64))
+            let mark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(out)
+            defer vm.temp_roots.truncate(mark)
+            let taken: Set<str> = Set.new()
+            if is_arr(a1) {
+                let elems: Vec<u64> = vm.arrays[as_id(a1).to_u64()].elems.clone()
+                charge_steps(mut vm, elems.len())?
+                for e in elems { let _ = taken.insert(slot_text(mut vm, e)?) }
+            }
+            let keys: Vec<u64> = copied_keys(mut vm, a0)?
+            for k in keys { vm.temp_roots.push(k) }
+            let held: u64 = vm.temp_roots.len()
+            let walk: PropWalk = walk_of(a0)
+            for k in keys {
+                if taken.contains(vm.strings[as_id(k).to_u64()]) { continue }
+                let .Some(v) = walk_value(mut vm, mut walk, k)? else { continue }
+                vm.temp_roots.push(v)
+                define_prop(mut vm, out, as_id(k), v)?
+                vm.temp_roots.truncate(held)
+            }
+            out
+        },
+    }
+}
+
+/// `new Error(message, { cause })` for each built-in error type.
+priv fn construct_error(mut vm: Vm, ei: u64, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    // `AggregateError(errors, message, options)`
+    let at: u64 = if ei == ERR_AGGREGATE { 1u64 } else { 0u64 }
+    let class: u64 = vm.error_class
+    vm.error_class = VAL_UNDEFINED
+    let has_msg: bool = arg_or_undef(vm, arg_base, argc, at) != VAL_UNDEFINED
+    let mv: u64 = arg_or_undef(vm, arg_base, argc, at)
+    let ms: u64 = if has_msg && is_str(mv) { mv } else {
+        let text: str = if has_msg { str_arg(mut vm, arg_base, argc, at)? } else { "" }
+        charge_steps(mut vm, text.len() / 16u64)?
+        val_str(vm.alloc_dyn_str(move text)?)
+    }
+    let no_msg: bool = vm.strings[as_id(ms).to_u64()].is_empty()
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(ms)
+    let opts: u64 = arg_or_undef(vm, arg_base, argc, at + 1u64)
+    let cause: Option<u64> = if is_obj(opts) && has_own(vm, opts, "cause") { .Some(vm.get_prop(opts, vm.intern("cause"))?) } else { .None }
+    let err_v: u64 = if at == 0u64 {
+        error_with(mut vm, ei, ms, no_msg, cause, .None)?
+    } else {
+        if cause is .Some(c) { vm.temp_roots.push(c) }
+        let list: Vec<u64> = vm_collect_iterable(mut vm, arg_or_undef(vm, arg_base, argc, 0u64))?
+        error_with(mut vm, ei, ms, no_msg, cause, .Some(vm.new_array_of(list)?))?
+    }
+    if !vm.frames.is_empty() {
+        attach_lazy_stack(mut vm, err_v, class)?
+    }
+    err_v
+}

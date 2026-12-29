@@ -1,0 +1,203 @@
+namespace bloodjs
+
+// The native functions that scripts reach by name: what installs them, and what their `name` and `length` are.
+
+/// Id, the global object that has it ("" for a global function), name and `length`. One owner after the other.
+priv const NATIVES: [(u32, str, str, i32); 152] = [
+    (NAT_CTOR_F32, "", "Float32Array", 3i32), (NAT_CTOR_F64, "", "Float64Array", 3i32), (NAT_CTOR_I32, "", "Int32Array", 3i32),
+    (NAT_CTOR_U32, "", "Uint32Array", 3i32), (NAT_CTOR_U16, "", "Uint16Array", 3i32), (NAT_CTOR_I16, "", "Int16Array", 3i32),
+    (NAT_CTOR_U8, "", "Uint8Array", 3i32), (NAT_CTOR_I8, "", "Int8Array", 3i32), (NAT_CTOR_U8C, "", "Uint8ClampedArray", 3i32),
+    (NAT_CTOR_BIG_I64, "", "BigInt64Array", 3i32), (NAT_CTOR_BIG_U64, "", "BigUint64Array", 3i32),
+    (NAT_CTOR_MAP, "", "Map", 0i32), (NAT_CTOR_SET, "", "Set", 0i32), (NAT_CTOR_WEAK_MAP, "", "WeakMap", 0i32),
+    (NAT_CTOR_WEAK_SET, "", "WeakSet", 0i32), (NAT_CTOR_ARRAY_BUFFER, "", "ArrayBuffer", 1i32), (NAT_CTOR_SHARED_ARRAY_BUFFER, "", "SharedArrayBuffer", 1i32), (NAT_CTOR_DATA_VIEW, "", "DataView", 1i32),
+    (NAT_CTOR_REGEX, "", "RegExp", 2i32), (NAT_CTOR_ERROR, "", "Error", 1i32), (NAT_CTOR_TYPE_ERROR, "", "TypeError", 1i32),
+    (NAT_CTOR_RANGE_ERROR, "", "RangeError", 1i32), (NAT_CTOR_SYNTAX_ERROR, "", "SyntaxError", 1i32),
+    (NAT_CTOR_REF_ERROR, "", "ReferenceError", 1i32), (NAT_CTOR_URI_ERROR, "", "URIError", 1i32), (NAT_CTOR_EVAL_ERROR, "", "EvalError", 1i32),
+    (NAT_CTOR_AGGREGATE_ERROR, "", "AggregateError", 2i32), (NAT_CTOR_STRING, "", "String", 1i32), (NAT_CTOR_NUMBER, "", "Number", 1i32),
+    (NAT_CTOR_BOOLEAN, "", "Boolean", 1i32), (NAT_CTOR_BIGINT, "", "BigInt", 1i32), (NAT_CTOR_SYMBOL, "", "Symbol", 0i32), (NAT_CTOR_FUNCTION, "", "Function", 1i32),
+    (NAT_CTOR_ITERATOR, "", "Iterator", 0i32), (NAT_CTOR_PROXY, "", "Proxy", 2i32), (NAT_CTOR_WEAK_REF, "", "WeakRef", 1i32), (NAT_CTOR_FIN_REG, "", "FinalizationRegistry", 1i32), (NAT_PARSE_INT, "", "parseInt", 2i32),
+    (NAT_PARSE_FLOAT, "", "parseFloat", 1i32), (NAT_IS_NAN, "", "isNaN", 1i32), (NAT_IS_FINITE, "", "isFinite", 1i32),
+    (NAT_ENCODE_URI_COMP, "", "encodeURIComponent", 1i32), (NAT_DECODE_URI_COMP, "", "decodeURIComponent", 1i32),
+    (NAT_OBJ_REST, "", "__objRest", 2i32), (NAT_QUEUE_MICROTASK, "", "queueMicrotask", 1i32), (NAT_ENCODE_URI, "", "encodeURI", 1i32),
+    (NAT_DECODE_URI, "", "decodeURI", 1i32), (NAT_ESCAPE, "", "escape", 1i32), (NAT_UNESCAPE, "", "unescape", 1i32),
+    (NAT_ATOB, "", "atob", 1i32), (NAT_BTOA, "", "btoa", 1i32), (NAT_STRUCTURED_CLONE, "", "structuredClone", 1i32), (NAT_TEMPLATE, "", TEMPLATE_NATIVE, 2i32),
+    (NAT_OBJ_KEYS, "Object", "keys", 1i32), (NAT_OBJ_VALUES, "Object", "values", 1i32), (NAT_OBJ_ENTRIES, "Object", "entries", 1i32),
+    (NAT_OBJ_FROM_ENTRIES, "Object", "fromEntries", 1i32), (NAT_OBJ_ASSIGN, "Object", "assign", 2i32), (NAT_OBJ_HAS_OWN, "Object", "hasOwn", 2i32),
+    (NAT_OBJ_DEFINE_PROP, "Object", "defineProperty", 3i32), (NAT_OBJ_IS, "Object", "is", 2i32), (NAT_OBJ_CREATE, "Object", "create", 2i32),
+    (NAT_OBJ_FREEZE, "Object", "freeze", 1i32), (NAT_OBJ_IS_FROZEN, "Object", "isFrozen", 1i32),
+    (NAT_OBJ_GET_PROTO, "Object", "getPrototypeOf", 1i32), (NAT_OBJ_SET_PROTO, "Object", "setPrototypeOf", 2i32),
+    (NAT_OBJ_GET_OWN_PROP_NAMES, "Object", "getOwnPropertyNames", 1i32), (NAT_OBJ_GET_OWN_SYMBOLS, "Object", "getOwnPropertySymbols", 1i32),
+    (NAT_OBJ_DEFINE_PROPS, "Object", "defineProperties", 2i32),
+    (NAT_OBJ_GET_DESC, "Object", "getOwnPropertyDescriptor", 2i32), (NAT_OBJ_GET_DESCS, "Object", "getOwnPropertyDescriptors", 1i32),
+    (NAT_OBJ_PREVENT_EXT, "Object", "preventExtensions", 1i32), (NAT_OBJ_IS_EXTENSIBLE, "Object", "isExtensible", 1i32),
+    (NAT_OBJ_SEAL, "Object", "seal", 1i32), (NAT_OBJ_IS_SEALED, "Object", "isSealed", 1i32), (NAT_OBJ_GROUP_BY, "Object", "groupBy", 2i32),
+    (NAT_REFLECT_GET, "Reflect", "get", 2i32), (NAT_REFLECT_SET, "Reflect", "set", 3i32), (NAT_REFLECT_HAS, "Reflect", "has", 2i32),
+    (NAT_REFLECT_OWN_KEYS, "Reflect", "ownKeys", 1i32), (NAT_REFLECT_APPLY, "Reflect", "apply", 3i32),
+    (NAT_REFLECT_CONSTRUCT, "Reflect", "construct", 2i32), (NAT_REFLECT_DEFINE_PROP, "Reflect", "defineProperty", 3i32),
+    (NAT_REFLECT_DELETE, "Reflect", "deleteProperty", 2i32), (NAT_REFLECT_GET_DESC, "Reflect", "getOwnPropertyDescriptor", 2i32),
+    (NAT_REFLECT_GET_PROTO, "Reflect", "getPrototypeOf", 1i32), (NAT_REFLECT_SET_PROTO, "Reflect", "setPrototypeOf", 2i32),
+    (NAT_REFLECT_IS_EXTENSIBLE, "Reflect", "isExtensible", 1i32), (NAT_REFLECT_PREVENT_EXT, "Reflect", "preventExtensions", 1i32),
+    (NAT_ARRAY_FROM, "Array", "from", 1i32), (NAT_ARRAY_IS_ARRAY, "Array", "isArray", 1i32), (NAT_ARRAY_OF, "Array", "of", 0i32),
+    (NAT_PROMISE_RESOLVE, "Promise", "resolve", 1i32), (NAT_PROMISE_REJECT, "Promise", "reject", 1i32), (NAT_PROMISE_ALL, "Promise", "all", 1i32),
+    (NAT_PROMISE_ALL_SETTLED, "Promise", "allSettled", 1i32), (NAT_PROMISE_RACE, "Promise", "race", 1i32), (NAT_PROMISE_ANY, "Promise", "any", 1i32),
+    (NAT_PROMISE_WITH_RESOLVERS, "Promise", "withResolvers", 0i32),
+    (NAT_DATE_NOW, "Date", "now", 0i32), (NAT_DATE_PARSE, "Date", "parse", 1i32), (NAT_DATE_UTC, "Date", "UTC", 7i32),
+    (NAT_AT_LOAD, "Atomics", "load", 2i32), (NAT_AT_STORE, "Atomics", "store", 3i32), (NAT_AT_ADD, "Atomics", "add", 3i32),
+    (NAT_AT_SUB, "Atomics", "sub", 3i32), (NAT_AT_AND, "Atomics", "and", 3i32), (NAT_AT_OR, "Atomics", "or", 3i32),
+    (NAT_AT_XOR, "Atomics", "xor", 3i32), (NAT_AT_EXCHANGE, "Atomics", "exchange", 3i32),
+    (NAT_AT_COMPARE, "Atomics", "compareExchange", 4i32), (NAT_AT_LOCK_FREE, "Atomics", "isLockFree", 1i32),
+    (NAT_AT_WAIT, "Atomics", "wait", 4i32), (NAT_AT_WAIT_ASYNC, "Atomics", "waitAsync", 4i32), (NAT_AT_NOTIFY, "Atomics", "notify", 3i32),
+    (NAT_JSON_STRINGIFY, "JSON", "stringify", 3i32), (NAT_JSON_PARSE, "JSON", "parse", 2i32),
+    (NAT_MATH_SIN, "Math", "sin", 1i32), (NAT_MATH_COS, "Math", "cos", 1i32), (NAT_MATH_TAN, "Math", "tan", 1i32),
+    (NAT_MATH_SQRT, "Math", "sqrt", 1i32), (NAT_MATH_ABS, "Math", "abs", 1i32), (NAT_MATH_FLOOR, "Math", "floor", 1i32),
+    (NAT_MATH_CEIL, "Math", "ceil", 1i32), (NAT_MATH_ROUND_ES, "Math", "round", 1i32), (NAT_MATH_SIGN_ES, "Math", "sign", 1i32),
+    (NAT_MATH_HYPOT_ES, "Math", "hypot", 2i32), (NAT_MATH_ATAN2_ES, "Math", "atan2", 2i32), (NAT_MATH_MIN_ES, "Math", "min", 2i32),
+    (NAT_MATH_MAX_ES, "Math", "max", 2i32), (NAT_MATH_POW_ES, "Math", "pow", 2i32), (NAT_MATH_EXP, "Math", "exp", 1i32),
+    (NAT_MATH_LOG, "Math", "log", 1i32), (NAT_MATH_RANDOM, "Math", "random", 0i32), (NAT_MATH_IMUL, "Math", "imul", 2i32),
+    (NAT_MATH_CLZ32, "Math", "clz32", 1i32), (NAT_MATH_FROUND, "Math", "fround", 1i32), (NAT_MATH_TRUNC, "Math", "trunc", 1i32),
+    (NAT_MATH_CBRT, "Math", "cbrt", 1i32), (NAT_MATH_LOG2, "Math", "log2", 1i32), (NAT_MATH_LOG10, "Math", "log10", 1i32),
+    (NAT_MATH_EXPM1, "Math", "expm1", 1i32), (NAT_MATH_LOG1P, "Math", "log1p", 1i32), (NAT_MATH_SINH, "Math", "sinh", 1i32),
+    (NAT_MATH_COSH, "Math", "cosh", 1i32), (NAT_MATH_TANH, "Math", "tanh", 1i32), (NAT_MATH_ASINH, "Math", "asinh", 1i32),
+    (NAT_MATH_ACOSH, "Math", "acosh", 1i32), (NAT_MATH_ATANH, "Math", "atanh", 1i32), (NAT_MATH_ASIN, "Math", "asin", 1i32),
+    (NAT_MATH_ACOS, "Math", "acos", 1i32), (NAT_MATH_ATAN, "Math", "atan", 1i32),
+]
+
+/// The same for the functions of constructors that are native functions themselves, by the constructor's id.
+priv const NATIVE_STATICS: [(u32, u32, str, i32); 18] = [
+    (NAT_STRING_FROM_CHAR_CODE, NAT_CTOR_STRING, "fromCharCode", 1i32), (NAT_STRING_FROM_CODE_POINT, NAT_CTOR_STRING, "fromCodePoint", 1i32),
+    (NAT_STRING_RAW, NAT_CTOR_STRING, "raw", 1i32),
+    (NAT_NUM_IS_NAN, NAT_CTOR_NUMBER, "isNaN", 1i32), (NAT_NUM_IS_FINITE, NAT_CTOR_NUMBER, "isFinite", 1i32),
+    (NAT_NUM_IS_INTEGER, NAT_CTOR_NUMBER, "isInteger", 1i32), (NAT_NUM_IS_SAFE_INTEGER, NAT_CTOR_NUMBER, "isSafeInteger", 1i32),
+    (NAT_BIG_AS_UINT_N, NAT_CTOR_BIGINT, "asUintN", 2i32), (NAT_BIG_AS_INT_N, NAT_CTOR_BIGINT, "asIntN", 2i32),
+    (NAT_ARRBUF_IS_VIEW, NAT_CTOR_ARRAY_BUFFER, "isView", 1i32), (NAT_SYMBOL_FOR, NAT_CTOR_SYMBOL, "for", 1i32),
+    (NAT_SYMBOL_KEY_FOR, NAT_CTOR_SYMBOL, "keyFor", 1i32), (NAT_ITER_FROM, NAT_CTOR_ITERATOR, "from", 1i32),
+    (NAT_MAP_GROUP_BY, NAT_CTOR_MAP, "groupBy", 2i32), (NAT_TA_OF, NAT_CTOR_TYPED_ARRAY, "of", 0i32), (NAT_TA_FROM, NAT_CTOR_TYPED_ARRAY, "from", 1i32),
+    (NAT_PROXY_REVOCABLE, NAT_CTOR_PROXY, "revocable", 2i32),
+    (NAT_ERROR_CAPTURE_STACK_TRACE, NAT_CTOR_ERROR, "captureStackTrace", 2i32),
+]
+
+priv const MATH_CONSTS: [(str, f64); 8] = [
+    ("E", std.f64.E), ("LN10", 2.302585092994046), ("LN2", 0.6931471805599453), ("LOG10E", 0.4342944819032518), ("LOG2E", 1.4426950408889634),
+    ("PI", std.f64.PI), ("SQRT1_2", 0.7071067811865476), ("SQRT2", 1.4142135623730951),
+]
+priv const NUMBER_CONSTS: [(str, f64); 8] = [
+    ("MAX_VALUE", 1.7976931348623157e308), ("MIN_VALUE", 5e-324), ("NaN", std.f64.NAN), ("NEGATIVE_INFINITY", std.f64.NEG_INFINITY),
+    ("POSITIVE_INFINITY", std.f64.INFINITY), ("MAX_SAFE_INTEGER", 9007199254740991.0), ("MIN_SAFE_INTEGER", -9007199254740991.0), ("EPSILON", 2.220446049250313e-16),
+]
+
+/// Global names that are not in NATIVES, and those there that are no part of the language. As in Node, the
+/// first are not enumerable and the second are.
+priv const OTHER_GLOBALS: [str; 5] = ["Infinity", "NaN", "undefined", "globalThis", "console"]
+priv const HOST_GLOBALS: [str; 4] = ["queueMicrotask", "structuredClone", "atob", "btoa"]
+
+/// Is the global `name` a part of the language, and so not enumerable?
+priv fn is_language_global(name: str) -> bool {
+    if in_names(OTHER_GLOBALS, name) { return true }
+    for n in NATIVES { if (if n.1.is_empty() { n.2 } else { n.1 }) == name { return !in_names(HOST_GLOBALS, name) } }
+    false
+}
+
+/// Make the native functions and the objects that hold them.
+priv fn install_natives(mut vm: Vm) {
+    let owner: str = ""
+    let oid: u32 = NO_PID
+    let keys: Vec<u32> = []
+    let slots: Vec<u64> = []
+    // One pass: an index into the table would copy all of it
+    for n in NATIVES {
+        if n.1 != owner {
+            if oid != NO_PID { finish_owner(mut vm, oid, owner, std.mem.take(mut keys), std.mem.take(mut slots)) }
+            owner = n.1.clone()
+            oid = vm.alloc_obj()
+            vm.set_global(n.1, val_obj(oid))
+        }
+        if oid == NO_PID { vm.set_global(n.2, val_native(n.0)) } else { push_prop(mut vm, mut keys, mut slots, n.2, val_native(n.0)) }
+    }
+    finish_owner(mut vm, oid, owner, move keys, move slots)
+    vm.object_ctor_val = global_of(mut vm, "Object")
+    vm.array_ctor_val = global_of(mut vm, "Array")
+    vm.promise_ctor_val = global_of(mut vm, "Promise")
+    vm.date_ctor_val = global_of(mut vm, "Date")
+    vm.math_obj_val = global_of(mut vm, "Math")
+}
+
+/// Fill the global object `oid`, called `owner`, with its native functions and what else it has.
+priv fn finish_owner(mut vm: Vm, oid: u32, owner: str, move keys: Vec<u32>, move slots: Vec<u64>) {
+    if owner == "Math" {
+        for c in MATH_CONSTS {
+            push_prop(mut vm, mut keys, mut slots, c.0, val_f64(c.1))
+            push_lock(mut vm, mut keys, mut slots, c.0)
+        }
+        // Calls of these compile to instructions, so a script cannot replace them, nor `Math` itself
+        for n in NATIVES { if n.1 == "Math" && (math_unary_op(n.2).is_some() || math_binary_op(n.2).is_some()) { push_lock(mut vm, mut keys, mut slots, n.2) } }
+    }
+    if owner == "Math" || owner == "Reflect" || owner == "JSON" || owner == "Atomics" {
+        keys.push(vm.wk.sym_to_string_tag)
+        slots.push(val_str(vm.intern(owner)))
+        push_prop(mut vm, mut keys, mut slots, "${ATTR_READONLY}${KEY_TAG}", VAL_TRUE)
+    }
+    keys.push(vm.wk.hidden_end)
+    slots.push(VAL_TRUE)
+    fill_object(mut vm, oid, move keys, move slots)
+}
+
+priv fn push_prop(mut vm: Vm, mut keys: Vec<u32>, mut slots: Vec<u64>, name: str, v: u64) {
+    keys.push(vm.intern(name))
+    slots.push(v)
+}
+
+/// The slots that make property `name` read-only for good.
+priv fn push_lock(mut vm: Vm, mut keys: Vec<u32>, mut slots: Vec<u64>, name: str) {
+    push_prop(mut vm, mut keys, mut slots, "${ATTR_READONLY}${name}", VAL_TRUE)
+    push_prop(mut vm, mut keys, mut slots, "${ATTR_FIXED}${name}", VAL_TRUE)
+}
+
+priv fn global_of(mut vm: Vm, name: str) -> u64 { vm.globals.get_cloned(vm.intern(name)) ?? VAL_UNDEFINED }
+
+/// Name and `length` of native function `nid`.
+priv fn native_entry(nid: u32) -> Option<(str, i32)> {
+    for n in NATIVES { if n.0 == nid { return .Some((n.2.clone(), n.3)) } }
+    for n in NATIVE_STATICS { if n.0 == nid { return .Some((n.2.clone(), n.3)) } }
+    for n in LIB_METHODS { if n.0 == nid { return .Some((n.2.clone(), n.3)) } }
+    for n in HIDDEN_NATIVES { if n.0 == nid { return .Some((n.1.clone(), n.2)) } }
+    .None
+}
+
+/// What the engine itself answers for property `name` of native constructor `nid`; undefined if nothing.
+priv const REGEXP_STATICS: [str; 19] = [
+    "$$_", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9",
+    "input", "lastMatch", "lastParen", "leftContext", "rightContext",
+    "$&", "$+", "$`", "$'",
+]
+
+priv fn native_static(vm: Vm, nid: u32, name: str) -> u64 {
+    for n in NATIVE_STATICS { if n.1 == nid && n.2 == name { return val_native(n.0) } }
+    if nid == NAT_CTOR_NUMBER {
+        if name == "parseInt" { return val_native(NAT_PARSE_INT) }
+        if name == "parseFloat" { return val_native(NAT_PARSE_FLOAT) }
+        for c in NUMBER_CONSTS { if c.0 == name { return val_f64(c.1) } }
+    }
+    if nid == NAT_CTOR_ERROR && name == "stackTraceLimit" { return val_int(10i32) }
+    if nid == NAT_CTOR_REGEX && in_names(REGEXP_STATICS, name) {
+        if vm.str_intern.get_cloned("") is .Some(eid) { return val_str(eid) }
+    }
+    if nid == NAT_CTOR_SYMBOL && in_names(WELL_KNOWN_SYMBOLS, name) { return val_symbol(vm.str_intern.get_cloned("${SYM_WELL_KNOWN}${name}") ?? NO_PID) }
+    if name == "BYTES_PER_ELEMENT" && ctor_elem(nid) is .Some(kind) { return val_int(ta_elem_bytes(kind).to_i32()) }
+    VAL_UNDEFINED
+}
+
+/// Names of the properties that `native_static` answers.
+priv fn native_static_names(nid: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if nid == NAT_CTOR_NUMBER {
+        out.push("parseInt")
+        out.push("parseFloat")
+        for c in NUMBER_CONSTS { out.push(c.0.clone()) }
+    }
+    for n in NATIVE_STATICS { if n.1 == nid { out.push(n.2.clone()) } }
+    if nid == NAT_CTOR_ERROR { out.push("stackTraceLimit") }
+    if nid == NAT_CTOR_REGEX { for n in REGEXP_STATICS { out.push(n.clone()) } }
+    if nid == NAT_CTOR_SYMBOL { for n in WELL_KNOWN_SYMBOLS { out.push(n.clone()) } }
+    if ctor_elem(nid).is_some() { out.push("BYTES_PER_ELEMENT") }
+    out
+}

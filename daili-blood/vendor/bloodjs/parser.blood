@@ -1,0 +1,3515 @@
+namespace bloodjs
+
+/// Native stack of a statement up to what it consists of (see `Parser.enter`).
+priv const STMT_STACK: u64 = 1_950u64
+pub const MAX_AST_NODES: u64 = 4_000_000u64
+/// Start of the names the parser makes up; no JavaScript identifier can begin like this.
+pub const TMP_PREFIX: str = "\x01d"
+/// Variable of the module with the strings arrays of its tagged templates, each made at its first use.
+priv const TEMPLATES_VAR: str = "\x01templates"
+/// Hidden binding name for anonymous `export default` in ES modules.
+pub const VAR_ESM_DEFAULT: str = "\x01esm_default"
+/// Hidden binding holding the ES module index (`val_int(mid)`) for `import.meta` and `import()`.
+pub const VAR_ESM_MID: str = "\x01esm_mid"
+/// Hidden parameter holding the ES module environment cell array.
+pub const VAR_ESM_ENV: str = "\x01esm_env"
+/// Hidden rest parameter name for default derived class constructors (skips Array.prototype[Symbol.iterator]).
+pub const VAR_DEFAULT_SARGS: str = "\x01sargs"
+
+priv struct ObjPatProp {
+    key: str
+    comp_key: u32 // NO_NODE for static key; expr id for `[expr]: pat`
+    pat: u32
+}
+
+priv enum Pat {
+    Ident { name: str }
+    Array { elems: Vec<u32>, rest: u32 }        // NO_NODE elem = hole; rest = pat id or NO_NODE
+    Obj { props: Vec<ObjPatProp>, rest: u32 }   // rest = pat id or NO_NODE
+    Default { inner: u32, def_expr: u32 }
+    Target { expr: u32 }                        // `obj.x` / `arr[i]` in an assignment pattern
+}
+
+/// The `#names` of one class body. `id` keeps them apart from the same names in other classes.
+priv struct PrivateScope {
+    id: str
+    names: Vec<PrivateName>
+    places: Vec<(str, u64)>   // the index in `names` for each name, sorted by name (see `place_of`)
+}
+
+priv struct PrivateName {
+    name: str
+    is_static: bool
+    is_accessor: bool
+    is_method: bool
+}
+
+priv struct Parser {
+    src: str
+    tokens: Vec<Token>
+    strings: Vec<str>
+    pos: u64
+    stack_used: u64    // see MAX_SOURCE_STACK
+    limits: CompileLimits
+    tmp_id: u32
+    pats: Vec<Pat>
+    simple_params: bool // the last parameter list parsed had only plain names
+    private_scopes: Vec<PrivateScope>   // classes around the current position, innermost last
+    default_name: str  // declaration named by `export default function f() {}`, still to be exported
+    literal_tmps: Vec<str> // temporaries that hold the array literal on the right of a destructuring assignment
+    pat_assign: bool // parsing an assignment pattern, where targets may be member expressions
+    in_async: bool   // inside an async function or top-level async script (where `await` is a keyword)
+    no_await: bool   // in async parameters or a static block
+    allow_target: bool = false  // inherited by arrows, set by ordinary functions and class initializers
+    no_return: bool  // in a static block
+    is_es_module: bool = false
+    allow_dynamic_import: bool = false
+    strict_mode: bool = false
+    natives_syntax: bool = false
+    no_export: bool = false      // a classic script of a Node host
+    ast: Ast
+}
+
+/// What a host lets its scripts do beyond the strict language.
+@derive(Copy, Eq)
+pub struct ScriptMode {
+    pub sloppy: bool     // code without "use strict" is sloppy
+    pub natives: bool    // `%Name(...)` is allowed
+    pub track: bool      // keep the source and the positions of expressions, for stack traces and `toString`
+}
+pub const STRICT_SCRIPT: ScriptMode = ScriptMode { sloppy: false, natives: false, track: false }
+
+/// The error for token `t` where it cannot be, in V8's words.
+@cold
+priv fn Parser.unexpected(p: Parser, t: Token) -> JsError {
+    let text: str = if t.kind == .Eof { "" } else { p.tok_str(t) }
+    let msg: str = match t.kind {
+        .Eof => "Unexpected end of input",
+        .Ident => if is_reserved_word(text, false) { "Unexpected token '${text}'" } else if is_reserved_word(text, p.strict_mode) { "Unexpected strict mode reserved word" } else { "Unexpected identifier '${text}'" },
+        .Num | .Int | .BigInt => "Unexpected number",
+        .Str => "Unexpected string",
+        .TplNoSub | .TplHead => "Unexpected template string",
+        _ => "Unexpected token '${text}'",
+    }
+    js_syntax_err(t.line.to_u64(), t.col.to_u64(), msg)
+}
+
+/// Expression `id`, which an error in it reports at byte `at` of the source.
+priv fn Parser.placed(mut p: Parser, id: u32, at: u32) -> u32 {
+    if !p.ast.src.is_empty() { note_place(mut p.ast.expr_pos, id, at) }
+    id
+}
+
+/// The text from byte `start` up to the last token read.
+priv fn Parser.span_from(p: Parser, start: u32) -> u64 {
+    let last: Token = p.last_token()
+    (start.to_u64() << 32) | (last.start + last.len).to_u64()
+}
+
+priv fn Parser.last_token(p: Parser) -> Token { p.tokens[if p.pos > 0u64 { p.pos - 1u64 } else { 0u64 }] }
+
+/// The function with body `body` is written from byte `start` up to here.
+priv fn Parser.spanned(mut p: Parser, body: u32, start: u32) { if !p.ast.src.is_empty() { p.ast.fn_spans.insert(body, p.span_from(start)) } }
+
+priv fn Parser.next_tmp(mut p: Parser) -> str {
+    let id: u32 = p.tmp_id
+    p.tmp_id += 1u32
+    "${TMP_PREFIX}${id}"
+}
+
+priv fn Parser.add_pat(mut p: Parser, move pat: Pat) -> u32 {
+    let id: u32 = p.pats.len().to_u32()
+    p.pats.push(move pat)
+    id
+}
+
+priv fn Parser.check_budget(p: Parser) fails { JsError } {
+    if p.ast.exprs.len() + p.ast.stmts.len() >= MAX_AST_NODES {
+        let t: Token = p.cur()
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "AST node budget exceeded")
+    }
+}
+
+/// Start on something nested, see `Compiler.enter`.
+priv fn Parser.enter(mut p: Parser, bytes: u64) -> u64 fails { JsError } {
+    p.limits.check_clock()?
+    let below: u64 = p.stack_used
+    if below + bytes > MAX_SOURCE_STACK {
+        let t: Token = p.cur()
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "maximum nesting depth exceeded")
+    }
+    p.stack_used += bytes
+    below
+}
+
+priv fn Parser.cur(p: Parser) -> Token {
+    p.tokens[p.pos]
+}
+
+priv fn Parser.peek_kind(p: Parser) -> TokKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> TokKind {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t: Token = p.tokens[p.pos]
+    if t.kind != .Eof {
+        p.pos += 1
+    }
+    t
+}
+
+/// Skip the `*` of a generator, if there is one.
+priv fn Parser.eat_star(mut p: Parser) -> bool {
+    if p.peek_kind() != .Star { return false }
+    let _ = p.advance()
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind, what: str) -> Token fails { JsError } {
+    let t: Token = p.cur()
+    if t.kind != kind {
+        fail p.unexpected(t)
+    }
+    p.advance()
+}
+
+/// End a statement: `;`, or a place where JavaScript inserts one (a new line, `}` or the end of the file).
+priv fn Parser.end_stmt(mut p: Parser) fails { JsError } {
+    let t: Token = p.cur()
+    if t.kind == .Semi {
+        let _ = p.advance()
+        return
+    }
+    if t.kind != .RBrace && t.kind != .Eof && !t.has_newline_before {
+        fail p.unexpected(t)
+    }
+}
+
+priv fn Parser.tok_str(p: Parser, t: Token) -> str {
+    if t.escaped { return p.strings[t.str_idx.to_u64()].clone() }
+    let s: u64 = t.start.to_u64()
+    let e: u64 = s + t.len.to_u64()
+    let v: view str = p.src[s..e]
+    v.to_owned()
+}
+
+/// Is `t` the contextual keyword `word`? One written with an escape is only a name.
+priv fn Parser.is_word(p: Parser, t: Token, word: str) -> bool { t.kind == .Ident && !t.escaped && p.tok_str(t) == word }
+
+priv fn is_ident_like(k: TokKind) -> bool {
+    k == .Ident || k == .KwOf || k == .KwFrom || k == .KwAsync || k == .KwStatic
+}
+
+/// Is `k` a valid identifier token in the current parser context? Outside async functions and static blocks, `await` is a plain identifier.
+priv fn Parser.is_ident(p: Parser, k: TokKind) -> bool {
+    is_ident_like(k) || (k == .KwAwait && !p.in_async && !p.no_await)
+}
+
+priv fn Parser.expect_ident_or_prop(mut p: Parser) -> str fails { JsError } {
+    let t: Token = p.cur()
+    match t.kind {
+        .Ident | .KwLet | .KwConst | .KwVar | .KwFunction | .KwAsync | .KwAwait | .KwClass | .KwExtends | .KwStatic | .KwReturn | .KwIf | .KwElse | .KwFor | .KwWhile | .KwDo | .KwBreak | .KwContinue | .KwSwitch | .KwCase | .KwDefault | .KwExport | .KwImport | .KwFrom | .KwNew | .KwTypeof | .KwVoid | .KwDelete | .KwIn | .KwOf | .KwInstanceof | .KwTrue | .KwFalse | .KwNull | .KwThis | .KwTry | .KwCatch | .KwFinally | .KwThrow => {
+            let _ = p.advance()
+            p.tok_str(t)
+        },
+        _ => fail p.unexpected(t),
+    }
+}
+
+/// Words that cannot name anything. Strict-only future reserved words are allowed in sloppy scripts.
+priv fn is_reserved_word(name: str, strict: bool) -> bool {
+    match name {
+        "enum" | "with" | "debugger" | "super" | "yield" => true,
+        "implements" | "interface" | "package" | "private" | "protected" | "public" | "static" => strict,
+        _ => false,
+    }
+}
+
+priv fn has_use_strict_directive(p: Parser, start: u64) -> bool {
+    let i: u64 = start
+    while i < p.tokens.len() && p.tokens[i].kind == .Str {
+        let raw: str = p.tok_str(p.tokens[i])
+        if raw == "'use strict'" || raw == "\"use strict\"" { return true }
+        i += 1u64
+        if i < p.tokens.len() && p.tokens[i].kind == .Semi { i += 1u64 }
+    }
+    false
+}
+
+priv fn check_not_reserved(p: Parser, t: Token, name: str) fails { JsError } {
+    let ok_kw: bool = is_ident_like(keyword_kind(name)) || (name == "await" && !p.in_async && !p.no_await)
+    if is_reserved_word(name, p.strict_mode) || (t.escaped && !ok_kw) { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "unexpected reserved word '$name'") }
+}
+
+/// Refuse a name that cannot be declared or assigned to.
+priv fn check_binding_name(p: Parser, t: Token, name: str) fails { JsError } {
+    check_not_reserved(p, t, name)?
+    if name == "eval" || name == "arguments" { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "unexpected '$name' in strict mode") }
+}
+
+/// Refuse `eval = 1` and `arguments++`. `t` is a token near the target.
+priv fn check_assign_target(p: Parser, t: Token, target: u32) fails { JsError } {
+    if p.ast.exprs[target.to_u64()] is .NewTarget { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "invalid assignment to new.target") }
+    if p.ast.exprs[target.to_u64()] is .ImportMeta { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "invalid assignment to import.meta") }
+    if p.ast.exprs[target.to_u64()] is .Ident { name } { check_binding_name(p, t, name)? }
+}
+
+/// The name of a binding.
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { JsError } {
+    let t: Token = p.cur()
+    let name: str = p.expect_ident_ref()?
+    check_binding_name(p, t, name)?
+    name
+}
+
+/// A name that refers to a binding.
+priv fn Parser.expect_ident_ref(mut p: Parser) -> str fails { JsError } {
+    let t: Token = p.cur()
+    if !p.is_ident(t.kind) { fail p.unexpected(t) }
+    let _ = p.advance()
+    let name: str = p.tok_str(t)
+    check_not_reserved(p, t, name)?
+    name
+}
+
+/// Slot name of `#name`, which must be declared by a class around the current position.
+priv fn Parser.private_slot(p: Parser, t: Token) -> str fails { JsError } {
+    let name: str = p.tok_str(t)
+    let i: u64 = p.private_scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if place_of(p.private_scopes[i].places, name) is .Some(at) {
+            let n: view PrivateName = p.private_scopes[i].names[at]
+            return "${KEY_PRIVATE}${p.private_scopes[i].id}${name}${if n.is_static { PRIVATE_STATIC } else { "" }}${if n.is_method { PRIVATE_METHOD } else { "" }}"
+        }
+    }
+    fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Private field '${name}' must be declared in an enclosing class")
+}
+
+/// Property name after `.` or `?.`, including `#name`.
+priv fn Parser.expect_member_name(mut p: Parser) -> str fails { JsError } {
+    let t: Token = p.cur()
+    if t.kind != .PrivName { return p.expect_ident_or_prop()? }
+    let _ = p.advance()
+    p.private_slot(t)?
+}
+
+/// The `#name` that token `at` declares.
+priv fn Parser.private_name_at(p: Parser, at: u64) -> PrivateName {
+    let i: u64 = at - 1u64
+    let is_accessor: bool = p.is_word(p.tokens[i], "get") || p.is_word(p.tokens[i], "set")
+    if is_accessor || p.tokens[i].kind == .Star { i -= 1u64 }
+    if p.tokens[i].kind == .KwAsync && !p.tokens[i + 1u64].has_newline_before { i -= 1u64 }
+    PrivateName { name: p.tok_str(p.tokens[at]), is_static: p.tokens[i].kind == .KwStatic, is_accessor, is_method: !is_accessor && p.tokens[at + 1u64].kind == .LParen }
+}
+
+/// Find the `#names` a class body declares before parsing it, since members may use later ones.
+/// `p` is at the `{` of the body.
+priv fn Parser.scan_private_names(p: Parser) -> Vec<PrivateName> {
+    let names: Vec<PrivateName> = []
+    let depth: u64 = 0u64
+    let i: u64 = p.pos
+    while i < p.tokens.len() {
+        let k: TokKind = p.tokens[i].kind
+        if k == .LParen || k == .LBracket || k == .LBrace {
+            depth += 1u64
+        } else if k == .RParen || k == .RBracket || k == .RBrace {
+            if depth <= 1u64 { break }
+            depth -= 1u64
+        } else if k == .PrivName && depth == 1u64 && p.tokens[i - 1u64].kind != .Dot && p.tokens[i - 1u64].kind != .OptChain
+            && i + 1u64 < p.tokens.len() && p.tokens[i + 1u64].kind != .KwIn {
+            names.push(p.private_name_at(i))
+        }
+        i += 1u64
+    }
+    names
+}
+
+/// A property name in a literal, class or pattern, as the name of its slot.
+priv fn Parser.parse_prop_key_str(mut p: Parser) -> str fails { JsError } {
+    let kt: Token = p.cur()
+    if kt.kind == .Str {
+        let _ = p.advance()
+        slot_name(p.strings[kt.str_idx.to_u64()].clone())
+    } else if kt.kind == .Int {
+        let _ = p.advance()
+        "${kt.int_val}"
+    } else if kt.kind == .Num {
+        let _ = p.advance()
+        num_to_js_str(kt.num_val)
+    } else if kt.kind == .BigInt {
+        let _ = p.advance()
+        let .Some(b) = big_from_str(p.strings[kt.str_idx.to_u64()]) else { fail js_syntax_err(kt.line.to_u64(), kt.col.to_u64(), "invalid BigInt literal") }
+        mag_text(b.mag, false, 10u32)
+    } else {
+        p.expect_ident_or_prop()?
+    }
+}
+
+/// Zero-alloc lookahead checking if `(...) =>` starts at `start_pos`.
+/// Supports destructuring, defaults (even with nested blocks), and rest params inside `(...)`.
+/// Enforces ES2015 `[no LineTerminator here] =>`.
+priv fn Parser.is_arrow_params_at(p: Parser, start_pos: u64) -> bool {
+    let n: u64 = p.tokens.len()
+    if start_pos >= n || p.tokens[start_pos].kind != .LParen { return false }
+    let i: u64 = start_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let k: TokKind = p.tokens[i].kind
+        if k == .LParen || k == .LBracket || k == .LBrace {
+            depth += 1
+        } else if k == .RParen || k == .RBracket || k == .RBrace {
+            depth -= 1
+            if depth == 0 {
+                return k == .RParen
+                    && i + 1 < n
+                    && p.tokens[i + 1].kind == .Arrow
+                    && !p.tokens[i + 1].has_newline_before
+            }
+        } else if (k == .Semi && depth == 1) || k == .Eof {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Parser.is_arrow_params(p: Parser) -> bool {
+    p.is_arrow_params_at(p.pos)
+}
+
+/// Zero-alloc lookahead checking if `[...] =` or `{...} =` starts at `p.pos`.
+priv fn Parser.is_destructuring_assign(p: Parser) -> bool { p.after_brackets() == .Eq }
+
+/// What follows the `[...]` or `{...}` at `p.pos`, or Eof.
+priv fn Parser.after_brackets(p: Parser) -> TokKind {
+    let n: u64 = p.tokens.len()
+    let open_k: TokKind = p.peek_kind()
+    if open_k != .LBracket && open_k != .LBrace { return .Eof }
+    let close_k: TokKind = if open_k == .LBracket { .RBracket } else { .RBrace }
+    let i: u64 = p.pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let k: TokKind = p.tokens[i].kind
+        if k == .LParen || k == .LBracket || k == .LBrace {
+            depth += 1
+        } else if k == .RParen || k == .RBracket || k == .RBrace {
+            depth -= 1
+            if depth == 0 {
+                return if k == close_k && i + 1 < n { p.tokens[i + 1].kind } else { .Eof }
+            }
+        } else if (k == .Semi && depth == 1) || k == .Eof {
+            return .Eof
+        }
+        i += 1
+    }
+    .Eof
+}
+
+/// In an assignment pattern, at an array or object literal whose member is the target: `[{}.x] = [1]`?
+priv fn Parser.at_member_of_literal(p: Parser) -> bool {
+    p.pat_assign && match p.after_brackets() { .Dot | .LBracket | .LParen | .TplNoSub | .TplHead => true, _ => false }
+}
+
+pub fn is_optional_expr(ast: Ast, eid: u32) -> bool {
+    let id: u32 = eid
+    loop {
+        let link: (u32, bool) = match ast.exprs[id.to_u64()] {
+            .Member { obj, optional, .. } | .Index { obj, optional, .. } => (obj, optional),
+            .Call { callee, .. } => (callee, false),
+            .OptCall { .. } => return true,
+            _ => return false,
+        }
+        if link.1 { return true }
+        if ast.closed_chains.contains(link.0) { return false }
+        id = link.0
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Destructuring patterns & desugaring into VarDeclItem / Stmt sequences
+// ---------------------------------------------------------------------------
+
+priv fn check_rest_is_last(p: Parser) fails { JsError } {
+    let t: Token = p.cur()
+    if t.kind == .Comma { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "a rest element must come last") }
+}
+
+priv fn parse_pattern(mut p: Parser, allow_default: bool) -> u32 fails { JsError } {
+    let below: u64 = p.enter(1_600u64)?
+    let res: Result<u32, JsError> = try parse_pattern_inner(mut p, allow_default)
+    p.stack_used = below
+    res?
+}
+
+priv fn parse_pattern_inner(mut p: Parser, allow_default: bool) -> u32 fails { JsError } {
+    let pat: u32 = match p.peek_kind() {
+        .LBracket | .LBrace if p.at_member_of_literal() => parse_pattern_target(mut p)?,
+        .LBracket => {
+            let _ = p.advance()
+            let elems: Vec<u32> = []
+            let rest: u32 = NO_NODE
+            while p.peek_kind() != .RBracket && p.peek_kind() != .Eof {
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                    elems.push(NO_NODE)
+                    continue
+                }
+                if p.peek_kind() == .DotDotDot {
+                    let _ = p.advance()
+                    rest = parse_pattern(mut p, false)?
+                    check_rest_is_last(p)?
+                    break
+                }
+                let sub: u32 = parse_pattern(mut p, true)?
+                elems.push(sub)
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(.RBracket, "']'")?
+            p.add_pat(.Array { elems, rest })
+        },
+        .LBrace => {
+            let _ = p.advance()
+            let props: Vec<ObjPatProp> = []
+            let rest: u32 = NO_NODE
+            while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+                if p.peek_kind() == .DotDotDot {
+                    let _ = p.advance()
+                    let at: Token = p.cur()
+                    rest = parse_pattern(mut p, false)?
+                    if p.pats[rest.to_u64()] is .Array { .. } || p.pats[rest.to_u64()] is .Obj { .. } {
+                        fail js_syntax_err(at.line.to_u64(), at.col.to_u64(), "an object rest element cannot be a pattern")
+                    }
+                    check_rest_is_last(p)?
+                    break
+                }
+                if p.peek_kind() == .LBracket {
+                    // Computed property destructuring: `{ [expr]: pat = def }`
+                    let _ = p.advance()
+                    let ke: u32 = parse_assign_expr(mut p)?
+                    let _ = p.expect(.RBracket, "']'")?
+                    let _ = p.expect(.Colon, "':'")?
+                    let sub: u32 = parse_pattern(mut p, true)?
+                    props.push(ObjPatProp { key: "", comp_key: ke, pat: sub })
+                } else {
+                    let key_tok: Token = p.cur()
+                    let key: str = p.parse_prop_key_str()?
+                    if p.peek_kind() != .Colon && !p.is_ident(key_tok.kind) {
+                        fail js_syntax_err(key_tok.line.to_u64(), key_tok.col.to_u64(), "expected ':' after property name")
+                    }
+                    let sub: u32 = if p.peek_kind() == .Colon {
+                        let _ = p.advance()
+                        parse_pattern(mut p, true)?
+                    } else {
+                        check_binding_name(p, key_tok, key)?
+                        let id_pat: u32 = p.add_pat(.Ident { name: key.clone() })
+                        if p.peek_kind() == .Eq {
+                            let _ = p.advance()
+                            let def_expr: u32 = parse_assign_expr(mut p)?
+                            name_anonymous(mut p, def_expr, key)
+                            p.add_pat(.Default { inner: id_pat, def_expr })
+                        } else {
+                            id_pat
+                        }
+                    }
+                    props.push(ObjPatProp { key, comp_key: NO_NODE, pat: sub })
+                }
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(.RBrace, "'}'")?
+            p.add_pat(.Obj { props, rest })
+        },
+        _ if p.pat_assign => parse_pattern_target(mut p)?,
+        _ => {
+            let name: str = p.expect_ident()?
+            p.add_pat(.Ident { name })
+        },
+    }
+    if allow_default && p.peek_kind() == .Eq {
+        let _ = p.advance()
+        let def_expr: u32 = parse_assign_expr(mut p)?
+        let pname: str = if p.pats[pat.to_u64()] is .Ident { name } { name.clone() } else { "" }
+        if !pname.is_empty() { name_anonymous(mut p, def_expr, pname) }
+        return p.add_pat(.Default { inner: pat, def_expr })
+    }
+    pat
+}
+
+/// A variable or member in an assignment pattern.
+priv fn parse_pattern_target(mut p: Parser) -> u32 fails { JsError } {
+    let t: Token = p.cur()
+    let e: u32 = parse_call_member(mut p)?
+    check_assign_target(p, t, e)?
+    match p.ast.exprs[e.to_u64()] {
+        .Ident { name } => p.add_pat(.Ident { name: name.clone() }),
+        .Member { optional: false, .. } | .Index { optional: false, .. } => p.add_pat(.Target { expr: e }),
+        _ => fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Invalid destructuring assignment target"),
+    }
+}
+
+/// `obj.key` for a destructuring key; `{ 0: a }` reads an element, not a named property.
+priv fn pattern_prop_ref(mut p: Parser, obj: u32, key: str) -> u32 {
+    if !key.is_empty() && key.byte(0) >= '0' && key.byte(0) <= '9' {
+        let idx: u32 = p.ast.add_expr(.Str { val: key.clone() })
+        return p.ast.add_expr(.Index { obj, idx, optional: false })
+    }
+    p.ast.add_expr(.Member { obj, prop: key.clone(), optional: false })
+}
+
+/// The computed key of `pr`. It converts here if a rest element needs it again, or if parts of a target are evaluated next.
+priv fn pattern_key(mut p: Parser, pr: ObjPatProp, rest: u32) -> u32 {
+    let target: u32 = if p.pats[pr.pat.to_u64()] is .Default { inner, .. } { inner } else { pr.pat }
+    if rest == NO_NODE && !(p.pats[target.to_u64()] is .Target { .. }) { return pr.comp_key }
+    p.ast.add_expr(.Unary { op: .ToKey, arg: pr.comp_key })
+}
+
+/// What an array pattern reads its `count` elements from, and whether an ITER_END has to follow them.
+@derive(Copy)
+priv struct ArrayPat {
+    list: u32
+    needs_end: bool
+    count: u32
+}
+
+/// Is `pat` a plain name, so that nothing of the script runs when it gets its value?
+priv fn is_plain_pat(p: Parser, pat: u32) -> bool { pat == NO_NODE || p.pats[pat.to_u64()] is .Ident { .. } }
+
+/// Start reading the elements of an array pattern from `rhs`. Unless something of the script can run between
+/// two elements, the iterator is closed along with the last one. Array literals have nothing to close.
+priv fn array_pat_source(mut p: Parser, rhs: u32, elems: Vec<u32>, rest: u32) -> ArrayPat {
+    let n: u64 = elems.len()
+    let simple: bool = is_plain_pat(p, rest) && (n == 0u64 || elems[n - 1u64] != NO_NODE)
+    for e in elems { if !is_plain_pat(p, e) { simple = false } }
+    let literal: bool = match p.ast.exprs[rhs.to_u64()] {
+        .ArrayLit { .. } => true,
+        .Ident { name } => p.literal_tmps.contains(name),
+        _ => false,
+    }
+    let needs_end: bool = !simple && !literal
+    let count: u32 = if needs_end || rest != NO_NODE { ITER_NO_END } else { n.to_u32() }
+    let list: u32 = p.ast.add_expr(.IterList { arg: rhs, mode: if needs_end { ITER_OPEN } else { ITER_ALL }, count })
+    ArrayPat { list, needs_end, count: n.to_u32() }
+}
+
+/// `[..., ...rest]`: the elements of `tmp` that the pattern has not named.
+priv fn array_pat_rest(mut p: Parser, tmp: str, from: u32) -> u32 {
+    let list: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+    p.ast.add_expr(.IterList { arg: list, mode: ITER_REST, count: from })
+}
+
+priv fn desugar_pat_into_items(mut p: Parser, pat_id: u32, rhs_expr: u32, mut items: Vec<VarDeclItem>) {
+    match p.pats[pat_id.to_u64()] {
+        .Ident { name } => {
+            items.push(VarDeclItem { name: name.clone(), init: rhs_expr })
+        },
+        // Only assignment patterns contain member targets
+        .Target { .. } => {},
+        .Default { inner, def_expr } => {
+            let tmp: str = p.next_tmp()
+            items.push(VarDeclItem { name: tmp.clone(), init: rhs_expr })
+            let val_e: u32 = default_value(mut p, tmp, def_expr)
+            desugar_pat_into_items(mut p, inner, val_e, mut items)
+        },
+        .Array { elems, rest } => {
+            let elem_list: Vec<u32> = elems.clone()
+            let tmp: str = p.next_tmp()
+            let src: ArrayPat = array_pat_source(mut p, rhs_expr, elem_list, rest)
+            items.push(VarDeclItem { name: tmp.clone(), init: src.list })
+            for i in 0u64..elem_list.len() {
+                if elem_list[i] != NO_NODE {
+                    let arr_ref: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+                    let idx_e: u32 = p.ast.add_expr(.Int { val: i.to_i32() })
+                    let get_e: u32 = p.ast.add_expr(.Index { obj: arr_ref, idx: idx_e, optional: false })
+                    desugar_pat_into_items(mut p, elem_list[i], get_e, mut items)
+                }
+            }
+            if rest != NO_NODE {
+                let rest_e: u32 = array_pat_rest(mut p, tmp, src.count)
+                desugar_pat_into_items(mut p, rest, rest_e, mut items)
+            }
+            if src.needs_end {
+                let list: u32 = p.ast.add_expr(.Ident { name: tmp })
+                let end: u32 = p.ast.add_expr(.IterList { arg: list, mode: ITER_END, count: src.count })
+                items.push(VarDeclItem { name: p.next_tmp(), init: end })
+            }
+        },
+        .Obj { props, rest } => {
+            let prop_list: Vec<ObjPatProp> = props.clone()
+            let tmp: str = p.next_tmp()
+            let src_e: u32 = object_pattern_source(mut p, prop_list, rhs_expr)
+            items.push(VarDeclItem { name: tmp.clone(), init: src_e })
+            let excl_elems: Vec<u32> = []
+            for pr in prop_list {
+                if pr.comp_key != NO_NODE {
+                    let ktmp: str = p.next_tmp()
+                    items.push(VarDeclItem { name: ktmp.clone(), init: pattern_key(mut p, pr, rest) })
+                    if rest != NO_NODE {
+                        excl_elems.push(p.ast.add_expr(.Ident { name: ktmp.clone() }))
+                    }
+                    let obj_ref: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+                    let key_ref: u32 = p.ast.add_expr(.Ident { name: ktmp })
+                    let get_e: u32 = p.ast.add_expr(.Index { obj: obj_ref, idx: key_ref, optional: false })
+                    desugar_pat_into_items(mut p, pr.pat, get_e, mut items)
+                } else {
+                    let kname: str = pr.key.clone()
+                    if rest != NO_NODE {
+                        excl_elems.push(p.ast.add_expr(.Str { val: key_text(kname) }))
+                    }
+                    let obj_ref: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+                    let get_e: u32 = pattern_prop_ref(mut p, obj_ref, kname)
+                    desugar_pat_into_items(mut p, pr.pat, get_e, mut items)
+                }
+            }
+            if rest != NO_NODE {
+                let fn_ref: u32 = p.ast.add_expr(.Ident { name: "__objRest" })
+                let obj_ref: u32 = p.ast.add_expr(.Ident { name: tmp })
+                let excl_arr: u32 = p.ast.add_expr(.ArrayLit { elems: excl_elems })
+                let call_e: u32 = p.ast.add_expr(.Call { callee: fn_ref, args: [obj_ref, excl_arr] })
+                desugar_pat_into_items(mut p, rest, call_e, mut items)
+            }
+        },
+    }
+}
+
+priv fn desugar_pat_into_assigns(mut p: Parser, pat_id: u32, rhs_expr: u32, mut stmts: Vec<u32>) {
+    match p.pats[pat_id.to_u64()] {
+        .Ident { name } => {
+            let lhs: u32 = p.ast.add_expr(.Ident { name: name.clone() })
+            let asgn: u32 = p.ast.add_expr(.Assign { op: .Assign, left: lhs, right: rhs_expr })
+            stmts.push(p.ast.add_stmt(.ExprStmt { expr: asgn }))
+        },
+        .Target { expr } => {
+            let asgn: u32 = p.ast.add_expr(.Assign { op: .Assign, left: expr, right: rhs_expr })
+            stmts.push(p.ast.add_stmt(.ExprStmt { expr: asgn }))
+        },
+        .Default { inner, def_expr } => {
+            let target: u32 = hoist_target(mut p, inner, mut stmts)
+            let tmp: str = p.next_tmp()
+            stmts.push(p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: tmp.clone(), init: rhs_expr }], exported: false }))
+            let val_e: u32 = default_value(mut p, tmp, def_expr)
+            desugar_pat_into_assigns(mut p, target, val_e, mut stmts)
+        },
+        .Array { elems, rest } => {
+            let elem_list: Vec<u32> = elems.clone()
+            let tmp: str = p.next_tmp()
+            let src: ArrayPat = array_pat_source(mut p, rhs_expr, elem_list, rest)
+            stmts.push(p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: tmp.clone(), init: src.list }], exported: false }))
+            for i in 0u64..elem_list.len() {
+                if elem_list[i] != NO_NODE {
+                    let arr_ref: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+                    let idx_e: u32 = p.ast.add_expr(.Int { val: i.to_i32() })
+                    let get_e: u32 = p.ast.add_expr(.Index { obj: arr_ref, idx: idx_e, optional: false })
+                    desugar_pat_into_assigns(mut p, elem_list[i], get_e, mut stmts)
+                }
+            }
+            if rest != NO_NODE {
+                let rest_e: u32 = array_pat_rest(mut p, tmp, src.count)
+                desugar_pat_into_assigns(mut p, rest, rest_e, mut stmts)
+            }
+            if src.needs_end {
+                let list: u32 = p.ast.add_expr(.Ident { name: tmp })
+                let end: u32 = p.ast.add_expr(.IterList { arg: list, mode: ITER_END, count: src.count })
+                stmts.push(p.ast.add_stmt(.ExprStmt { expr: end }))
+            }
+        },
+        .Obj { props, rest } => {
+            let prop_list: Vec<ObjPatProp> = props.clone()
+            let tmp: str = p.next_tmp()
+            let src_e: u32 = object_pattern_source(mut p, prop_list, rhs_expr)
+            stmts.push(p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: tmp.clone(), init: src_e }], exported: false }))
+            let excl_elems: Vec<u32> = []
+            for pr in prop_list {
+                if pr.comp_key != NO_NODE {
+                    let ktmp: str = p.next_tmp()
+                    stmts.push(p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: ktmp.clone(), init: pattern_key(mut p, pr, rest) }], exported: false }))
+                    if rest != NO_NODE {
+                        excl_elems.push(p.ast.add_expr(.Ident { name: ktmp.clone() }))
+                    }
+                    let obj_ref: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+                    let key_ref: u32 = p.ast.add_expr(.Ident { name: ktmp })
+                    let get_e: u32 = p.ast.add_expr(.Index { obj: obj_ref, idx: key_ref, optional: false })
+                    desugar_pat_into_assigns(mut p, pr.pat, get_e, mut stmts)
+                } else {
+                    let kname: str = pr.key.clone()
+                    if rest != NO_NODE {
+                        excl_elems.push(p.ast.add_expr(.Str { val: key_text(kname) }))
+                    }
+                    let obj_ref: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+                    let get_e: u32 = pattern_prop_ref(mut p, obj_ref, kname)
+                    desugar_pat_into_assigns(mut p, pr.pat, get_e, mut stmts)
+                }
+            }
+            if rest != NO_NODE {
+                let fn_ref: u32 = p.ast.add_expr(.Ident { name: "__objRest" })
+                let obj_ref: u32 = p.ast.add_expr(.Ident { name: tmp })
+                let excl_arr: u32 = p.ast.add_expr(.ArrayLit { elems: excl_elems })
+                let call_e: u32 = p.ast.add_expr(.Call { callee: fn_ref, args: [obj_ref, excl_arr] })
+                desugar_pat_into_assigns(mut p, rest, call_e, mut stmts)
+            }
+        },
+    }
+}
+
+priv fn desugar_destructuring_assign_expr(mut p: Parser, pat_id: u32, rhs_expr: u32) -> u32 {
+    // Lower `pat = rhs` to `{ const __dN = rhs; <assigns> }` with the value `__dN`
+    let rtmp: str = p.next_tmp()
+    if p.ast.exprs[rhs_expr.to_u64()] is .ArrayLit { .. } { p.literal_tmps.push(rtmp.clone()) }
+    let stmts: Vec<u32> = [p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: rtmp.clone(), init: rhs_expr }], exported: false })]
+    let rref: u32 = p.ast.add_expr(.Ident { name: rtmp.clone() })
+    desugar_pat_into_assigns(mut p, pat_id, rref, mut stmts)
+    let body: u32 = p.ast.add_stmt(.Block { stmts })
+    let result: u32 = p.ast.add_expr(.Ident { name: rtmp })
+    p.ast.add_expr(.StmtExpr { body, result })
+}
+
+/// `inner = def`: fix what a member target refers to before the value is read.
+priv fn hoist_target(mut p: Parser, pat_id: u32, mut stmts: Vec<u32>) -> u32 {
+    let .Target { expr } = p.pats[pat_id.to_u64()] else { return pat_id }
+    match p.ast.exprs[expr.to_u64()] {
+        .Member { obj, prop, .. } => {
+            let pname: str = prop.clone()
+            let o: u32 = hoist_expr(mut p, obj, mut stmts)
+            let e: u32 = p.ast.add_expr(.Member { obj: o, prop: pname, optional: false })
+            p.add_pat(.Target { expr: e })
+        },
+        .Index { obj, idx, .. } => {
+            let key: u32 = idx
+            let o: u32 = hoist_expr(mut p, obj, mut stmts)
+            let k: u32 = hoist_expr(mut p, key, mut stmts)
+            let e: u32 = p.ast.add_expr(.Index { obj: o, idx: k, optional: false })
+            p.add_pat(.Target { expr: e })
+        },
+        _ => pat_id,
+    }
+}
+
+/// Evaluate `e` into a temporary now, unless it is `super` or cannot change.
+priv fn hoist_expr(mut p: Parser, e: u32, mut stmts: Vec<u32>) -> u32 {
+    match p.ast.exprs[e.to_u64()] {
+        .Ident { name } if name == "super" => return e,
+        .This | .Int { .. } | .Str { .. } => return e,
+        _ => {},
+    }
+    let tmp: str = p.next_tmp()
+    stmts.push(p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: tmp.clone(), init: e }], exported: false }))
+    p.ast.add_expr(.Ident { name: tmp })
+}
+
+/// The source of an object pattern. Reading a property from null or undefined throws by itself, so the
+/// check is only needed when something else, or nothing, comes first.
+priv fn object_pattern_source(mut p: Parser, props: Vec<ObjPatProp>, rhs_expr: u32) -> u32 {
+    if !props.is_empty() && props[0].comp_key == NO_NODE { return rhs_expr }
+    p.ast.add_expr(.Unary { op: .NonNull, arg: rhs_expr })
+}
+
+/// Parse the target pattern of a destructuring assignment (`[a, o.x] = ...`).
+priv fn parse_assign_pattern(mut p: Parser) -> u32 fails { JsError } {
+    let saved: bool = p.pat_assign
+    p.pat_assign = true
+    let res: Result<u32, JsError> = try parse_pattern(mut p, false)
+    p.pat_assign = saved
+    res?
+}
+
+priv fn parse_param_list_ex(mut p: Parser, is_async: bool) -> (Vec<str>, bool, Vec<u32>) fails { JsError } {
+    parse_param_list_opts(mut p, is_async, false)?
+}
+
+priv fn parse_arrow_param_list_ex(mut p: Parser, is_async: bool) -> (Vec<str>, bool, Vec<u32>) fails { JsError } {
+    parse_param_list_opts(mut p, is_async, true)?
+}
+
+priv fn parse_param_list_opts(mut p: Parser, is_async: bool, is_arrow: bool) -> (Vec<str>, bool, Vec<u32>) fails { JsError } {
+    let below: u64 = p.enter(1_450u64)?
+    defer p.stack_used = below
+    let (saved, in_async, no_await) = (p.pat_assign, p.in_async, p.no_await)
+    p.pat_assign = false
+    p.in_async = if is_arrow { is_async || in_async } else { is_async }
+    p.no_await = if is_arrow { is_async || no_await } else { is_async }
+    let res: Result<(Vec<str>, bool, Vec<u32>), JsError> = try parse_param_list_inner(mut p)
+    p.pat_assign = saved
+    p.in_async = in_async
+    p.no_await = no_await
+    res?
+}
+
+priv struct ParamListWork {
+    params: Vec<str>
+    has_rest: bool
+    preamble: Vec<u32>
+    length: u64
+    seen_default: bool
+    exprs_lo: Vec<u64>
+    exprs_hi: Vec<u64>
+    defaults: Vec<u32>
+}
+
+@inline(never)
+priv fn parse_param_list_into(mut p: Parser, mut wk: ParamListWork) fails { JsError } {
+    let _ = p.expect(.LParen, "'('")?
+    while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+        wk.exprs_lo.push(p.ast.exprs.len())
+        if p.peek_kind() == .DotDotDot {
+            let _ = p.advance()
+            let rk: TokKind = p.peek_kind()
+            if rk == .LBracket || rk == .LBrace {
+                let pat_id: u32 = parse_pattern(mut p, false)?
+                wk.exprs_hi.push(p.ast.exprs.len())
+                let ptmp: str = p.next_tmp()
+                wk.params.push(ptmp.clone())
+                let items: Vec<VarDeclItem> = []
+                let pref: u32 = p.ast.add_expr(.Ident { name: ptmp })
+                desugar_pat_into_items(mut p, pat_id, pref, mut items)
+                wk.preamble.push(p.ast.add_stmt(.VarDecl { kind: .Let, items, exported: false }))
+            } else {
+                let rname: str = p.expect_ident()?
+                wk.params.push(move rname)
+                wk.exprs_hi.push(p.ast.exprs.len())
+            }
+            wk.defaults.push(NO_NODE)
+            wk.has_rest = true
+            check_rest_is_last(p)?
+            break
+        }
+        let k: TokKind = p.peek_kind()
+        if k == .LBrace || k == .LBracket {
+            let pat_id: u32 = parse_pattern(mut p, true)?
+            wk.exprs_hi.push(p.ast.exprs.len())
+            wk.defaults.push(NO_NODE)
+            if p.pats[pat_id.to_u64()] is .Default { .. } { wk.seen_default = true }
+            let ptmp: str = p.next_tmp()
+            wk.params.push(ptmp.clone())
+            let items: Vec<VarDeclItem> = []
+            let pref: u32 = p.ast.add_expr(.Ident { name: ptmp })
+            desugar_pat_into_items(mut p, pat_id, pref, mut items)
+            wk.preamble.push(p.ast.add_stmt(.VarDecl { kind: .Let, items, exported: false }))
+        } else {
+            let name: str = p.expect_ident()?
+            wk.params.push(name.clone())
+            let def_expr: u32 = if p.peek_kind() == .Eq {
+                let _ = p.advance()
+                parse_named_value(mut p, name)?
+            } else {
+                NO_NODE
+            }
+            wk.exprs_hi.push(p.ast.exprs.len())
+            wk.defaults.push(def_expr)
+            if def_expr != NO_NODE {
+                wk.seen_default = true
+                // `if (name === undefined) name = def_expr;`
+                let ref1: u32 = p.ast.add_expr(.Ident { name: name.clone() })
+                let undef_e: u32 = p.ast.add_expr(.Undefined)
+                let cond: u32 = p.ast.add_expr(.Binary { op: .StrictEq, left: ref1, right: undef_e })
+                let ref2: u32 = p.ast.add_expr(.Ident { name })
+                let asgn: u32 = p.ast.add_expr(.Assign { op: .Assign, left: ref2, right: def_expr })
+                let asgn_stmt: u32 = p.ast.add_stmt(.ExprStmt { expr: asgn })
+                wk.preamble.push(p.ast.add_stmt(.If { cond, cons: asgn_stmt, alt: NO_NODE }))
+            }
+        }
+        if !wk.seen_default { wk.length += 1u64 }
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let close: Token = p.expect(.RParen, "')'")?
+    let names: Vec<str> = wk.params.clone()
+    for s in wk.preamble {
+        if p.ast.stmts[s.to_u64()] is .VarDecl { items, .. } { for it in items { names.push(it.name.clone()) } }
+    }
+    if first_repeat(names) is .Some(name) {
+        fail js_syntax_err(close.line.to_u64(), close.col.to_u64(), "duplicate parameter name '$name'")
+    }
+    p.simple_params = wk.preamble.is_empty() && !wk.has_rest
+    if default_uses_later_param(p, wk.params, wk.preamble, wk.exprs_lo, wk.exprs_hi) {
+        wk.preamble = params_as_lets(mut p, mut wk.params, wk.preamble, wk.defaults)
+    }
+    if wk.seen_default { p.ast.fn_lengths.insert(wk.preamble[0], wk.length.to_u32()) }
+}
+
+priv fn parse_param_list_inner(mut p: Parser) -> (Vec<str>, bool, Vec<u32>) fails { JsError } {
+    let wk: ParamListWork = ParamListWork { params: [], has_rest: false, preamble: [], length: 0u64, seen_default: false, exprs_lo: [], exprs_hi: [], defaults: [] }
+    parse_param_list_into(mut p, mut wk)?
+    (wk.params, wk.has_rest, wk.preamble)
+}
+
+/// Compact in-place O(n log n) heapsorts to avoid pulling multiple 10 KB `std.Vec.sort*` monomorphizations into Wasm.
+@inline(never)
+priv fn sort_strs(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return }
+    let start: u64 = n / 2u64
+    let end: u64 = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start -= 1u64
+        } else {
+            end -= 1u64
+            let t: str = std.mem.replace(mut xs[end], "")
+            let t0: str = std.mem.replace(mut xs[0], move t)
+            xs[end] = move t0
+        }
+        let root: u64 = start
+        loop {
+            let ch: u64 = root * 2u64 + 1u64
+            if ch >= end { break }
+            if ch + 1u64 < end && xs[ch] < xs[ch + 1u64] { ch += 1u64 }
+            if !(xs[root] < xs[ch]) { break }
+            let a: str = std.mem.replace(mut xs[root], "")
+            let b: str = std.mem.replace(mut xs[ch], move a)
+            xs[root] = move b
+            root = ch
+        }
+    }
+}
+
+@inline(never)
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return }
+    let start: u64 = n / 2u64
+    let end: u64 = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start -= 1u64
+        } else {
+            end -= 1u64
+            let t: u64 = xs[end]; xs[end] = xs[0]; xs[0] = t
+        }
+        let root: u64 = start
+        loop {
+            let ch: u64 = root * 2u64 + 1u64
+            if ch >= end { break }
+            if ch + 1u64 < end && xs[ch] < xs[ch + 1u64] { ch += 1u64 }
+            if !(xs[root] < xs[ch]) { break }
+            let t: u64 = xs[root]; xs[root] = xs[ch]; xs[ch] = t
+            root = ch
+        }
+    }
+}
+
+/// A name that occurs twice. Sorts, as a map of names from the script would need a random key.
+priv fn first_repeat(names: Vec<str>) -> Option<str> {
+    let sorted: Vec<str> = names.clone()
+    sort_strs(mut sorted)
+    for i in 1u64..sorted.len() { if sorted[i] == sorted[i - 1u64] { return .Some(sorted[i].clone()) } }
+    .None
+}
+
+@inline(never)
+priv fn sort_names(mut names: Vec<(str, u64)>) {
+    let n: u64 = names.len()
+    if n < 2u64 { return }
+    let start: u64 = n / 2u64
+    let end: u64 = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start -= 1u64
+        } else {
+            end -= 1u64
+            let t: (str, u64) = std.mem.replace(mut names[end], ("", 0u64))
+            let t0: (str, u64) = std.mem.replace(mut names[0], move t)
+            names[end] = move t0
+        }
+        let root: u64 = start
+        loop {
+            let ch: u64 = root * 2u64 + 1u64
+            if ch >= end { break }
+            if ch + 1u64 < end && (names[ch].0 < names[ch + 1u64].0 || (names[ch].0 == names[ch + 1u64].0 && names[ch].1 < names[ch + 1u64].1)) { ch += 1u64 }
+            if !(names[root].0 < names[ch].0 || (names[root].0 == names[ch].0 && names[root].1 < names[ch].1)) { break }
+            let a: (str, u64) = std.mem.replace(mut names[root], ("", 0u64))
+            let b: (str, u64) = std.mem.replace(mut names[ch], move a)
+            names[root] = move b
+            root = ch
+        }
+    }
+}
+
+/// What the first entry for `name` in a list from `sort_names` says about it.
+priv fn place_of(names: Vec<(str, u64)>, name: str) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0u64, names.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if names[mid].0 < name { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < names.len() && names[lo].0 == name { .Some(names[lo].1) } else { .None }
+}
+
+/// A name found in both lists.
+priv fn first_shared(a: Vec<str>, b: Vec<str>) -> Option<str> {
+    if a.is_empty() || b.is_empty() { return .None }
+    let x: Vec<str> = a.clone()
+    let y: Vec<str> = b.clone()
+    sort_strs(mut x)
+    sort_strs(mut y)
+    let (i, j) = (0u64, 0u64)
+    while i < x.len() && j < y.len() {
+        if x[i] == y[j] { return .Some(x[i].clone()) }
+        if x[i] < y[j] { i += 1u64 } else { j += 1u64 }
+    }
+    .None
+}
+
+/// True when a default or pattern mentions its own parameter or a later one, which is not initialised yet.
+priv fn default_uses_later_param(p: Parser, params: Vec<str>, preamble: Vec<u32>, lo: Vec<u64>, hi: Vec<u64>) -> bool {
+    let bound: Vec<(str, u64)> = [] // each name, and the parameter that binds it
+    let pi: u64 = 0u64
+    for i in 0u64..params.len() {
+        bound.push((params[i].clone(), i))
+        if params[i].starts_with(TMP_PREFIX) {
+            // A pattern: its names are bound by its own statement
+            if p.ast.stmts[preamble[pi].to_u64()] is .VarDecl { items, .. } { for it in items { bound.push((it.name.clone(), i)) } }
+            pi += 1u64
+        } else if pi < preamble.len() && p.ast.stmts[preamble[pi].to_u64()] is .If { cond, .. } && p.ast.exprs[cond.to_u64()] is .Binary { left, .. }
+            && p.ast.exprs[left.to_u64()] is .Ident { name } && name == params[i] {
+            pi += 1u64
+        }
+    }
+    sort_names(mut bound)
+    for i in 0u64..params.len() {
+        for e in lo[i]..hi[i] {
+            if p.ast.exprs[e] is .Ident { name } && place_of(bound, name) is .Some(at) && at >= i { return true }
+        }
+    }
+    false
+}
+
+/// Rewrite a parameter list to `let` declarations over temporaries, so that a parameter used before its
+/// turn is uninitialised like any other `let`.
+priv fn params_as_lets(mut p: Parser, mut params: Vec<str>, preamble: Vec<u32>, defaults: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let pi: u64 = 0u64
+    for i in 0u64..params.len() {
+        if params[i].starts_with(TMP_PREFIX) {
+            out.push(preamble[pi])
+            pi += 1u64
+            continue
+        }
+        let tmp: str = p.next_tmp()
+        let name: str = std.mem.replace(mut params[i], tmp.clone())
+        let init: u32 = p.ast.add_expr(.Ident { name: tmp })
+        if defaults[i] != NO_NODE {
+            init = default_value(mut p, params[i], defaults[i])
+            pi += 1u64
+        }
+        out.push(p.ast.add_stmt(.VarDecl { kind: .Let, items: [VarDeclItem { name, init }], exported: false }))
+    }
+    out
+}
+
+/// `tmp === undefined ? def_expr : tmp`
+priv fn default_value(mut p: Parser, tmp: str, def_expr: u32) -> u32 {
+    let ref1: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+    let undef_e: u32 = p.ast.add_expr(.Undefined)
+    let is_undef: u32 = p.ast.add_expr(.Binary { op: .StrictEq, left: ref1, right: undef_e })
+    let ref2: u32 = p.ast.add_expr(.Ident { name: tmp.clone() })
+    p.ast.add_expr(.Cond { cond: is_undef, cons: def_expr, alt: ref2 })
+}
+
+/// Function body with its parameter defaults and patterns in front. The body stays a block of its own:
+/// the defaults must not see its declarations.
+priv fn prepend_params(mut p: Parser, body: u32, move preamble: Vec<u32>) -> u32 {
+    if preamble.is_empty() { return body }
+    let count: u32 = preamble.len().to_u32()
+    let stmts: Vec<u32> = preamble
+    stmts.push(body)
+    let id: u32 = p.ast.add_stmt(.Block { stmts })
+    p.ast.param_stmts.insert(id, count)
+    id
+}
+
+/// A block that is not a function body: a function declared in it may not share its name.
+@inline(never)
+priv fn parse_block(mut p: Parser) -> u32 fails { JsError } {
+    let id: u32 = parse_braces(mut p)?
+    if p.ast.stmts[id.to_u64()] is .Block { stmts } { check_block_functions(p, stmts)? }
+    id
+}
+
+priv fn check_block_functions(p: Parser, stmts: Vec<u32>) fails { JsError } {
+    let names: Vec<str> = []
+    for s in stmts { if p.ast.stmts[s.to_u64()] is .FuncDecl { name, .. } { names.push(name.clone()) } }
+    if names.is_empty() { return }
+    let repeat: Option<str> = first_repeat(names)
+    if repeat.is_none() {
+        // Names bound by the other statements may repeat each other here: that is checked elsewhere
+        let others: Vec<str> = []
+        for s in stmts {
+            collect_var_names(p.ast, s, mut others)
+            for n in lexical_names(p.ast, s) { others.push(n.clone()) }
+        }
+        repeat = first_shared(names, others)
+    }
+    if repeat is .Some(name) {
+        let t: Token = p.cur()
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Identifier '$name' has already been declared")
+    }
+}
+
+/// A function body, after its parameter list.
+priv fn parse_fn_body(mut p: Parser, is_async: bool) -> u32 fails { JsError } {
+    let below: u64 = p.enter(250u64)?
+    defer p.stack_used = below
+    if !p.simple_params {
+        let i: u64 = p.pos + 1u64
+        while i < p.tokens.len() && p.tokens[i].kind == .Str {
+            let t: Token = p.tokens[i]
+            let raw: str = p.tok_str(t)
+            if raw == "'use strict'" || raw == "\"use strict\"" {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "'use strict' needs a function with plain parameters")
+            }
+            i += 1u64
+            if i < p.tokens.len() && p.tokens[i].kind == .Semi { i += 1u64 }
+        }
+    }
+    let saved_async: bool = p.in_async
+    let saved_strict: bool = p.strict_mode
+    p.in_async = is_async
+    if !p.strict_mode && has_use_strict_directive(p, p.pos + 1u64) { p.strict_mode = true }
+    let res: Result<u32, JsError> = try parse_body_in(mut p, false)
+    p.in_async = saved_async
+    p.strict_mode = saved_strict
+    res?
+}
+
+/// `{ }` of a function or, with `is_static`, of a static block.
+priv fn parse_body_in(mut p: Parser, is_static: bool) -> u32 fails { JsError } {
+    let below: u64 = p.enter(350u64)?
+    defer p.stack_used = below
+    let (in_async, no_await, no_return) = (p.in_async, p.no_await, p.no_return)
+    if is_static { p.in_async = false }
+    p.no_await = is_static
+    p.no_return = is_static
+    let res: Result<u32, JsError> = try parse_braces(mut p)
+    p.in_async = in_async
+    p.no_await = no_await
+    p.no_return = no_return
+    res?
+}
+
+priv fn parse_braces(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    let stmts: Vec<u32> = []
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let s: u32 = parse_stmt(mut p)?
+        stmts.push(s)
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    p.ast.add_stmt(.Block { stmts })
+}
+
+/// Give an anonymous function or class expression the name of the binding or property (slot) it is stored in.
+priv fn name_anonymous(mut p: Parser, e: u32, slot: str) {
+    let name: str = key_text(slot)
+    match p.ast.exprs[e.to_u64()] {
+        .FuncExpr { name: own, .. } => {
+            if own.is_empty() {
+                let idx: u32 = p.ast.name_pool.len().to_u32()
+                p.ast.name_pool.push(name.clone())
+                p.ast.fn_names.insert(e, idx)
+            }
+        },
+        .StmtExpr { body, .. } => {
+            if p.ast.stmts[body.to_u64()] is .Block { stmts } {
+                // A class expression ends with its class, after what it extends
+                let cls: u32 = stmts[stmts.len() - 1u64]
+                if p.ast.class_names.contains(cls) {
+                    let idx: u32 = p.ast.name_pool.len().to_u32()
+                    p.ast.name_pool.push(name.clone())
+                    p.ast.class_names.insert(cls, idx)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The value of `name = value`.
+priv fn parse_named_value(mut p: Parser, name: str) -> u32 fails { JsError } {
+    let e: u32 = parse_assign_expr(mut p)?
+    name_anonymous(mut p, e, name)
+    e
+}
+
+priv fn parse_var_decl_items(mut p: Parser) -> Vec<VarDeclItem> fails { JsError } {
+    let saved: bool = p.pat_assign
+    p.pat_assign = false
+    let res: Result<Vec<VarDeclItem>, JsError> = try parse_var_decl_items_inner(mut p)
+    p.pat_assign = saved
+    res?
+}
+
+priv fn parse_var_decl_items_inner(mut p: Parser) -> Vec<VarDeclItem> fails { JsError } {
+    let items: Vec<VarDeclItem> = []
+    loop {
+        let k: TokKind = p.peek_kind()
+        if k == .LBracket || k == .LBrace {
+            let pat_id: u32 = parse_pattern(mut p, false)?
+            let _ = p.expect(.Eq, "'='")?
+            let init: u32 = parse_assign_expr(mut p)?
+            desugar_pat_into_items(mut p, pat_id, init, mut items)
+        } else {
+            let name: str = p.expect_ident()?
+            let init: u32 = if p.peek_kind() == .Eq {
+                let _ = p.advance()
+                parse_named_value(mut p, name)?
+            } else {
+                NO_NODE
+            }
+            items.push(VarDeclItem { name, init })
+        }
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    items
+}
+
+priv fn check_const_init(p: Parser, items: Vec<VarDeclItem>) fails { JsError } {
+    for it in items {
+        if it.init == NO_NODE {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Missing initializer in const declaration")
+        }
+    }
+}
+
+priv fn var_kind(word: TokKind) -> VarKind {
+    match word {
+        .KwConst => .Const,
+        .KwVar => .Var,
+        _ => .Let,
+    }
+}
+
+@inline(never)
+priv fn parse_var_stmt(mut p: Parser, exported: bool) -> u32 fails { JsError } {
+    let kind: VarKind = var_kind(p.advance().kind)
+    let items: Vec<VarDeclItem> = parse_var_decl_items(mut p)?
+    if kind == .Const { check_const_init(p, items)? }
+    p.end_stmt()?
+    p.ast.add_stmt(.VarDecl { kind, items, exported })
+}
+
+priv fn parse_func_decl(mut p: Parser, exported: bool, is_async: bool) -> u32 fails { JsError } {
+    let start: u32 = if is_async { p.last_token().start } else { p.cur().start }
+    let _ = p.expect(.KwFunction, "'function'")?
+    let is_gen: bool = p.eat_star()
+    let name: str = p.expect_ident()?
+    let outer_target: bool = p.allow_target
+    defer p.allow_target = outer_target
+    p.allow_target = true
+    let (params, has_rest, preamble) = parse_param_list_ex(mut p, is_async)?
+    let raw_body: u32 = parse_fn_body(mut p, is_async)?
+    let body: u32 = prepend_params(mut p, raw_body, move preamble)
+    p.spanned(body, start)
+    p.ast.add_stmt(.FuncDecl { name, params, body, exported, is_async, is_gen, has_rest })
+}
+
+/// `function name(a, b) {}` as an expression, at its `function`.
+@inline(never)
+priv fn parse_func_expr(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(650u64)?
+    defer p.stack_used = below
+    let start: u32 = p.cur().start
+    let is_async: bool = p.peek_kind() == .KwAsync
+    if is_async { let _ = p.advance() }
+    let _ = p.expect(.KwFunction, "'function'")?
+    let is_gen: bool = p.eat_star()
+    let (saved_async, saved_no_await) = (p.in_async, p.no_await)
+    p.in_async = is_async
+    p.no_await = false
+    let name_res: Result<str, JsError> = try { if p.is_ident(p.peek_kind()) { p.expect_ident()? } else { "" } }
+    p.in_async = saved_async
+    p.no_await = saved_no_await
+    let name: str = name_res?
+    let outer_target: bool = p.allow_target
+    defer p.allow_target = outer_target
+    p.allow_target = true
+    let (params, has_rest, preamble) = parse_param_list_ex(mut p, is_async)?
+    let raw_body: u32 = parse_fn_body(mut p, is_async)?
+    let body: u32 = prepend_params(mut p, raw_body, move preamble)
+    p.spanned(body, start)
+    p.ast.add_expr(.FuncExpr { name, params, body, is_arrow_expr: false, is_async, is_gen, has_rest, binds_name: true })
+}
+
+/// Everything between the braces of a `class`.
+priv struct ClassBody {
+    ctor: u32
+    methods: Vec<ObjProp>
+    statics: Vec<ObjProp>
+    fields: Vec<u32>       // `this.x = init;` statements, run for each instance
+    static_init: Vec<u32>  // `this.x = init;` statements and `static { }` blocks, run once with `this` = the class
+}
+
+/// Lower a class field to `this.name = init;`, defining the property. With `computed`, `name` is the variable
+/// that holds the key.
+priv fn class_field_stmt(mut p: Parser, name: str, computed: bool, init: u32) -> u32 {
+    let this_e: u32 = p.ast.add_expr(.This)
+    let lhs: u32 = if computed {
+        let idx: u32 = p.ast.add_expr(.Ident { name: name.clone() })
+        p.ast.add_expr(.Index { obj: this_e, idx, optional: false })
+    } else {
+        p.ast.add_expr(.Member { obj: this_e, prop: name.clone(), optional: false })
+    }
+    let val: u32 = if init == NO_NODE { p.ast.add_expr(.Undefined) } else { init }
+    let asgn: u32 = p.ast.add_expr(.Assign { op: .Define, left: lhs, right: val })
+    p.ast.add_stmt(.ExprStmt { expr: asgn })
+}
+
+/// Member names a class body refuses. `special` marks an accessor, generator or async method.
+priv fn check_member_name(t: Token, name: str, is_static: bool, is_method: bool, special: bool) fails { JsError } {
+    if name == "constructor" && (!is_method || (special && !is_static)) {
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), if is_method { "class constructor may not be an accessor, a generator or async" } else { "classes may not have a field named 'constructor'" })
+    }
+    if is_static && name == "prototype" {
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "classes may not have a static property named 'prototype'")
+    }
+}
+
+/// `name` of the function of a member: `get x() {}` makes a function named "get x".
+priv fn member_fn_name(prefix: str, name: str) -> str {
+    if prefix.is_empty() { return name.clone() }
+    if prefix == ACC_GET { "get ${name}" } else { "set ${name}" }
+}
+
+// `get [k]() {}`: the slot name is the accessor prefix followed by the key as a string.
+priv fn computed_accessor_key(mut p: Parser, prefix: str, key: u32) -> u32 {
+    if prefix.is_empty() { return key }
+    let slot: u32 = p.ast.add_expr(.Template { parts: [prefix.clone(), ""], exprs: [key] })
+    p.ast.slot_names.insert(slot, 1u32)
+    slot
+}
+
+/// A shorthand or method named `__proto__` is an ordinary property: only `__proto__: value` sets the prototype.
+priv fn own_proto_prop(mut p: Parser, key: str, val: u32) -> ObjProp {
+    if key != "__proto__" { return ObjProp { key: key.clone(), val } }
+    let name: u32 = p.ast.add_expr(.Str { val: key.clone() })
+    ObjProp { key: "", val: p.ast.add_expr(.ComputedProp { key: name, val }) }
+}
+
+/// Parameters and body of a member of a class or an object, after its name at token `at`. Its text starts at byte `start`.
+@inline(never)
+priv fn parse_method(mut p: Parser, at: Token, start: u32, prefix: str, name: str, is_async: bool, is_gen: bool) -> u32 fails { JsError } {
+    let below: u64 = p.enter(350u64)?
+    defer p.stack_used = below
+    let outer_target: bool = p.allow_target
+    defer p.allow_target = outer_target
+    p.allow_target = true
+    let (params, has_rest, preamble) = parse_param_list_ex(mut p, is_async)?
+    check_accessor_params(at, prefix, params.len(), has_rest)?
+    let raw_body: u32 = parse_fn_body(mut p, is_async)?
+    let body: u32 = prepend_params(mut p, raw_body, move preamble)
+    p.spanned(body, start)
+    p.ast.add_expr(.FuncExpr { name: name.clone(), params, body, is_arrow_expr: false, is_async, is_gen, has_rest, binds_name: false })
+}
+
+priv fn check_accessor_params(t: Token, prefix: str, count: u64, has_rest: bool) fails { JsError } {
+    if prefix == ACC_GET && count != 0u64 {
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "a getter must not have parameters")
+    }
+    if prefix == ACC_SET && (count != 1u64 || has_rest) {
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "a setter must have exactly one parameter")
+    }
+}
+
+/// The class `name` from its `{` on.
+priv fn parse_class_body(mut p: Parser, name: str, super_name: str, exported: bool, anonymous: bool = false) -> u32 fails { JsError } {
+    let below: u64 = p.enter(2_350u64)?
+    defer p.stack_used = below
+    // The position alone would clash with the same class text at the same place in another script
+    // Error messages take the name of the class from it (`private_class`)
+    let id: str = "${p.src.len() * 0x1_0000_0000u64 + p.cur().start.to_u64()}.${if anonymous { "" } else { name }}"
+    let names: Vec<PrivateName> = p.scan_private_names()
+    let privates: ClassPrivates = ClassPrivates { brand: "${KEY_PRIVATE}${id}#", instance: false, methods: false, statics: false }
+    for n in names {
+        if n.is_static { privates.statics = true } else { privates.instance = true }
+        if !n.is_static && (n.is_method || n.is_accessor) { privates.methods = true }
+    }
+    let places: Vec<(str, u64)> = []
+    for i in 0u64..names.len() { places.push((names[i].name.clone(), i)) }
+    sort_names(mut places)
+    p.private_scopes.push(PrivateScope { id: move id, names, places })
+    let saved_strict: bool = p.strict_mode
+    p.strict_mode = true
+    let res: Result<ClassBody, JsError> = try parse_class_members(mut p)
+    p.strict_mode = saved_strict
+    p.private_scopes.truncate(p.private_scopes.len() - 1u64)
+    let ClassBody { ctor, methods, statics, fields, static_init } = res?
+    let cls_s: u32 = p.ast.add_stmt(.ClassDecl { name: name.clone(), super_name: super_name.clone(), ctor, methods, statics, fields, static_init, exported })
+    if privates.instance || privates.statics {
+        let idx: u32 = p.ast.class_private_list.len().to_u32()
+        p.ast.class_private_list.push(privates)
+        p.ast.class_privates.insert(cls_s, idx)
+    }
+    cls_s
+}
+
+@inline(never)
+priv fn parse_class_members_into(mut p: Parser, mut body: ClassBody, mut privates: Vec<str>) fails { JsError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        if p.peek_kind() == .Semi {
+            let _ = p.advance()
+            continue
+        }
+        let is_static: bool = if p.peek_kind() == .KwStatic && p.peek_at(1) != .LParen && p.peek_at(1) != .Eq && p.peek_at(1) != .Semi && p.peek_at(1) != .RBrace {
+            let _ = p.advance()
+            true
+        } else {
+            false
+        }
+        if is_static && p.peek_kind() == .LBrace {
+            let outer_target: bool = p.allow_target
+            defer p.allow_target = outer_target
+            p.allow_target = true
+            body.static_init.push(parse_body_in(mut p, true)?)
+            continue
+        }
+        let start: u32 = p.cur().start
+        let is_async: bool = if p.peek_kind() == .KwAsync && p.peek_at(1) != .LParen && p.peek_at(1) != .Eq && p.peek_at(1) != .Semi && p.peek_at(1) != .RBrace && !p.tokens[p.pos + 1].has_newline_before {
+            let _ = p.advance()
+            true
+        } else {
+            false
+        }
+        let is_gen: bool = p.eat_star()
+        // Contextual `get` / `set` accessor modifiers
+        let accessor_prefix: str = ""
+        if !is_async && !is_gen && p.peek_kind() == .Ident && p.peek_at(1) != .LParen && p.peek_at(1) != .Eq && p.peek_at(1) != .Semi && p.peek_at(1) != .RBrace {
+            if p.is_word(p.cur(), "get") {
+                let _ = p.advance()
+                accessor_prefix = ACC_GET
+            } else if p.is_word(p.cur(), "set") {
+                let _ = p.advance()
+                accessor_prefix = ACC_SET
+            }
+        }
+        // Method / field name: computed `[expr]`, string, number, or identifier/keyword
+        if p.peek_kind() == .LBracket {
+            let _ = p.advance()
+            let ke: u32 = parse_assign_expr(mut p)?
+            let _ = p.expect(.RBracket, "']'")?
+            if p.peek_kind() == .LParen || is_gen {
+                let at: Token = p.cur()
+                let fn_e: u32 = parse_method(mut p, at, start, accessor_prefix, "", is_async, is_gen)?
+                let key: u32 = computed_accessor_key(mut p, accessor_prefix, ke)
+                let cp: u32 = p.ast.add_expr(.ComputedProp { key, val: fn_e })
+                if is_static {
+                    body.statics.push(ObjProp { key: "", val: cp })
+                } else {
+                    body.methods.push(ObjProp { key: "", val: cp })
+                }
+                continue
+            }
+            if is_async || !accessor_prefix.is_empty() {
+                let t: Token = p.cur()
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "expected '(' after method name")
+            }
+            let key: str = p.next_tmp()
+            let kp: u32 = p.ast.add_expr(.ComputedProp { key: ke, val: NO_NODE })
+            if is_static { body.statics.push(ObjProp { key: key.clone(), val: kp }) } else { body.methods.push(ObjProp { key: key.clone(), val: kp }) }
+            let init_e: u32 = NO_NODE
+            if p.peek_kind() == .Eq {
+                let _ = p.advance()
+                let outer_target: bool = p.allow_target
+                defer p.allow_target = outer_target
+                p.allow_target = true
+                init_e = parse_assign_expr(mut p)?
+            }
+            let fs: u32 = class_field_stmt(mut p, key, true, init_e)
+            if is_static { body.static_init.push(fs) } else { body.fields.push(fs) }
+            p.end_stmt()?
+            continue
+        }
+        let name_tok: Token = p.cur()
+        let raw_name: str = if name_tok.kind == .PrivName { p.expect_member_name()? } else { p.parse_prop_key_str()? }
+        let shown_name: str = if name_tok.kind == .PrivName { p.tok_str(name_tok) } else { key_text(raw_name) }
+        if shown_name == "#constructor" { fail js_syntax_err(name_tok.line.to_u64(), name_tok.col.to_u64(), "classes may not have a private member named '#constructor'") }
+        if name_tok.kind == .PrivName {
+            // A getter and a setter may share a name, if both are static or neither is
+            if accessor_prefix != ACC_SET { privates.push("${shown_name} get") }
+            if accessor_prefix != ACC_GET { privates.push("${shown_name} set") }
+            if !accessor_prefix.is_empty() { privates.push(if is_static == (accessor_prefix == ACC_GET) { "${shown_name} 1" } else { "${shown_name} 2" }) }
+        }
+        check_member_name(name_tok, raw_name, is_static, p.peek_kind() == .LParen, is_async || is_gen || !accessor_prefix.is_empty())?
+        if p.peek_kind() == .LParen {
+            let first_expr: u32 = p.ast.exprs.len().to_u32()
+            let fn_e: u32 = parse_method(mut p, name_tok, start, accessor_prefix, member_fn_name(accessor_prefix, shown_name), is_async, is_gen)?
+            let mname: str = if accessor_prefix.is_empty() { raw_name } else { "${accessor_prefix}${raw_name}" }
+            if !is_static && accessor_prefix.is_empty() && mname == "constructor" {
+                if body.ctor != NO_NODE {
+                    fail js_syntax_err(name_tok.line.to_u64(), name_tok.col.to_u64(), "A class may only have one constructor")
+                }
+                body.ctor = fn_e
+                p.ast.ctor_first_expr.insert(fn_e, first_expr)
+            } else if is_static {
+                body.statics.push(ObjProp { key: mname, val: fn_e })
+            } else {
+                body.methods.push(ObjProp { key: mname, val: fn_e })
+            }
+        } else {
+            // Class field: `x = 1;` or `static count = 0;`
+            if is_async || is_gen || !accessor_prefix.is_empty() {
+                let t: Token = p.cur()
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "expected '(' after method name")
+            }
+            let init_e: u32 = if p.peek_kind() == .Eq {
+                let _ = p.advance()
+                let outer_target: bool = p.allow_target
+                defer p.allow_target = outer_target
+                p.allow_target = true
+                parse_named_value(mut p, shown_name)?
+            } else {
+                NO_NODE
+            }
+            let fs: u32 = class_field_stmt(mut p, raw_name, false, init_e)
+            if is_static { body.static_init.push(fs) } else { body.fields.push(fs) }
+            p.end_stmt()?
+        }
+    }
+    let end: Token = p.expect(.RBrace, "'}'")?
+    if first_repeat(privates) is .Some(d) { fail js_syntax_err(end.line.to_u64(), end.col.to_u64(), "Identifier '${d[..d.find(" ") ?? 0u64]}' has already been declared") }
+}
+
+priv fn parse_class_members(mut p: Parser) -> ClassBody fails { JsError } {
+    let body: ClassBody = ClassBody { ctor: NO_NODE, methods: [], statics: [], fields: [], static_init: [] }
+    let privates: Vec<str> = []
+    parse_class_members_into(mut p, mut body, mut privates)?
+    body
+}
+
+/// Whether the class at the current `class` token extends something other than a plain name.
+priv fn Parser.has_computed_heritage(p: Parser) -> bool {
+    let i: u64 = if p.peek_at(1) == .KwExtends { 1u64 } else { 2u64 }
+    p.peek_at(i) == .KwExtends && !(p.is_ident(p.peek_at(i + 1u64)) && p.peek_at(i + 2u64) == .LBrace)
+}
+
+priv fn parse_class_decl(mut p: Parser, exported: bool) -> u32 fails { JsError } {
+    let below: u64 = p.enter(650u64)?
+    defer p.stack_used = below
+    if p.has_computed_heritage() {
+        // `class A extends f(B) {}` is `let A = class A extends f(B) {}`
+        let nt: Token = p.tokens[p.pos + 1u64]
+        if !p.is_ident(nt.kind) { fail js_syntax_err(nt.line.to_u64(), nt.col.to_u64(), "expected identifier") }
+        let init: u32 = parse_class_expr(mut p)?
+        return p.ast.add_stmt(.VarDecl { kind: .Let, items: [VarDeclItem { name: p.tok_str(nt), init }], exported })
+    }
+    let start: u32 = p.cur().start
+    let _ = p.expect(.KwClass, "'class'")?
+    let name: str = p.expect_ident()?
+    let super_name: str = if p.peek_kind() == .KwExtends {
+        let _ = p.advance()
+        p.expect_ident_ref()?
+    } else {
+        ""
+    }
+    let cls_s: u32 = parse_class_body(mut p, name, super_name, exported)?
+    if !p.ast.src.is_empty() { p.ast.class_spans.insert(cls_s, p.span_from(start)) }
+    cls_s
+}
+
+priv fn parse_class_expr(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(700u64)?
+    defer p.stack_used = below
+    let start: u32 = p.cur().start
+    let _ = p.expect(.KwClass, "'class'")?
+    let anonymous: bool = !p.is_ident(p.peek_kind())
+    let name: str = if anonymous { p.next_tmp() } else { p.expect_ident()? }
+    let stmts: Vec<u32> = []
+    let super_name: str = if p.peek_kind() == .KwExtends {
+        let _ = p.advance()
+        let heritage: u32 = parse_call_member(mut p)?
+        if p.ast.exprs[heritage.to_u64()] is .Ident { name: sn } { sn.clone() } else {
+            let tmp: str = p.next_tmp()
+            stmts.push(p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: tmp.clone(), init: heritage }], exported: false }))
+            tmp
+        }
+    } else {
+        ""
+    }
+    let cls_s: u32 = parse_class_body(mut p, name, super_name, false, anonymous)?
+    if !p.ast.src.is_empty() { p.ast.class_spans.insert(cls_s, p.span_from(start)) }
+    if anonymous {
+        let idx: u32 = p.ast.name_pool.len().to_u32()
+        p.ast.name_pool.push("")
+        p.ast.class_names.insert(cls_s, idx)
+    }
+    // The class comes last, where `name_anonymous` and the compiler look for it
+    stmts.push(cls_s)
+    let body: u32 = p.ast.add_stmt(.Block { stmts })
+    let result: u32 = p.ast.add_expr(.Ident { name })
+    p.ast.add_expr(.StmtExpr { body, result })
+}
+
+/// The body of `if`, `else` or a loop, where a declaration needs its own block.
+priv fn parse_sub_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let t: Token = p.cur()
+    match t.kind {
+        .KwLet | .KwConst | .KwClass | .KwFunction => {},
+        .KwAsync if p.at_async_fn() => {},
+        _ => return parse_stmt(mut p)?,
+    }
+    fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "a declaration here needs a block")
+}
+
+priv fn parse_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(STMT_STACK)?
+    let line: u32 = p.cur().line
+    let start: u32 = p.cur().start
+    let res: Result<u32, JsError> = try parse_stmt_inner(mut p)
+    p.stack_used = below
+    let id: u32 = res?
+    p.ast.stmt_lines[id.to_u64()] = line
+    if !p.ast.src.is_empty() { note_place(mut p.ast.stmt_pos, id, start) }
+    id
+}
+
+priv fn parse_stmt_inner(mut p: Parser) -> u32 fails { JsError } {
+    let first: Token = p.cur()
+    if p.at_declaration() { return parse_declaration(mut p, false)? }
+    match first.kind {
+        .LBrace => parse_block(mut p)?,
+        .KwIf => parse_if(mut p)?,
+        .KwWhile => parse_while(mut p)?,
+        .KwDo => parse_do_while(mut p)?,
+        .KwFor => parse_for(mut p)?,
+        .KwSwitch => parse_switch(mut p)?,
+        .KwTry => parse_try(mut p)?,
+        _ if p.is_ident(first.kind) && p.peek_at(1) == .Colon => parse_labeled(mut p)?,
+        // `[a, b] = [b, a];` as a statement needs no result value, so lower it to a plain block.
+        // At top level the value may be the script's result, so keep the expression form there.
+        .LBracket if p.stack_used > p.limits.stack_base + STMT_STACK && p.is_destructuring_assign() => parse_pattern_stmt(mut p)?,
+        .KwImport if p.is_es_module && p.peek_at(1) != .Dot && p.peek_at(1) != .LParen => parse_plain_stmt(mut p)?,
+        .Semi | .KwExport | .KwReturn | .KwBreak | .KwContinue | .KwThrow => parse_plain_stmt(mut p)?,
+        .Ident if first.len == 8u32 && p.tok_str(first) == "debugger" => parse_empty(mut p)?,
+        _ => parse_expr_stmt(mut p)?,
+    }
+}
+
+/// A statement that has no others in it. They are apart because each call keeps room for its failure on the native stack.
+@inline(never)
+priv fn parse_plain_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(2_150u64)?
+    defer p.stack_used = below
+    let first: Token = p.cur()
+    match first.kind {
+        .KwImport if below > p.limits.stack_base + STMT_STACK => {
+            fail js_syntax_err(first.line.to_u64(), first.col.to_u64(), "'import' may only appear at the top level")
+        },
+        .KwImport => parse_import_stmt(mut p)?,
+        .KwExport if below > p.limits.stack_base + STMT_STACK => {
+            fail js_syntax_err(first.line.to_u64(), first.col.to_u64(), "'export' may only appear at the top level")
+        },
+        .KwExport if p.no_export => fail p.unexpected(first),
+        .KwExport => parse_export_stmt(mut p)?,
+        .KwReturn => parse_return(mut p)?,
+        .KwBreak | .KwContinue => parse_jump(mut p)?,
+        .KwThrow => parse_throw(mut p)?,
+        _ => parse_empty(mut p)?,
+    }
+}
+
+priv fn Parser.at_async_fn(p: Parser) -> bool {
+    p.peek_kind() == .KwAsync && p.peek_at(1) == .KwFunction && !p.tokens[p.pos + 1].has_newline_before
+}
+
+/// At a declaration other than `import` and `export`?
+priv fn Parser.at_declaration(p: Parser) -> bool {
+    match p.peek_kind() {
+        .KwLet | .KwConst | .KwVar | .KwFunction | .KwClass => true,
+        _ => p.at_async_fn(),
+    }
+}
+
+priv fn parse_declaration(mut p: Parser, exported: bool) -> u32 fails { JsError } {
+    match p.peek_kind() {
+        .KwClass => parse_class_decl(mut p, exported)?,
+        .KwFunction | .KwAsync => {
+            let is_async: bool = p.peek_kind() == .KwAsync
+            if is_async { let _ = p.advance() }
+            parse_func_decl(mut p, exported, is_async)?
+        },
+        _ => parse_var_stmt(mut p, exported)?,
+    }
+}
+
+// Statements nest, so each kind has a function of its own: `parse_stmt_inner` would need the native stack of all.
+
+priv fn parse_module_export_name(mut p: Parser) -> str fails { JsError } {
+    if p.is_es_module && p.peek_kind() == .Str {
+        let t: Token = p.advance()
+        return p.strings[t.str_idx.to_u64()].clone()
+    }
+    p.expect_ident_or_prop()?
+}
+
+priv fn parse_import_attrs(mut p: Parser) -> Vec<(str, str)> fails { JsError } {
+    let attrs: Vec<(str, str)> = []
+    let t: Token = p.cur()
+    if t.has_newline_before || !(p.is_word(t, "with") || p.is_word(t, "assert")) || p.peek_at(1) != .LBrace {
+        return attrs
+    }
+    let _ = p.advance()
+    let _ = p.advance()
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let kt: Token = p.cur()
+        let key: str = if kt.kind == .Str {
+            let _ = p.advance()
+            p.strings[kt.str_idx.to_u64()].clone()
+        } else {
+            p.expect_ident_or_prop()?
+        }
+        let _ = p.expect(.Colon, "':'")?
+        let vt: Token = p.expect(.Str, "string attribute value")?
+        let val: str = p.strings[vt.str_idx.to_u64()].clone()
+        for existing in attrs {
+            if existing.0 == key {
+                fail js_syntax_err(kt.line.to_u64(), kt.col.to_u64(), "Duplicate import attribute '$key'")
+            }
+        }
+        attrs.push((key, val))
+        if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    attrs
+}
+
+priv fn parse_named_imports(mut p: Parser, mut entries: Vec<(u8, str, str)>) fails { JsError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let first_tok: Token = p.cur()
+        let is_str_key: bool = first_tok.kind == .Str
+        let imported: str = parse_module_export_name(mut p)?
+        let local: str = if p.is_word(p.cur(), "as") {
+            let _ = p.advance()
+            p.expect_ident()?
+        } else {
+            if is_str_key {
+                fail js_syntax_err(first_tok.line.to_u64(), first_tok.col.to_u64(), "string import name requires 'as' binding")
+            }
+            check_binding_name(p, first_tok, imported)?
+            imported.clone()
+        }
+        entries.push((IMPORT_BINDING, imported, local))
+        if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+}
+
+@inline(never)
+priv fn parse_import_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(1_600u64)?
+    defer p.stack_used = below
+    let _ = p.advance() // `import`
+    if p.peek_kind() == .Str {
+        let st: Token = p.advance()
+        let spec: str = p.strings[st.str_idx.to_u64()].clone()
+        let attrs: Vec<(str, str)> = parse_import_attrs(mut p)?
+        p.end_stmt()?
+        p.ast.module_requests.push(ModuleRequest { specifier: spec, attributes: attrs })
+        return p.ast.add_stmt(.Empty)
+    }
+    let entries: Vec<(u8, str, str)> = []
+    if p.peek_kind() == .Star {
+        let _ = p.advance()
+        if !p.is_word(p.cur(), "as") { fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "expected 'as' after '*'") }
+        let _ = p.advance()
+        let ns_local: str = p.expect_ident()?
+        entries.push((IMPORT_NAMESPACE, "", ns_local))
+    } else if p.peek_kind() == .LBrace {
+        parse_named_imports(mut p, mut entries)?
+    } else {
+        let def_local: str = p.expect_ident()?
+        entries.push((IMPORT_BINDING, "default", def_local))
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+            if p.peek_kind() == .Star {
+                let _ = p.advance()
+                if !p.is_word(p.cur(), "as") { fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "expected 'as' after '*'") }
+                let _ = p.advance()
+                let ns_local: str = p.expect_ident()?
+                entries.push((IMPORT_NAMESPACE, "", ns_local))
+            } else if p.peek_kind() == .LBrace {
+                parse_named_imports(mut p, mut entries)?
+            } else {
+                fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "expected '*' or '{' after ',' in import")
+            }
+        }
+    }
+    let _ = p.expect(.KwFrom, "'from'")?
+    let st: Token = p.expect(.Str, "module specifier string")?
+    let spec: str = p.strings[st.str_idx.to_u64()].clone()
+    let attrs: Vec<(str, str)> = parse_import_attrs(mut p)?
+    p.end_stmt()?
+    let req_idx: u32 = p.ast.module_requests.len().to_u32()
+    p.ast.module_requests.push(ModuleRequest { specifier: spec, attributes: attrs })
+    for e in entries {
+        p.ast.module_imports.push(ImportEntry { request_idx: req_idx, kind: e.0, import_name: e.1.clone(), local_name: e.2.clone() })
+    }
+    p.ast.add_stmt(.Empty)
+}
+
+priv fn record_decl_exports(mut p: Parser, stmt_id: u32) {
+    match p.ast.stmts[stmt_id.to_u64()] {
+        .VarDecl { items, .. } => {
+            let names: Vec<str> = []
+            for it in items {
+                if !it.name.starts_with(TMP_PREFIX) { names.push(it.name.clone()) }
+            }
+            for n in names {
+                p.ast.module_exports.push(ExportEntry { kind: EXPORT_LOCAL, request_idx: 0u32, local_name: n.clone(), import_name: "", export_name: n.clone() })
+            }
+        },
+        .FuncDecl { name, .. } | .ClassDecl { name, .. } => {
+            let n: str = name.clone()
+            p.ast.module_exports.push(ExportEntry { kind: EXPORT_LOCAL, request_idx: 0u32, local_name: n.clone(), import_name: "", export_name: n })
+        },
+        _ => {},
+    }
+}
+
+priv fn parse_anon_default_func(mut p: Parser, is_async: bool) -> u32 fails { JsError } {
+    let start: u32 = if is_async { p.last_token().start } else { p.cur().start }
+    let _ = p.expect(.KwFunction, "'function'")?
+    let is_gen: bool = p.eat_star()
+    let outer_target: bool = p.allow_target
+    defer p.allow_target = outer_target
+    p.allow_target = true
+    let (params, has_rest, preamble) = parse_param_list_ex(mut p, is_async)?
+    let raw_body: u32 = parse_fn_body(mut p, is_async)?
+    let body: u32 = prepend_params(mut p, raw_body, move preamble)
+    p.spanned(body, start)
+    p.ast.add_stmt(.FuncDecl { name: VAR_ESM_DEFAULT, params, body, exported: false, is_async, is_gen, has_rest })
+}
+
+@inline(never)
+priv fn parse_export_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(1_600u64)?
+    defer p.stack_used = below
+    let _ = p.advance()
+    if p.at_declaration() {
+        let s: u32 = parse_declaration(mut p, true)?
+        if p.is_es_module { record_decl_exports(mut p, s) }
+        return s
+    }
+    match p.peek_kind() {
+        .Star if p.is_es_module => {
+            let _ = p.advance()
+            let as_name: Option<str> = if p.is_word(p.cur(), "as") {
+                let _ = p.advance()
+                .Some(parse_module_export_name(mut p)?)
+            } else {
+                .None
+            }
+            let _ = p.expect(.KwFrom, "'from'")?
+            let st: Token = p.expect(.Str, "module specifier string")?
+            let spec: str = p.strings[st.str_idx.to_u64()].clone()
+            let attrs: Vec<(str, str)> = parse_import_attrs(mut p)?
+            p.end_stmt()?
+            let req_idx: u32 = p.ast.module_requests.len().to_u32()
+            p.ast.module_requests.push(ModuleRequest { specifier: spec, attributes: attrs })
+            if as_name is .Some(export_name) {
+                p.ast.module_exports.push(ExportEntry { kind: EXPORT_STAR_AS, request_idx: req_idx, local_name: "", import_name: "", export_name })
+            } else {
+                p.ast.module_exports.push(ExportEntry { kind: EXPORT_STAR, request_idx: req_idx, local_name: "", import_name: "", export_name: "" })
+            }
+            p.ast.add_stmt(.Empty)
+        },
+        .KwDefault => {
+            let _ = p.advance()
+            // A named function or class is also a binding of the module
+            let async_fn: u64 = if p.peek_kind() == .KwAsync && p.peek_at(1) == .KwFunction && !p.tokens[p.pos + 1u64].has_newline_before { 1u64 } else { 0u64 }
+            let k: TokKind = p.peek_at(async_fn)
+            let name_at: u64 = if k == .KwFunction && p.peek_at(async_fn + 1u64) == .Star { async_fn + 2u64 } else { async_fn + 1u64 }
+            if (k == .KwFunction || k == .KwClass) && p.is_ident(p.peek_at(name_at)) {
+                let dname: str = p.tok_str(p.tokens[p.pos + name_at])
+                if p.is_es_module {
+                    p.ast.module_exports.push(ExportEntry { kind: EXPORT_LOCAL, request_idx: 0u32, local_name: dname, import_name: "", export_name: "default" })
+                } else {
+                    p.default_name = dname
+                }
+                if async_fn == 1u64 { let _ = p.advance() }
+                return if k == .KwClass { parse_class_decl(mut p, false)? } else { parse_func_decl(mut p, false, async_fn == 1u64)? }
+            }
+            if p.is_es_module && k == .KwFunction {
+                if async_fn == 1u64 { let _ = p.advance() }
+                p.ast.module_exports.push(ExportEntry { kind: EXPORT_LOCAL, request_idx: 0u32, local_name: VAR_ESM_DEFAULT, import_name: "", export_name: "default" })
+                return parse_anon_default_func(mut p, async_fn == 1u64)?
+            }
+            let e: u32 = if p.is_es_module { parse_assign_expr(mut p)? } else { parse_expr(mut p)? }
+            name_anonymous(mut p, e, "default")
+            p.end_stmt()?
+            if p.is_es_module {
+                p.ast.module_exports.push(ExportEntry { kind: EXPORT_LOCAL, request_idx: 0u32, local_name: VAR_ESM_DEFAULT, import_name: "", export_name: "default" })
+                return p.ast.add_stmt(.VarDecl { kind: .Const, items: [VarDeclItem { name: VAR_ESM_DEFAULT, init: e }], exported: false })
+            }
+            p.ast.add_stmt(.ExportDefault { expr: e })
+        },
+        .LBrace => parse_export_list(mut p)?,
+        _ => {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "unsupported export declaration")
+        },
+    }
+}
+
+@inline(never)
+priv fn parse_return(mut p: Parser) -> u32 fails { JsError } {
+    let at: Token = p.advance()
+    if p.no_return { fail js_syntax_err(at.line.to_u64(), at.col.to_u64(), "Illegal return statement") }
+    let next: Token = p.cur()
+    let arg: u32 = if next.kind == .Semi || next.kind == .RBrace || next.kind == .Eof || next.has_newline_before {
+        NO_NODE
+    } else {
+        parse_expr(mut p)?
+    }
+    p.end_stmt()?
+    p.ast.add_stmt(.Return { arg })
+}
+
+@inline(never)
+priv fn parse_if(mut p: Parser) -> u32 fails { JsError } {
+    // A loop, so that a long `else if` ladder does not count as deep nesting
+    let tests: Vec<(u32, u32)> = []
+    let alt: u32 = NO_NODE
+    loop {
+        p.check_budget()?
+        let _ = p.advance()
+        let _ = p.expect(.LParen, "'('")?
+        let cond: u32 = parse_expr(mut p)?
+        let _ = p.expect(.RParen, "')'")?
+        tests.push((cond, parse_sub_stmt(mut p)?))
+        if p.peek_kind() != .KwElse { break }
+        let _ = p.advance()
+        if p.peek_kind() != .KwIf {
+            alt = parse_sub_stmt(mut p)?
+            break
+        }
+    }
+    for i in 0u64..tests.len() {
+        let t: (u32, u32) = tests[tests.len() - 1u64 - i]
+        alt = p.ast.add_stmt(.If { cond: t.0, cons: t.1, alt })
+    }
+    alt
+}
+
+@inline(never)
+priv fn parse_while(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let _ = p.expect(.LParen, "'('")?
+    let cond: u32 = parse_expr(mut p)?
+    let _ = p.expect(.RParen, "')'")?
+    let body: u32 = parse_sub_stmt(mut p)?
+    p.ast.add_stmt(.While { cond, body })
+}
+
+@inline(never)
+priv fn parse_do_while(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let body: u32 = parse_sub_stmt(mut p)?
+    let _ = p.expect(.KwWhile, "'while'")?
+    let _ = p.expect(.LParen, "'('")?
+    let cond: u32 = parse_expr(mut p)?
+    let _ = p.expect(.RParen, "')'")?
+    if p.peek_kind() == .Semi { let _ = p.advance() } // optional here, even on the same line
+    p.ast.add_stmt(.DoWhile { body, cond })
+}
+
+/// Behind the `(` of a `for`: does it go over the items or names of something? Then there is no `;` in the head.
+/// Parsing the head as one kind of loop and then as the other would take twice as long for each loop inside of it.
+priv fn Parser.at_loop_over(p: Parser) -> bool {
+    let depth: u64 = 0u64
+    let conds: u64 = 0u64   // between a `?` and its `:`, an `in` may stand in a head with `;`
+    for i in p.pos..p.tokens.len() {
+        match p.tokens[i].kind {
+            .LParen | .LBracket | .LBrace => { depth += 1u64 },
+            .RParen | .RBracket | .RBrace => {
+                if depth == 0u64 { return true }
+                depth -= 1u64
+            },
+            .Question if depth == 0u64 => { conds += 1u64 },
+            .Colon if depth == 0u64 && conds > 0u64 => { conds -= 1u64 },
+            .KwIn if depth == 0u64 && conds == 0u64 => return true,
+            .Semi if depth == 0u64 => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn Parser.no_loop_over(p: Parser, is_await: bool) -> JsError {
+    let t: Token = p.cur()
+    js_syntax_err(t.line.to_u64(), t.col.to_u64(), if is_await { "expected 'of' in a for-await loop" } else { "expected ';', 'of' or 'in' in the head of a loop" })
+}
+
+@inline(never)
+priv fn parse_for(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(2_300u64)?
+    defer p.stack_used = below
+    let _ = p.advance()
+    let is_await: bool = p.peek_kind() == .KwAwait
+    if is_await {
+        p.check_await()?
+        let _ = p.advance()
+    }
+    let _ = p.expect(.LParen, "'('")?
+    let k: TokKind = p.peek_kind()
+    let is_decl: bool = k == .KwLet || k == .KwConst || k == .KwVar
+    if !p.at_loop_over() {
+        if is_await { fail p.no_loop_over(true) }
+    } else if is_decl {
+        let vk: VarKind = var_kind(k)
+        let _ = p.advance()
+        // Detect `for (const/let/var pat of/in expr)` (supports `[a, b]` and `{ x, y }` too!)
+        let is_pat_start: bool = p.peek_kind() == .LBracket || p.peek_kind() == .LBrace
+        let pat_id: u32 = if is_pat_start {
+            let saved: bool = p.pat_assign
+            p.pat_assign = false
+            let pr: Result<u32, JsError> = try parse_pattern(mut p, false)
+            p.pat_assign = saved
+            pr?
+        } else {
+            let nm: str = p.expect_ident()?
+            p.add_pat(.Ident { name: nm })
+        }
+        if p.peek_kind() == .KwOf || (p.peek_kind() == .KwIn && !is_await) {
+            let is_in: bool = p.peek_kind() == .KwIn
+            let _ = p.advance()
+            let raw_iter: u32 = if is_in { parse_expr(mut p)? } else { parse_assign_expr(mut p)? }
+            let iter: u32 = if is_in {
+                p.ast.add_expr(.Unary { op: .EnumKeys, arg: raw_iter })
+            } else {
+                raw_iter
+            }
+            let _ = p.expect(.RParen, "')'")?
+            let raw_body: u32 = parse_sub_stmt(mut p)?
+            if !is_pat_start && p.pats[pat_id.to_u64()] is .Ident { name } {
+                return p.ast.add_stmt(.ForOf { kind: vk, name: name.clone(), iter, body: raw_body, is_await })
+            }
+            let loop_tmp: str = p.next_tmp()
+            let items: Vec<VarDeclItem> = []
+            let lref: u32 = p.ast.add_expr(.Ident { name: loop_tmp.clone() })
+            desugar_pat_into_items(mut p, pat_id, lref, mut items)
+            let decl_s: u32 = p.ast.add_stmt(.VarDecl { kind: vk, items, exported: false })
+            // The loop body keeps a scope of its own and may shadow the loop variables
+            let body: u32 = p.ast.add_stmt(.Block { stmts: [decl_s, raw_body] })
+            return p.ast.add_stmt(.ForOf { kind: .Const, name: loop_tmp, iter, body, is_await })
+        }
+        fail p.no_loop_over(is_await)
+    } else if k == .KwAsync && p.peek_at(1) == .KwOf && p.peek_at(2) != .Arrow && !is_await {
+        let t: Token = p.cur()
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "a for-of loop may not start with 'async of'")
+    } else {
+        // Bare `for (x of expr)`, `for (k in obj)`, `for ([a, b] of pairs)`, `for ({ x } of items)`
+        let pat_id: u32 = parse_assign_pattern(mut p)?
+        if (p.peek_kind() == .KwOf || (p.peek_kind() == .KwIn && !is_await)) {
+            let is_in: bool = p.peek_kind() == .KwIn
+            let _ = p.advance()
+            let raw_iter: u32 = if is_in { parse_expr(mut p)? } else { parse_assign_expr(mut p)? }
+            let iter: u32 = if is_in {
+                p.ast.add_expr(.Unary { op: .EnumKeys, arg: raw_iter })
+            } else {
+                raw_iter
+            }
+            let _ = p.expect(.RParen, "')'")?
+            let raw_body: u32 = parse_sub_stmt(mut p)?
+            let loop_tmp: str = p.next_tmp()
+            let assigns: Vec<u32> = []
+            let lref: u32 = p.ast.add_expr(.Ident { name: loop_tmp.clone() })
+            desugar_pat_into_assigns(mut p, pat_id, lref, mut assigns)
+            assigns.push(raw_body)
+            let body: u32 = p.ast.add_stmt(.Block { stmts: assigns })
+            return p.ast.add_stmt(.ForOf { kind: .Const, name: loop_tmp, iter, body, is_await })
+        }
+        fail p.no_loop_over(is_await)
+    }
+    let init_stmt: u32 = if p.peek_kind() == .Semi {
+        let _ = p.advance()
+        NO_NODE
+    } else if is_decl {
+        let vk: VarKind = var_kind(k)
+        let _ = p.advance()
+        let items: Vec<VarDeclItem> = parse_var_decl_items(mut p)?
+        if vk == .Const { check_const_init(p, items)? }
+        let _ = p.expect(.Semi, "';'")?
+        p.ast.add_stmt(.VarDecl { kind: vk, items, exported: false })
+    } else {
+        let e: u32 = parse_expr(mut p)?
+        let _ = p.expect(.Semi, "';'")?
+        p.ast.add_stmt(.ExprStmt { expr: e })
+    }
+    let cond: u32 = if p.peek_kind() == .Semi {
+        NO_NODE
+    } else {
+        parse_expr(mut p)?
+    }
+    let _ = p.expect(.Semi, "';'")?
+    let update: u32 = if p.peek_kind() == .RParen {
+        NO_NODE
+    } else {
+        parse_expr(mut p)?
+    }
+    let _ = p.expect(.RParen, "')'")?
+    let body: u32 = parse_sub_stmt(mut p)?
+    p.ast.add_stmt(.For { init_stmt, cond, update, body })
+}
+
+@inline(never)
+priv fn parse_switch(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let _ = p.expect(.LParen, "'('")?
+    let disc: u32 = parse_expr(mut p)?
+    let _ = p.expect(.RParen, "')'")?
+    let _ = p.expect(.LBrace, "'{'")?
+    let cases: Vec<SwitchCase> = []
+    let has_default: bool = false
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let cond: u32 = if p.peek_kind() == .KwCase {
+            let _ = p.advance()
+            let e: u32 = parse_expr(mut p)?
+            let _ = p.expect(.Colon, "':'")?
+            e
+        } else {
+            let dt: Token = p.expect(.KwDefault, "'case' or 'default'")?
+            if has_default {
+                fail js_syntax_err(dt.line.to_u64(), dt.col.to_u64(), "More than one default clause in switch statement")
+            }
+            has_default = true
+            let _ = p.expect(.Colon, "':'")?
+            NO_NODE
+        }
+        let body: Vec<u32> = []
+        while p.peek_kind() != .KwCase && p.peek_kind() != .KwDefault && p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+            let s: u32 = parse_stmt(mut p)?
+            body.push(s)
+        }
+        cases.push(SwitchCase { cond, body })
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    let all: Vec<u32> = []
+    for sc in cases { for s in sc.body { all.push(s) } }
+    check_block_functions(p, all)?
+    p.ast.add_stmt(.Switch { disc, cases })
+}
+
+@inline(never)
+priv fn parse_try(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let body: u32 = parse_block(mut p)?
+    let handler: (str, u32) = if p.peek_kind() == .KwCatch { parse_catch(mut p)? } else { ("", NO_NODE) }
+    let finally_body: u32 = NO_NODE
+    if p.peek_kind() == .KwFinally {
+        let _ = p.advance()
+        finally_body = parse_block(mut p)?
+    }
+    if handler.1 == NO_NODE && finally_body == NO_NODE {
+        let t: Token = p.cur()
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Missing catch or finally after try")
+    }
+    p.ast.add_stmt(.Try { body, catch_name: handler.0, catch_body: handler.1, finally_body })
+}
+
+/// From `catch` on: the name bound to what was thrown, and the block.
+@inline(never)
+priv fn parse_catch(mut p: Parser) -> (str, u32) fails { JsError } {
+    let below: u64 = p.enter(1_300u64)?
+    defer p.stack_used = below
+    let at: Token = p.advance()
+    let catch_name: str = ""
+    let names: Vec<str> = []
+    let catch_preamble: Vec<u32> = []
+    if p.peek_kind() == .LParen {
+        let _ = p.advance()
+        if p.peek_kind() == .LBrace || p.peek_kind() == .LBracket {
+            let pat_id: u32 = parse_pattern(mut p, false)?
+            let ctmp: str = p.next_tmp()
+            catch_name = ctmp.clone()
+            let items: Vec<VarDeclItem> = []
+            let cref: u32 = p.ast.add_expr(.Ident { name: ctmp })
+            desugar_pat_into_items(mut p, pat_id, cref, mut items)
+            for it in items { names.push(it.name.clone()) }
+            catch_preamble.push(p.ast.add_stmt(.VarDecl { kind: .Let, items, exported: false }))
+        } else {
+            catch_name = p.expect_ident()?
+        }
+        let _ = p.expect(.RParen, "')'")?
+    }
+    names.push(catch_name.clone())
+    let raw_cb: u32 = parse_block(mut p)?
+    if p.ast.stmts[raw_cb.to_u64()] is .Block { stmts } {
+        let seen: Set<str> = Set.new()
+        for nm in names { let _ = seen.insert(nm.clone()) }
+        for s in stmts {
+            let bound: Vec<str> = if p.ast.stmts[s.to_u64()] is .FuncDecl { name, .. } { [name.clone()] } else { lexical_names(p.ast, s) }
+            for b in bound {
+                if seen.contains(b) {
+                    fail js_syntax_err(at.line.to_u64(), at.col.to_u64(), "Identifier '$b' has already been declared")
+                }
+            }
+        }
+    }
+    if catch_preamble.is_empty() { return (catch_name, raw_cb) }
+    // The pattern does not see what the block declares
+    catch_preamble.push(raw_cb)
+    (catch_name, p.ast.add_stmt(.Block { stmts: catch_preamble }))
+}
+
+@inline(never)
+priv fn parse_throw(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let next: Token = p.cur()
+    if next.has_newline_before {
+        fail js_syntax_err(next.line.to_u64(), next.col.to_u64(), "Illegal newline after throw")
+    }
+    let arg: u32 = parse_expr(mut p)?
+    p.end_stmt()?
+    p.ast.add_stmt(.Throw { arg })
+}
+
+@inline(never)
+priv fn parse_labeled(mut p: Parser) -> u32 fails { JsError } {
+    let label: str = p.expect_ident_ref()?
+    let _ = p.advance()
+    let body: u32 = parse_sub_stmt(mut p)?
+    p.ast.add_stmt(.Labeled { label, body })
+}
+
+/// `[a, b] = [b, a];`, as a plain block.
+@inline(never)
+priv fn parse_pattern_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let pat_id: u32 = parse_assign_pattern(mut p)?
+    let _ = p.expect(.Eq, "'='")?
+    let rhs: u32 = parse_assign_expr(mut p)?
+    if p.peek_kind() == .Comma {
+        let first: u32 = desugar_destructuring_assign_expr(mut p, pat_id, rhs)
+        let e: u32 = parse_comma_tail(mut p, first)?
+        p.end_stmt()?
+        return p.ast.add_stmt(.ExprStmt { expr: e })
+    }
+    p.end_stmt()?
+    let stmts: Vec<u32> = []
+    desugar_pat_into_assigns(mut p, pat_id, rhs, mut stmts)
+    p.ast.add_stmt(.Block { stmts })
+}
+
+/// `;`, or `debugger`: there is none to stop in.
+@inline(never)
+priv fn parse_empty(mut p: Parser) -> u32 fails { JsError } {
+    if p.advance().kind != .Semi { p.end_stmt()? }
+    p.ast.add_stmt(.Empty)
+}
+
+@inline(never)
+priv fn parse_expr_stmt(mut p: Parser) -> u32 fails { JsError } {
+    let e: u32 = parse_expr(mut p)?
+    p.end_stmt()?
+    p.ast.add_stmt(.ExprStmt { expr: e })
+}
+
+/// `break;`, `continue;` and their labelled forms.
+@inline(never)
+priv fn parse_jump(mut p: Parser) -> u32 fails { JsError } {
+    let is_break: bool = p.advance().kind == .KwBreak
+    let label: str = if p.is_ident(p.peek_kind()) && !p.cur().has_newline_before { p.expect_ident_ref()? } else { "" }
+    p.end_stmt()?
+    if !label.is_empty() { return p.ast.add_stmt(.Jump { label, is_break }) }
+    p.ast.add_stmt(if is_break { .Break } else { .Continue })
+}
+
+/// `export { a, b as c };` and `export { a, b as c } from 'mod';`
+priv fn parse_export_list(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let bindings: Vec<(str, str)> = []
+    let str_locals: Vec<bool> = []
+    let first_tok: Token = p.cur()
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let is_str: bool = p.peek_kind() == .Str
+        let local: str = parse_module_export_name(mut p)?
+        let exported: str = if p.is_word(p.cur(), "as") {
+            let _ = p.advance()
+            parse_module_export_name(mut p)?
+        } else {
+            local.clone()
+        }
+        bindings.push((local, exported))
+        str_locals.push(is_str)
+        if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    if p.peek_kind() == .KwFrom {
+        if !p.is_es_module {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "modules are not linked, so 'export ... from' is not supported")
+        }
+        let _ = p.advance()
+        let st: Token = p.expect(.Str, "module specifier string")?
+        let spec: str = p.strings[st.str_idx.to_u64()].clone()
+        let attrs: Vec<(str, str)> = parse_import_attrs(mut p)?
+        p.end_stmt()?
+        let req_idx: u32 = p.ast.module_requests.len().to_u32()
+        p.ast.module_requests.push(ModuleRequest { specifier: spec, attributes: attrs })
+        for b in bindings {
+            p.ast.module_exports.push(ExportEntry { kind: EXPORT_INDIRECT, request_idx: req_idx, local_name: "", import_name: b.0.clone(), export_name: b.1.clone() })
+        }
+        return p.ast.add_stmt(.Empty)
+    }
+    p.end_stmt()?
+    if p.is_es_module {
+        for i in 0u64..bindings.len() {
+            if str_locals[i] {
+                fail js_syntax_err(first_tok.line.to_u64(), first_tok.col.to_u64(), "string export name requires 'from' clause")
+            }
+            p.ast.module_exports.push(ExportEntry { kind: EXPORT_LOCAL, request_idx: 0u32, local_name: bindings[i].0.clone(), import_name: "", export_name: bindings[i].1.clone() })
+        }
+        return p.ast.add_stmt(.Empty)
+    }
+    p.ast.add_stmt(.ExportList { bindings })
+}
+
+priv fn parse_expr(mut p: Parser) -> u32 fails { JsError } {
+    let first: u32 = parse_assign_expr(mut p)?
+    parse_comma_tail(mut p, first)?
+}
+
+/// What follows `first` in `first, b, c`.
+priv fn parse_comma_tail(mut p: Parser, first: u32) -> u32 fails { JsError } {
+    let left: u32 = first
+    while p.peek_kind() == .Comma {
+        let _ = p.advance()
+        let right: u32 = parse_assign_expr(mut p)?
+        left = p.ast.add_expr(.Comma { left, right })
+    }
+    left
+}
+
+priv fn tok_to_assign_op(k: TokKind) -> Option<AssignOp> {
+    match k {
+        .Eq => .Some(.Assign),
+        .PlusEq => .Some(.AddAssign),
+        .MinusEq => .Some(.SubAssign),
+        .StarEq => .Some(.MulAssign),
+        .StarStarEq => .Some(.PowAssign),
+        .SlashEq => .Some(.DivAssign),
+        .PercentEq => .Some(.ModAssign),
+        .AmpEq => .Some(.BitAndAssign),
+        .PipeEq => .Some(.BitOrAssign),
+        .CaretEq => .Some(.BitXorAssign),
+        .ShlEq => .Some(.ShlAssign),
+        .ShrEq => .Some(.ShrAssign),
+        .UShrEq => .Some(.UShrAssign),
+        .AmpAmpEq => .Some(.AndAssign),
+        .PipePipeEq => .Some(.OrAssign),
+        .NullishEq => .Some(.NullishAssign),
+        _ => .None,
+    }
+}
+
+priv fn parse_arrow_body(mut p: Parser, move params: Vec<str>, is_async: bool, has_rest: bool, move preamble: Vec<u32>, start: u32) -> u32 fails { JsError } {
+    let _ = p.expect(.Arrow, "'=>'")?
+    if p.peek_kind() == .LBrace {
+        let raw_body: u32 = parse_fn_body(mut p, is_async)?
+        let body: u32 = prepend_params(mut p, raw_body, move preamble)
+        p.spanned(body, start)
+        p.ast.add_expr(.FuncExpr { name: "", params, body, is_arrow_expr: true, is_async, is_gen: false, has_rest, binds_name: false })
+    } else {
+        let (in_async, no_await) = (p.in_async, p.no_await)
+        p.in_async = is_async
+        p.no_await = false
+        let at: u32 = p.cur().start
+        let res: Result<u32, JsError> = try parse_assign_expr(mut p)
+        p.in_async = in_async
+        p.no_await = no_await
+        let ret: u32 = p.ast.add_stmt(.Return { arg: res? })
+        if !p.ast.src.is_empty() { note_place(mut p.ast.stmt_pos, ret, at) }
+        let body: u32 = prepend_params(mut p, ret, move preamble)
+        p.spanned(body, start)
+        p.ast.add_expr(.FuncExpr { name: "", params, body, is_arrow_expr: true, is_async, is_gen: false, has_rest, binds_name: false })
+    }
+}
+
+priv fn parse_assign_expr(mut p: Parser) -> u32 fails { JsError } {
+    p.check_budget()?
+    let below: u64 = p.enter(1_000u64)?
+    let res: Result<u32, JsError> = try parse_assign_expr_inner(mut p)
+    p.stack_used = below
+    res?
+}
+
+/// At an `await`.
+priv fn Parser.check_await(p: Parser) fails { JsError } {
+    let t: Token = p.cur()
+    if p.no_await { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "await is not allowed in parameters or static blocks") }
+}
+
+/// `yield`, `yield value` or `yield* iterable`.
+priv fn parse_yield(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let next: Token = p.cur()
+    let bare: bool = next.has_newline_before || match next.kind {
+        .RParen | .RBracket | .RBrace | .Comma | .Semi | .Colon | .KwIn | .KwOf | .TplMid | .TplTail | .Eof => true,
+        _ => false,
+    }
+    if bare {
+        let arg: u32 = p.ast.add_expr(.Undefined)
+        return p.ast.add_expr(.Unary { op: .Yield, arg })
+    }
+    let op: UnaryOp = if p.eat_star() { .YieldStar } else { .Yield }
+    let arg: u32 = parse_assign_expr(mut p)?
+    p.ast.add_expr(.Unary { op, arg })
+}
+
+/// What starts like nothing else: `yield`, an arrow function or an assignment to a pattern.
+@inline(never)
+priv fn parse_assign_start(mut p: Parser) -> Option<u32> fails { JsError } {
+    let below: u64 = p.enter(1_650u64)?
+    defer p.stack_used = below
+    let start: u32 = p.cur().start
+    // A reserved word: code outside a generator that uses it is refused later
+    if p.peek_kind() == .Ident && p.cur().len == 5u32 && p.tok_str(p.cur()) == "yield" { return .Some(parse_yield(mut p)?) }
+    // Async arrow: `async x => ...` or `async (a, b) => ...`
+    if p.peek_kind() == .KwAsync && p.pos + 1 < p.tokens.len() && !p.tokens[p.pos + 1].has_newline_before {
+        if is_ident_like(p.peek_at(1)) && p.peek_at(2) == .Arrow && !p.tokens[p.pos + 2].has_newline_before {
+            let _ = p.advance()
+            let (saved_async, saved_no_await) = (p.in_async, p.no_await)
+            p.in_async = true
+            p.no_await = true
+            let name_res: Result<str, JsError> = try p.expect_ident()
+            p.in_async = saved_async
+            p.no_await = saved_no_await
+            let name: str = name_res?
+            p.simple_params = true
+            return .Some(parse_arrow_body(mut p, [name], true, false, [], start)?)
+        }
+        if p.is_arrow_params_at(p.pos + 1) {
+            let _ = p.advance()
+            let (params, has_rest, preamble) = parse_arrow_param_list_ex(mut p, true)?
+            return .Some(parse_arrow_body(mut p, move params, true, has_rest, move preamble, start)?)
+        }
+    }
+    // Check single-param arrow: `x => ...` (no LineTerminator before `=>`)
+    if p.is_ident(p.peek_kind()) && p.peek_at(1) == .Arrow && !p.tokens[p.pos + 1].has_newline_before {
+        let name: str = p.expect_ident()?
+        p.simple_params = true
+        return .Some(parse_arrow_body(mut p, [name], false, false, [], start)?)
+    }
+    // Check multi/zero-param arrow: `(a, b) => ...`
+    if p.is_arrow_params() {
+        let (params, has_rest, preamble) = parse_arrow_param_list_ex(mut p, false)?
+        return .Some(parse_arrow_body(mut p, move params, false, has_rest, move preamble, start)?)
+    }
+    // Check destructuring assignment expression: `[a, b] = rhs` or `({ x, y } = rhs)`
+    if p.is_destructuring_assign() {
+        let pat_id: u32 = parse_assign_pattern(mut p)?
+        let _ = p.expect(.Eq, "'='")?
+        let rhs: u32 = parse_assign_expr(mut p)?
+        return .Some(desugar_destructuring_assign_expr(mut p, pat_id, rhs))
+    }
+    .None
+}
+
+priv fn parse_assign_expr_inner(mut p: Parser) -> u32 fails { JsError } {
+    match parse_assign_start(mut p)? {
+        .Some(e) => e,
+        .None => {
+            let left: u32 = parse_short_circuit(mut p)?
+            if p.peek_kind() == .Question { left = parse_cond_expr(mut p, left)? }
+            parse_assign_rest(mut p, left)?
+        },
+    }
+}
+
+/// The property `e` as V8 names a function that is assigned to it: `a.b` for `a.b` and `a.prototype.b`.
+priv fn target_label(ast: Ast, e: u32) -> str {
+    let parts: Vec<str> = []
+    let at: u32 = e
+    for _ in 0u64..32u64 {
+        match ast.exprs[at.to_u64()] {
+            .Member { obj, prop, .. } => {
+                if prop != "prototype" { parts.push(prop.clone()) }
+                at = obj
+            },
+            .Index { obj, idx, .. } => {
+                parts.push(if ast.exprs[idx.to_u64()] is .Str { val } { val.clone() } else { "<computed>" })
+                at = obj
+            },
+            .Call { callee, .. } => at = callee,
+            .Ident { name } => { parts.push(name.clone()); break },
+            _ => break,
+        }
+    }
+    parts.reverse()
+    std.text.join(parts, ".")
+}
+
+/// Remember for stack traces that the functions without a name that `e` can give are assigned to `label`.
+priv fn guess_name(mut p: Parser, e: u32, label: str) {
+    if label.is_empty() || is_internal_name(label) { return }
+    let todo: Vec<u32> = [e]
+    for _ in 0u64..64u64 {
+        if todo.is_empty() { return }
+        let at: u32 = todo.pop() ?? NO_NODE
+        match p.ast.exprs[at.to_u64()] {
+            .FuncExpr { name: "", body, .. } => {
+                if p.ast.fn_names.contains(at) { continue }
+                // `a.b = a.c = function` is called `a.b.a.c`
+                let name: str = if p.ast.fn_guesses.lookup(body) is .Some(ni) { "${label}.${p.ast.name_pool[ni.to_u64()]}" } else { label.clone() }
+                p.ast.name_pool.push(move name)
+                p.ast.fn_guesses.insert(body, p.ast.name_pool.len().to_u32() - 1u32)
+            },
+            .Assign { op: .Assign, right, .. } => todo.push(right),
+            .Comma { right, .. } => todo.push(right),
+            .Binary { op, left, right } if op == .And || op == .Or || op == .Nullish => { todo.push(left); todo.push(right) },
+            .Cond { cons, alt, .. } => { todo.push(cons); todo.push(alt) },
+            .ArrayLit { elems } => for x in elems { if x != NO_NODE { todo.push(x) } },
+            _ => {},
+        }
+    }
+}
+
+/// The operator and the value of an assignment to `left`, if there is one.
+priv fn parse_assign_rest(mut p: Parser, left: u32) -> u32 fails { JsError } {
+    let op: AssignOp = match tok_to_assign_op(p.peek_kind()) {
+        .Some(op) => op,
+        .None => return left,
+    }
+    let at: Token = p.advance()
+    if is_optional_expr(p.ast, left) {
+        fail js_syntax_err(at.line.to_u64(), at.col.to_u64(), "Invalid left-hand side in assignment")
+    }
+    check_assign_target(p, at, left)?
+    let right: u32 = parse_assign_expr(mut p)?
+    if op == .Assign || op == .AndAssign || op == .OrAssign || op == .NullishAssign {
+        let target: str = if p.ast.exprs[left.to_u64()] is .Ident { name } { name.clone() } else { "" }
+        if !target.is_empty() { name_anonymous(mut p, right, target) } else if !p.ast.src.is_empty() { guess_name(mut p, right, target_label(p.ast, left)) }
+    }
+    p.placed(p.ast.add_expr(.Assign { op, left, right }), at.start)
+}
+
+/// At the `?` after `first`. A loop, so that a long `a ? b : c ? d : ...` does not count as deep nesting.
+priv fn parse_cond_expr(mut p: Parser, first: u32) -> u32 fails { JsError } {
+    let tests: Vec<(u32, u32)> = []
+    let last: u32 = first
+    while p.peek_kind() == .Question {
+        p.check_budget()?
+        let _ = p.advance()
+        let cons: u32 = parse_assign_expr(mut p)?
+        let _ = p.expect(.Colon, "':'")?
+        tests.push((last, cons))
+        if parse_assign_start(mut p)? is .Some(e) {
+            last = e
+            break
+        }
+        last = parse_short_circuit(mut p)?
+    }
+    last = parse_assign_rest(mut p, last)?
+    for i in 0u64..tests.len() {
+        let t: (u32, u32) = tests[tests.len() - 1u64 - i]
+        last = p.ast.add_expr(.Cond { cond: t.0, cons: t.1, alt: last })
+    }
+    last
+}
+
+/// ES2020 ShortCircuitExpression: disallows unparenthesized mixing of `??` with `&&` or `||`.
+priv fn parse_short_circuit(mut p: Parser) -> u32 fails { JsError } {
+    let left: u32 = parse_binary(mut p, 4)?
+    let k: TokKind = p.peek_kind()
+    if k == .Nullish {
+        while p.peek_kind() == .Nullish {
+            let _ = p.advance()
+            p.check_budget()?
+            let below: u64 = p.enter(550u64)?
+            let right_res: Result<u32, JsError> = try parse_binary(mut p, 4)
+            p.stack_used = below
+            let right: u32 = right_res?
+            left = p.ast.add_expr(.Binary { op: .Nullish, left, right })
+        }
+        if p.peek_kind() == .PipePipe || p.peek_kind() == .AmpAmp {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "cannot mix '??' with '&&' or '||' without parentheses")
+        }
+        return left
+    }
+    if k == .PipePipe || k == .AmpAmp {
+        left = parse_binary_tail(mut p, left, 2, false)?
+        if p.peek_kind() == .Nullish {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "cannot mix '??' with '&&' or '||' without parentheses")
+        }
+    }
+    left
+}
+
+priv fn bin_prec(k: TokKind) -> u64 {
+    match k {
+        .Nullish => 1,
+        .PipePipe => 2,
+        .AmpAmp => 3,
+        .Pipe => 4,
+        .Caret => 5,
+        .Amp => 6,
+        .EqEq | .BangEq | .EqEqEq | .BangEqEq => 7,
+        .Lt | .LtEq | .Gt | .GtEq | .KwIn | .KwInstanceof => 8,
+        .Shl | .Shr | .UShr => 9,
+        .Plus | .Minus => 10,
+        .Star | .Slash | .Percent => 11,
+        .StarStar => 12,
+        _ => 0,
+    }
+}
+
+priv fn tok_to_bin_op(k: TokKind) -> BinOp {
+    match k {
+        .Nullish => .Nullish,
+        .PipePipe => .Or,
+        .AmpAmp => .And,
+        .Pipe => .BitOr,
+        .Caret => .BitXor,
+        .Amp => .BitAnd,
+        .EqEq => .Eq,
+        .BangEq => .Ne,
+        .EqEqEq => .StrictEq,
+        .BangEqEq => .StrictNe,
+        .Lt => .Lt,
+        .LtEq => .Le,
+        .Gt => .Gt,
+        .GtEq => .Ge,
+        .KwIn => .In,
+        .KwInstanceof => .Instanceof,
+        .Shl => .Shl,
+        .Shr => .Shr,
+        .UShr => .UShr,
+        .Plus => .Add,
+        .Minus => .Sub,
+        .Star => .Mul,
+        .Slash => .Div,
+        .Percent => .Mod,
+        .StarStar => .Pow,
+        _ => .Add,
+    }
+}
+
+priv fn parse_binary(mut p: Parser, min_prec: u64) -> u32 fails { JsError } {
+    let unary_start: bool = match p.peek_kind() {
+        .Minus | .Plus | .Bang | .Tilde | .KwTypeof | .KwVoid | .KwDelete => true,
+        .KwAwait => p.in_async || p.no_await,
+        _ => false,
+    }
+    let left: u32 = if p.peek_kind() == .PrivName && p.peek_at(1) == .KwIn && min_prec <= bin_prec(.KwIn) {
+        let slot: str = p.expect_member_name()?
+        let name: u32 = p.ast.add_expr(.Str { val: slot })
+        p.ast.slot_names.insert(name, 1u32)
+        name
+    } else {
+        parse_unary(mut p)?
+    }
+    parse_binary_tail(mut p, left, min_prec, unary_start)?
+}
+
+priv fn parse_binary_tail(mut p: Parser, left0: u32, min_prec: u64, unary_start: bool) -> u32 fails { JsError } {
+    let left: u32 = left0
+    loop {
+        let k: TokKind = p.peek_kind()
+        let prec: u64 = bin_prec(k)
+        if prec < min_prec {
+            break
+        }
+        if k == .StarStar && unary_start && left == left0 {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "a unary operator before '**' needs parentheses")
+        }
+        let _ = p.advance()
+        p.check_budget()?
+        let next_min: u64 = if k == .StarStar { prec } else { prec + 1 }
+        let below: u64 = p.enter(400u64)?
+        let right_res: Result<u32, JsError> = try parse_binary(mut p, next_min)
+        p.stack_used = below
+        let right: u32 = right_res?
+        left = p.ast.add_expr(.Binary { op: tok_to_bin_op(k), left, right })
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser, nested: bool = false) -> u32 fails { JsError } {
+    // Account for the recursive prefix parser and its syntax checks
+    // independently of how the compiler chunks the resulting chain.
+    let below: u64 = p.enter(if nested { 1_500u64 } else { 500u64 })?
+    let res: Result<u32, JsError> = try parse_unary_inner(mut p)
+    p.stack_used = below
+    res?
+}
+
+priv fn parse_unary_inner(mut p: Parser) -> u32 fails { JsError } {
+    let kind: TokKind = p.peek_kind()
+    let op: UnaryOp = match kind {
+        .Minus => .Neg,
+        .Plus => .Pos,
+        .Bang => .Not,
+        .Tilde => .BitNot,
+        .KwTypeof => .Typeof,
+        .KwVoid => .Void,
+        .KwDelete => .Delete,
+        .KwAwait if p.in_async || p.no_await => .Await,
+        .PlusPlus | .MinusMinus => {
+            let at: Token = p.advance()
+            let arg: u32 = parse_unary(mut p, true)?
+            return parse_update(mut p, at, arg, true)?
+        },
+        _ => return parse_postfix(mut p)?,
+    }
+    if op == .Await { p.check_await()? }
+    let _ = p.advance()
+    let t: Token = p.cur()
+    let arg: u32 = parse_unary(mut p, true)?
+    if op == .Delete {
+        if p.ast.exprs[arg.to_u64()] is .Member { prop, .. } && prop.starts_with(KEY_PRIVATE) { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "private fields cannot be deleted") }
+        if p.strict_mode && p.ast.exprs[arg.to_u64()] is .Ident { .. } { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Delete of an unqualified identifier in strict mode.") }
+    }
+    p.placed(p.ast.add_expr(.Unary { op, arg }), t.start)
+}
+
+/// The `++` or `--` at token `at`, applied to `arg`.
+priv fn parse_update(mut p: Parser, at: Token, arg: u32, is_prefix: bool) -> u32 fails { JsError } {
+    if is_optional_expr(p.ast, arg) { fail js_syntax_err(at.line.to_u64(), at.col.to_u64(), "Invalid left-hand side expression in postfix operation") }
+    check_assign_target(p, at, arg)?
+    p.ast.add_expr(.Update { is_inc: at.kind == .PlusPlus, is_prefix, arg })
+}
+
+priv fn parse_arg_list(mut p: Parser) -> Vec<u32> fails { JsError } {
+    let _ = p.expect(.LParen, "'('")?
+    let args: Vec<u32> = []
+    while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+        if p.peek_kind() == .DotDotDot {
+            let _ = p.advance()
+            let arg: u32 = parse_assign_expr(mut p)?
+            args.push(p.ast.add_expr(.Spread { arg }))
+        } else {
+            let e: u32 = parse_assign_expr(mut p)?
+            args.push(e)
+        }
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(.RParen, "')'")?
+    args
+}
+
+priv fn parse_postfix(mut p: Parser) -> u32 fails { JsError } {
+    let expr: u32 = parse_call_member(mut p)?
+    let next: Token = p.cur()
+    if next.has_newline_before || (next.kind != .PlusPlus && next.kind != .MinusMinus) { return expr }
+    parse_update(mut p, p.advance(), expr, false)?
+}
+
+priv fn parse_new_expr(mut p: Parser) -> u32 fails { JsError } {
+    let at: u32 = p.cur().start
+    let _ = p.expect(.KwNew, "'new'")?
+    if p.peek_kind() == .Dot {
+        let _ = p.advance()
+        let name: Token = p.cur()
+        if !p.allow_target || !p.is_word(name, "target") {
+            fail js_syntax_err(name.line.to_u64(), name.col.to_u64(), "unexpected new meta-property")
+        }
+        let _ = p.advance()
+        return p.ast.add_expr(.NewTarget)
+    }
+    let callee: u32 = if p.peek_kind() == .KwNew {
+        let below: u64 = p.enter(1_550u64)?
+        let inner: Result<u32, JsError> = try parse_new_expr(mut p)
+        p.stack_used = below
+        inner?
+    } else {
+        if p.is_word(p.cur(), "super") && p.peek_at(1) == .LParen { fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "'super' keyword unexpected here") }
+        parse_primary(mut p)?
+    }
+    loop {
+        if p.peek_kind() == .Dot {
+            let _ = p.advance()
+            let pt: u32 = p.cur().start
+            let prop: str = p.expect_member_name()?
+            callee = p.placed(p.ast.add_expr(.Member { obj: callee, prop, optional: false }), pt)
+        } else if p.peek_kind() == .LBracket {
+            let pt: u32 = p.advance().start
+            let idx: u32 = parse_expr(mut p)?
+            let _ = p.expect(.RBracket, "']'")?
+            callee = p.placed(p.ast.add_expr(.Index { obj: callee, idx, optional: false }), pt)
+        } else if p.peek_kind() == .TplNoSub || p.peek_kind() == .TplHead {
+            callee = parse_tagged(mut p, callee)?
+        } else if p.peek_kind() == .OptChain {
+            let t: Token = p.cur()
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "optional chaining not allowed in 'new' expression")
+        } else {
+            break
+        }
+    }
+    let args: Vec<u32> = if p.peek_kind() == .LParen {
+        parse_arg_list(mut p)?
+    } else {
+        []
+    }
+    p.placed(p.ast.add_expr(.NewExpr { callee, args }), at)
+}
+
+/// Where an error in the call whose arguments start here is reported: at the name called, or else at the `(`.
+priv fn Parser.call_place(p: Parser) -> u32 {
+    let last: Token = p.last_token()
+    if is_ident_like(last.kind) || last.kind == .KwImport { last.start } else { p.cur().start }
+}
+
+priv fn parse_call_member(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(1_950u64)?
+    defer p.stack_used = below
+    let expr: u32 = if p.peek_kind() == .KwNew {
+        parse_new_expr(mut p)?
+    } else {
+        parse_primary(mut p)?
+    }
+    let chained: bool = false // after a `?.`
+    // After a call or a `?.`, V8 places the reading of a member at its dot and not at its name
+    let at_dot: bool = false
+
+    loop {
+        match p.peek_kind() {
+            .Dot => {
+                let dot: u32 = p.advance().start
+                let pt: u32 = if at_dot { dot } else { p.cur().start }
+                let prop: str = p.expect_member_name()?
+                expr = p.placed(p.ast.add_expr(.Member { obj: expr, prop, optional: false }), pt)
+            },
+            .OptChain => {
+                let _ = p.advance()
+                chained = true
+                at_dot = true
+                if p.peek_kind() == .LBracket {
+                    let pt: u32 = p.advance().start
+                    let idx: u32 = parse_expr(mut p)?
+                    let _ = p.expect(.RBracket, "']'")?
+                    expr = p.placed(p.ast.add_expr(.Index { obj: expr, idx, optional: true }), pt)
+                } else if p.peek_kind() == .LParen {
+                    let pt: u32 = p.call_place()
+                    let args: Vec<u32> = parse_arg_list(mut p)?
+                    expr = p.placed(p.ast.add_expr(.OptCall { callee: expr, args }), pt)
+                } else {
+                    let pt: u32 = p.cur().start
+                    let prop: str = p.expect_member_name()?
+                    expr = p.placed(p.ast.add_expr(.Member { obj: expr, prop, optional: true }), pt)
+                }
+            },
+            .LBracket => {
+                let pt: u32 = p.advance().start
+                let idx: u32 = parse_expr(mut p)?
+                let _ = p.expect(.RBracket, "']'")?
+                expr = p.placed(p.ast.add_expr(.Index { obj: expr, idx, optional: false }), pt)
+            },
+            .LParen => {
+                let pt: u32 = p.call_place()
+                let args: Vec<u32> = parse_arg_list(mut p)?
+                expr = p.placed(p.ast.add_expr(.Call { callee: expr, args }), pt)
+                at_dot = true
+            },
+            .TplNoSub | .TplHead => {
+                let t: Token = p.cur()
+                if chained { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "invalid tagged template on optional chain") }
+                expr = parse_tagged(mut p, expr)?
+            },
+            _ => break,
+        }
+    }
+    expr
+}
+
+/// The tokens of the text of a template, and the expressions between them.
+priv fn parse_template(mut p: Parser) -> (Vec<Token>, Vec<u32>) fails { JsError } {
+    let toks: Vec<Token> = [p.advance()]
+    let exprs: Vec<u32> = []
+    while toks[toks.len() - 1u64].kind == .TplHead || toks[toks.len() - 1u64].kind == .TplMid {
+        exprs.push(parse_expr(mut p)?)
+        let t: Token = p.cur()
+        if t.kind != .TplMid && t.kind != .TplTail { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "expected template continuation") }
+        toks.push(p.advance())
+    }
+    (toks, exprs)
+}
+
+@inline(never)
+priv fn normalize_crlf(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < b.len() && b[i + 1u64] == '\n' { i += 2u64 } else { i += 1u64 }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// The template after a tag, as the call `tag(templates[n] ??= strings(cooked, raw), ...exprs)`.
+priv fn parse_tagged(mut p: Parser, tag: u32) -> u32 fails { JsError } {
+    let below: u64 = p.enter(1_000u64)?
+    defer p.stack_used = below
+    let (toks, exprs) = parse_template(mut p)?
+    let cooked: Vec<u32> = []
+    let raw: Vec<u32> = []
+    for t in toks {
+        cooked.push(p.ast.add_expr(if t.bad_escape { .Undefined } else { .Str { val: p.strings[t.str_idx.to_u64()].clone() } }))
+        // Between "`" or "}" and "`" or "${"
+        let end: u64 = if t.kind == .TplHead || t.kind == .TplMid { 2u64 } else { 1u64 }
+        let from: u64 = t.start.to_u64()
+        let text: str = p.src[from + 1u64..from + t.len.to_u64() - end].clone()
+        raw.push(p.ast.add_expr(.Str { val: normalize_crlf(text) }))
+    }
+    let templates: u32 = p.ast.add_expr(.Ident { name: TEMPLATES_VAR })
+    let n: u32 = p.ast.add_expr(.Int { val: p.ast.tagged_templates.to_i32() })
+    p.ast.tagged_templates += 1u32
+    let slot: u32 = p.ast.add_expr(.Index { obj: templates, idx: n, optional: false })
+    let make: u32 = p.ast.add_expr(.Ident { name: TEMPLATE_NATIVE })
+    let made: u32 = p.ast.add_expr(.Call { callee: make, args: [p.ast.add_expr(.ArrayLit { elems: cooked }), p.ast.add_expr(.ArrayLit { elems: raw })] })
+    let args: Vec<u32> = [p.ast.add_expr(.Assign { op: .NullishAssign, left: slot, right: made })]
+    for e in exprs { args.push(e) }
+    p.ast.add_expr(.Call { callee: tag, args })
+}
+
+priv fn parse_primary(mut p: Parser) -> u32 fails { JsError } {
+    p.check_budget()?
+    match p.peek_kind() {
+        .LParen | .LBracket => parse_paren_or_array(mut p)?,
+        .LBrace => parse_object(mut p)?,
+        _ if p.peek_kind() == .KwFunction || p.at_async_fn() => parse_func_expr(mut p)?,
+        .KwClass => parse_class_expr(mut p)?,
+        _ => parse_atom(mut p)?,
+    }
+}
+
+// Apart from `parse_primary`, which nests, to keep native stack frames small.
+
+@inline(never)
+priv fn parse_atom(mut p: Parser) -> u32 fails { JsError } {
+    let t: Token = p.cur()
+    match t.kind {
+        .Int => {
+            let _ = p.advance()
+            p.ast.add_expr(.Int { val: t.int_val })
+        },
+        .Num => {
+            let _ = p.advance()
+            p.ast.add_expr(.Num { val: t.num_val })
+        },
+        .BigInt => {
+            let _ = p.advance()
+            p.ast.add_expr(.BigInt { digits: p.strings[t.str_idx.to_u64()].clone() })
+        },
+        .Str => {
+            let _ = p.advance()
+            let s: str = p.strings[t.str_idx.to_u64()].clone()
+            p.ast.add_expr(.Str { val: s })
+        },
+        .Regex => {
+            let _ = p.advance()
+            let pat: str = p.strings[t.str_idx.to_u64()].clone()
+            let flg: str = p.strings[t.str_idx.to_u64() + 1].clone()
+            let stack: u64 = regex_stack(pat)
+            let below: u64 = p.enter(stack)?
+            defer p.stack_used = below
+            // An invalid literal is an error even where it never runs
+            let _ = regex_compile(pat, flg) catch {
+                JsError.Syntax { msg, .. } => fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), msg),
+                _ => ?,
+            }
+            p.ast.add_expr(.Regex { pattern: pat, flags: flg })
+        },
+        .TplNoSub | .TplHead => {
+            let below: u64 = p.enter(1_400u64)?
+            defer p.stack_used = below
+            let (toks, exprs) = parse_template(mut p)?
+            for tok in toks { if tok.bad_escape { fail js_syntax_err(tok.line.to_u64(), tok.col.to_u64(), "invalid escape sequence in template") } }
+            let parts: Vec<str> = toks.map { tok => p.strings[tok.str_idx.to_u64()].clone() }
+            if exprs.is_empty() { p.ast.add_expr(.Str { val: parts[0].clone() }) } else { p.ast.add_expr(.Template { parts, exprs }) }
+        },
+        .KwTrue => {
+            let _ = p.advance()
+            p.ast.add_expr(.Bool { val: true })
+        },
+        .KwFalse => {
+            let _ = p.advance()
+            p.ast.add_expr(.Bool { val: false })
+        },
+        .KwNull => {
+            let _ = p.advance()
+            p.ast.add_expr(.Null)
+        },
+        .KwThis => {
+            let _ = p.advance()
+            p.ast.add_expr(.This)
+        },
+        .Ident if t.len == 5u32 && p.is_word(t, "super") => {
+            let next: TokKind = p.peek_at(1u64)
+            // Private names are no properties of the prototype
+            if (next != .Dot && next != .LBracket && next != .LParen) || (next == .Dot && p.peek_at(2u64) == .PrivName) {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "'super' keyword unexpected here")
+            }
+            let _ = p.advance()
+            p.ast.add_expr(.Ident { name: "super" })
+        },
+        .Ident | .KwOf | .KwFrom | .KwAsync | .KwStatic => {
+            p.placed(p.ast.add_expr(.Ident { name: p.expect_ident_ref()? }), t.start)
+        },
+        .KwAwait if !p.in_async && !p.no_await => {
+            p.placed(p.ast.add_expr(.Ident { name: p.expect_ident_ref()? }), t.start)
+        },
+        // `import.meta` and `import(specifier, options?)`
+        .KwImport if p.is_es_module && p.peek_at(1) == .Dot => {
+            let _ = p.advance()
+            let _ = p.advance()
+            let mt: Token = p.cur()
+            if !p.is_word(mt, "meta") {
+                fail js_syntax_err(mt.line.to_u64(), mt.col.to_u64(), "expected 'meta' after 'import.'")
+            }
+            let _ = p.advance()
+            p.ast.add_expr(.ImportMeta)
+        },
+        .KwImport if (p.is_es_module || p.allow_dynamic_import) && p.peek_at(1) == .LParen => {
+            let _ = p.advance()
+            let _ = p.advance()
+            let spec: u32 = parse_assign_expr(mut p)?
+            let opts: u32 = if p.peek_kind() == .Comma {
+                let _ = p.advance()
+                if p.peek_kind() != .RParen {
+                    let o: u32 = parse_assign_expr(mut p)?
+                    if p.peek_kind() == .Comma { let _ = p.advance() }
+                    o
+                } else {
+                    NO_NODE
+                }
+            } else {
+                NO_NODE
+            }
+            let _ = p.expect(.RParen, "')'")?
+            p.ast.add_expr(.ImportCall { specifier: spec, options: opts })
+        },
+        // Also at the start of a statement
+        .KwImport if p.peek_at(1u64) == .Dot => fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Cannot use 'import.meta' outside a module"),
+        .KwImport if p.no_export && p.peek_at(1u64) != .LParen => fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Cannot use import statement outside a module"),
+        .KwImport => fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "'import' is not supported: a script can only use what its host gives it"),
+        .Percent if p.natives_syntax && p.peek_at(1u64) == .Ident && p.peek_at(2u64) == .LParen => parse_native_call(mut p)?,
+        _ => fail p.unexpected(t),
+    }
+}
+
+/// `%Name(...)`: hints for V8's compiler do nothing here, so only the arguments run.
+@cold
+priv fn parse_native_call(mut p: Parser) -> u32 fails { JsError } {
+    let _ = p.advance()
+    let name: str = p.tok_str(p.cur())
+    let _ = p.advance()
+    let _ = p.advance()
+    let last: u32 = NO_NODE
+    while p.peek_kind() != .RParen {
+        let arg: u32 = parse_assign_expr(mut p)?
+        last = if last == NO_NODE { arg } else { p.ast.add_expr(.Comma { left: last, right: arg }) }
+        if p.peek_kind() != .Comma { break }
+        let _ = p.advance()
+    }
+    let _ = p.expect(.RParen, "')'")?
+    let none: u32 = p.ast.add_expr(.Undefined)
+    if last == NO_NODE { return none }
+    if name != "IsSmi" { return p.ast.add_expr(.Comma { left: last, right: none }) }
+    let num: u32 = p.ast.add_expr(.Ident { name: "Number" })
+    let is_int: u32 = p.ast.add_expr(.Member { obj: num, prop: "isInteger", optional: false })
+    p.ast.add_expr(.Call { callee: is_int, args: [last] })
+}
+
+@inline(never)
+priv fn parse_paren_or_array(mut p: Parser) -> u32 fails { JsError } {
+    match p.peek_kind() {
+        .LParen => {
+            let _ = p.advance()
+            let e: u32 = parse_expr(mut p)?
+            let _ = p.expect(.RParen, "')'")?
+            if is_optional_expr(p.ast, e) { p.ast.closed_chains.insert(e, 1u32) }
+            e
+        },
+        .LBracket => {
+            let _ = p.advance()
+            let elems: Vec<u32> = []
+            while p.peek_kind() != .RBracket && p.peek_kind() != .Eof {
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                    elems.push(NO_NODE)
+                    continue
+                }
+                if p.peek_kind() == .DotDotDot {
+                    let _ = p.advance()
+                    let arg: u32 = parse_assign_expr(mut p)?
+                    elems.push(p.ast.add_expr(.Spread { arg }))
+                } else {
+                    let e: u32 = parse_assign_expr(mut p)?
+                    elems.push(e)
+                }
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(.RBracket, "']'")?
+            p.ast.add_expr(.ArrayLit { elems })
+        },
+        _ => NO_NODE,
+    }
+}
+
+@inline(never)
+priv fn parse_object(mut p: Parser) -> u32 fails { JsError } {
+    let below: u64 = p.enter(1_700u64)?
+    defer p.stack_used = below
+    let _ = p.advance()
+    let props: Vec<ObjProp> = []
+    let has_proto: bool = false
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        if p.peek_kind() == .DotDotDot {
+            let _ = p.advance()
+            let arg: u32 = parse_assign_expr(mut p)?
+            let sp: u32 = p.ast.add_expr(.Spread { arg })
+            props.push(ObjProp { key: "...", val: sp })
+        } else {
+            let start: u32 = p.cur().start
+            let is_async_m: bool = p.peek_kind() == .KwAsync
+                && p.peek_at(1) != .Colon
+                && p.peek_at(1) != .Comma
+                && p.peek_at(1) != .RBrace
+                && p.peek_at(1) != .LParen
+                && !p.tokens[p.pos + 1].has_newline_before
+            if is_async_m { let _ = p.advance() }
+            let is_gen: bool = p.eat_star()
+
+            // Contextual `get` / `set` accessor in object literal
+            let accessor_prefix: str = ""
+            if !is_async_m && !is_gen
+                && p.peek_kind() == .Ident
+                && p.peek_at(1) != .Colon
+                && p.peek_at(1) != .Comma
+                && p.peek_at(1) != .RBrace
+                && p.peek_at(1) != .LParen {
+                if p.is_word(p.cur(), "get") {
+                    let _ = p.advance()
+                    accessor_prefix = ACC_GET
+                } else if p.is_word(p.cur(), "set") {
+                    let _ = p.advance()
+                    accessor_prefix = ACC_SET
+                }
+            }
+
+            if p.peek_kind() == .LBracket {
+                // Computed property `{ [k]: v }` or computed method `{ [k](a) { ... } }`
+                let _ = p.advance()
+                let ke: u32 = parse_assign_expr(mut p)?
+                let _ = p.expect(.RBracket, "']'")?
+                let at: Token = p.cur()
+                let ve: u32 = if at.kind == .LParen {
+                    parse_method(mut p, at, start, accessor_prefix, "", is_async_m, is_gen)?
+                } else {
+                    if !accessor_prefix.is_empty() || is_async_m || is_gen { fail js_syntax_err(at.line.to_u64(), at.col.to_u64(), "expected '(' after method name") }
+                    let _ = p.expect(.Colon, "':'")?
+                    parse_assign_expr(mut p)?
+                }
+                let key: u32 = computed_accessor_key(mut p, accessor_prefix, ke)
+                let cp: u32 = p.ast.add_expr(.ComputedProp { key, val: ve })
+                props.push(ObjProp { key: "", val: cp })
+            } else {
+                let key_tok: Token = p.cur()
+                let raw_key: str = p.parse_prop_key_str()?
+                if !accessor_prefix.is_empty() || p.peek_kind() == .LParen {
+                    let fn_e: u32 = parse_method(mut p, key_tok, start, accessor_prefix, member_fn_name(accessor_prefix, key_text(raw_key)), is_async_m, is_gen)?
+                    props.push(if accessor_prefix.is_empty() { own_proto_prop(mut p, raw_key, fn_e) } else { ObjProp { key: "${accessor_prefix}${raw_key}", val: fn_e } })
+                } else if is_async_m || is_gen {
+                    fail js_syntax_err(key_tok.line.to_u64(), key_tok.col.to_u64(), "expected '(' after method name")
+                } else if p.peek_kind() == .Colon {
+                    let _ = p.advance()
+                    let ve: u32 = parse_assign_expr(mut p)?
+                    if raw_key == "__proto__" {
+                        if has_proto { fail js_syntax_err(key_tok.line.to_u64(), key_tok.col.to_u64(), "duplicate __proto__ in object literal") }
+                        has_proto = true
+                    } else {
+                        name_anonymous(mut p, ve, raw_key)
+                    }
+                    props.push(ObjProp { key: raw_key, val: ve })
+                } else {
+                    // Property shorthand: `{ x, y }`
+                    if !p.is_ident(key_tok.kind) {
+                        fail js_syntax_err(key_tok.line.to_u64(), key_tok.col.to_u64(), "expected ':' after property name")
+                    }
+                    check_not_reserved(p, key_tok, raw_key)?
+                    let ve: u32 = p.ast.add_expr(.Ident { name: raw_key.clone() })
+                    props.push(own_proto_prop(mut p, raw_key, ve))
+                }
+            }
+        }
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    p.ast.add_expr(.ObjectLit { props })
+}
+
+priv fn exported_names(ast: Ast) -> Vec<str> {
+    let names: Vec<str> = []
+    if ast.is_es_module {
+        for e in ast.module_exports {
+            if e.kind != EXPORT_STAR { names.push(e.export_name.clone()) }
+        }
+        return names
+    }
+    for s in ast.root_stmts {
+        match ast.stmts[s.to_u64()] {
+            .VarDecl { items, exported: true, .. } => { for it in items { names.push(it.name.clone()) } },
+            .FuncDecl { name, exported: true, .. } | .ClassDecl { name, exported: true, .. } => names.push(name.clone()),
+            .ExportList { bindings } => { for b in bindings { names.push(b.1.clone()) } },
+            .ExportDefault { .. } => names.push("default"),
+            _ => {},
+        }
+    }
+    names
+}
+
+priv fn stmt_has_top_await(ast: Ast, sid: u32) -> bool {
+    if sid == NO_NODE { return false }
+    match ast.stmts[sid.to_u64()] {
+        .ExprStmt { expr } | .ExportDefault { expr } | .Throw { arg: expr } | .Return { arg: expr } => expr_has_top_await(ast, expr),
+        .Block { stmts } => {
+            for s in stmts { if stmt_has_top_await(ast, s) { return true } }
+            false
+        },
+        .VarDecl { items, .. } => {
+            for it in items { if expr_has_top_await(ast, it.init) { return true } }
+            false
+        },
+        .If { cond, cons, alt } => expr_has_top_await(ast, cond) || stmt_has_top_await(ast, cons) || stmt_has_top_await(ast, alt),
+        .While { cond, body } | .DoWhile { body, cond } => expr_has_top_await(ast, cond) || stmt_has_top_await(ast, body),
+        .For { init_stmt, cond, update, body } => stmt_has_top_await(ast, init_stmt) || expr_has_top_await(ast, cond) || expr_has_top_await(ast, update) || stmt_has_top_await(ast, body),
+        .ForOf { iter, body, is_await, .. } => is_await || expr_has_top_await(ast, iter) || stmt_has_top_await(ast, body),
+        .Switch { disc, cases } => {
+            if expr_has_top_await(ast, disc) { return true }
+            for c in cases {
+                if expr_has_top_await(ast, c.cond) { return true }
+                for s in c.body { if stmt_has_top_await(ast, s) { return true } }
+            }
+            false
+        },
+        .Try { body, catch_body, finally_body, .. } => stmt_has_top_await(ast, body) || stmt_has_top_await(ast, catch_body) || stmt_has_top_await(ast, finally_body),
+        .Labeled { body, .. } => stmt_has_top_await(ast, body),
+        .ClassDecl { super_name: _, .. } => false,
+        _ => false,
+    }
+}
+
+priv fn expr_has_top_await(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Unary { op: .Await, .. } => true,
+        .Unary { arg, .. } | .Update { arg, .. } | .Spread { arg } | .IterList { arg, .. } | .Member { obj: arg, .. } => expr_has_top_await(ast, arg),
+        .Binary { left, right, .. } | .Assign { left, right, .. } | .Comma { left, right } | .Index { obj: left, idx: right, .. } | .ComputedProp { key: left, val: right } => expr_has_top_await(ast, left) || expr_has_top_await(ast, right),
+        .Cond { cond, cons, alt } => expr_has_top_await(ast, cond) || expr_has_top_await(ast, cons) || expr_has_top_await(ast, alt),
+        .Call { callee, args } | .OptCall { callee, args } | .NewExpr { callee, args } => {
+            if expr_has_top_await(ast, callee) { return true }
+            for a in args { if expr_has_top_await(ast, a) { return true } }
+            false
+        },
+        .ImportCall { specifier, options } => expr_has_top_await(ast, specifier) || expr_has_top_await(ast, options),
+        .ArrayLit { elems } | .Template { exprs: elems, .. } => {
+            for e in elems { if expr_has_top_await(ast, e) { return true } }
+            false
+        },
+        .ObjectLit { props } => {
+            for pr in props { if expr_has_top_await(ast, pr.val) { return true } }
+            false
+        },
+        .StmtExpr { body, result } => stmt_has_top_await(ast, body) || expr_has_top_await(ast, result),
+        _ => false,
+    }
+}
+
+priv fn parse_es_module(src: str, limits: CompileLimits, mode: ScriptMode = STRICT_SCRIPT) -> Ast fails { JsError } {
+    let p: Parser = source_parser(src, limits, true)?
+    if mode.track { p.ast.src = src.clone() }
+    p.natives_syntax = mode.natives
+    p.no_return = true
+    p.is_es_module = true
+    p.allow_dynamic_import = true
+    p.strict_mode = true
+    p.ast.is_es_module = true
+    while p.peek_kind() != .Eof {
+        let s: u32 = parse_stmt(mut p)?
+        p.ast.root_stmts.push(s)
+    }
+    if first_repeat(exported_names(p.ast)) is .Some(name) {
+        fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "Duplicate export of '${name}'")
+    }
+    let imp_names: Vec<str> = []
+    for imp in p.ast.module_imports { imp_names.push(imp.local_name.clone()) }
+    if first_repeat(imp_names) is .Some(name) {
+        fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "Identifier '${name}' has already been declared")
+    }
+    let has_tla: bool = for s in p.ast.root_stmts {
+        if stmt_has_top_await(p.ast, s) { break true }
+    } else { false }
+    p.ast.has_top_level_await = has_tla
+    finish_source(move p)
+}
+
+/// Parse a JavaScript / ESM source string into a flat arena AST.
+pub fn parse(src: str) -> Ast fails { JsError } { parse_within(src, NO_COMPILE_LIMITS, false)? }
+
+priv fn source_parser(src: str, limits: CompileLimits, top_async: bool) -> Parser fails { JsError } {
+    let lexed: LexResult = lex(src)?
+    Parser {
+        src: src.clone(),
+        tokens: lexed.tokens,
+        strings: lexed.strings,
+        pos: 0,
+        stack_used: limits.stack_base,
+        limits,
+        tmp_id: 0u32,
+        pats: [],
+        private_scopes: [],
+        default_name: "",
+        simple_params: true,
+        literal_tmps: [],
+        pat_assign: false,
+        in_async: top_async,
+        no_await: false,
+        no_return: false,
+        is_es_module: false,
+        allow_dynamic_import: false,
+        ast: Ast.new(),
+    }
+}
+
+priv fn parse_within(src: str, limits: CompileLimits, top_async: bool, indirect: bool = false, allow_dyn_import: bool = false, mode: ScriptMode = STRICT_SCRIPT) -> Ast fails { JsError } {
+    let p: Parser = source_parser(src, limits, top_async)?
+    p.allow_dynamic_import = allow_dyn_import
+    p.strict_mode = !mode.sloppy || has_use_strict_directive(p, p.pos)
+    p.natives_syntax = mode.natives
+    p.no_export = mode.sloppy
+    if mode.track { p.ast.src = src.clone() }
+    p.ast.sloppy = mode.sloppy && !p.strict_mode
+    if indirect {
+        p.no_return = true
+        let _ = p.enter(1_000u64)? // nested source cannot export
+    }
+    while p.peek_kind() != .Eof {
+        let s: u32 = parse_stmt(mut p)?
+        p.ast.root_stmts.push(s)
+        if !p.default_name.is_empty() {
+            let local: str = std.mem.take(mut p.default_name)
+            p.ast.root_stmts.push(p.ast.add_stmt(.ExportList { bindings: [(local, "default")] }))
+        }
+    }
+    if first_repeat(exported_names(p.ast)) is .Some(name) { fail js_syntax_err(p.cur().line.to_u64(), p.cur().col.to_u64(), "Duplicate export of '${name}'") }
+    finish_source(move p)
+}
+
+/// Build an anonymous function directly in the AST. Parameters are individual
+/// binding names, and no part of the body can escape into the enclosing script.
+priv fn parse_host_function(params: [str], body: str, limits: CompileLimits, allow_dyn_import: bool = false, mode: ScriptMode = STRICT_SCRIPT) -> Ast fails { JsError } {
+    if params.len() > MAX_BJSB_REGS { fail js_compile_err("too many function parameters") }
+    let names: Vec<str> = []
+    for param in params {
+        let arg: Parser = source_parser(param, limits, false)?
+        let name: str = arg.expect_ident()?
+        if arg.peek_kind() != .Eof || name != param { fail js_syntax_err(1u64, 1u64, "expected a single parameter name") }
+        names.push(move name)
+    }
+    if first_repeat(names) is .Some(dup) { fail js_syntax_err(1u64, 1u64, "duplicate parameter name '$dup'") }
+    let p: Parser = source_parser(body, limits, false)?
+    p.allow_target = true
+    p.allow_dynamic_import = allow_dyn_import
+    p.strict_mode = !mode.sloppy || has_use_strict_directive(p, p.pos)
+    p.natives_syntax = mode.natives
+    if mode.track {
+        p.ast.src = body.clone()
+        p.ast.host_head = "function (${std.text.join(names, ",")}) {\n"
+    }
+    p.ast.sloppy = mode.sloppy && !p.strict_mode
+    let _ = p.enter(1_000u64)?
+    let stmts: Vec<u32> = []
+    while p.peek_kind() != .Eof { stmts.push(parse_stmt(mut p)?) }
+    let block: u32 = p.ast.add_stmt(.Block { stmts })
+    if !p.ast.src.is_empty() { p.ast.fn_spans.insert(block, body.len()) }
+    let expr: u32 = p.ast.add_expr(.FuncExpr {
+        name: "", params: names, body: block, is_arrow_expr: false, is_async: false,
+        is_gen: false, has_rest: false, binds_name: false,
+    })
+    p.ast.root_stmts.push(p.ast.add_stmt(.ExprStmt { expr }))
+    finish_source(move p)
+}
+
+priv fn finish_source(move p: Parser) -> Ast {
+    if p.ast.tagged_templates > 0u32 {
+        let init: u32 = p.ast.add_expr(.ArrayLit { elems: [] })
+        let rest: Vec<u32> = std.mem.take(mut p.ast.root_stmts)
+        p.ast.root_stmts.push(p.ast.add_stmt(.VarDecl { kind: .Let, items: [VarDeclItem { name: TEMPLATES_VAR, init }], exported: false }))
+        for s in rest { p.ast.root_stmts.push(s) }
+    }
+    p.ast
+}
+
+test "parse zomi transform loop module" {
+    let src: str = """
+        const N = 500;
+        export const systems = [{
+            name: "bench_transform_loop",
+            run(ctx) {
+                const t = ctx.transforms;
+                const dt = ctx.dt;
+                let acc = 0;
+                for (let i = 0; i < N; i++) {
+                    const b = i * 12;
+                    const x = t[b];
+                    t[b] = x + dt;
+                    acc += t[b];
+                }
+                ctx.hud.score = acc;
+            }
+        }];
+    """
+    let ast: Ast = parse(src)?
+    assert ast.root_stmts.len() == 2
+}
+
+test "parse arrows, templates, and objects" {
+    let src: str = """
+        const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+        const hash = (cx, cy) => (((cx * 73856093) ^ (cy * 19349663)) >>> 0) & 1023;
+        const msg = `Score: $${1 + 2}`;
+    """
+    let ast: Ast = parse(src)?
+    assert ast.root_stmts.len() == 3
+}

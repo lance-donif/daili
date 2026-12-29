@@ -1,0 +1,265 @@
+namespace bloodjs
+
+// Symbols.
+//
+// A symbol is a value of kind TA_SYMBOL that refers to an interned string no other symbol has. That string
+// is also the name of the slot when the symbol is a property key, so objects, shapes and inline caches treat
+// symbol keys like any other name, and the \x01 it starts with keeps it out of everything that lists strings.
+//
+//   \x01sym12          Symbol()                    \x01sym12:tag          Symbol("tag")
+//   \x01symR:tag       Symbol.for("tag")           \x01symW:Symbol.name   Symbol.name
+
+pub const KEY_SYMBOL: str = "\x01sym"
+priv const ESCAPED_KEY: str = "\x01\x01"  // how the slot name of a script's own key starts when the key starts with \x01
+priv const SYM_REGISTERED: str = "\x01symR:"
+priv const SYM_WELL_KNOWN: str = "\x01symW:Symbol."
+priv const KEY_ITERATOR: str = "\x01symW:Symbol.iterator"
+priv const KEY_TO_PRIMITIVE: str = "\x01symW:Symbol.toPrimitive"
+priv const KEY_MATCH: str = "\x01symW:Symbol.match"
+priv const KEY_MATCH_ALL: str = "\x01symW:Symbol.matchAll"
+priv const KEY_REPLACE: str = "\x01symW:Symbol.replace"
+priv const KEY_SEARCH: str = "\x01symW:Symbol.search"
+priv const KEY_SPLIT: str = "\x01symW:Symbol.split"
+
+priv const WELL_KNOWN_SYMBOLS: [str; 15] = [
+    "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "match", "matchAll",
+    "replace", "search", "split", "isConcatSpreadable", "unscopables", "dispose", "asyncDispose",
+]
+priv const SYMBOL_METHODS: [str; 3] = ["toString", "valueOf", KEY_TO_PRIMITIVE]
+priv const BOOLEAN_METHODS: [str; 2] = ["toString", "valueOf"]
+
+priv fn val_symbol(id: u32) -> u64 { TAG_TA | (TA_SYMBOL << 32) | id.to_u64() }
+
+/// Id of the string every VM has for a well-known symbol.
+pub fn Vm.well_known_symbol(mut vm: Vm, name: str) -> u32 { vm.intern("${SYM_WELL_KNOWN}${name}") }
+
+/// Description in the text of a symbol; None for `Symbol()`.
+priv fn symbol_description(text: str) -> Option<str> {
+    let at: u64 = text.find(":") catch { NotFound { .. } => return .None }
+    .Some(text[at + 1u64..text.len()].clone())
+}
+
+/// Does `s` start with \x01, as the names of the engine do?
+@inline(always)
+priv fn is_marked(s: str) -> bool { !s.is_empty() && s.byte(0) == 1u8 }
+
+/// The slot name of the property that a script calls `text`. The names of the engine start with \x01; such a text of
+/// a script gets one more, so that it never means one of them.
+priv fn slot_name(move text: str) -> str { if is_marked(text) { "\x01${text}" } else { text } }
+
+/// The text a script has for the property with slot name `name`.
+priv fn key_text(name: str) -> str { if is_marked(name) && name.starts_with(ESCAPED_KEY) { name[1u64..name.len()].clone() } else { name.clone() } }
+
+/// Is interned string `id`, used by a script as a property key, also the slot name of that property?
+@inline(always)
+priv fn names_itself(vm: Vm, id: u32) -> bool { !is_marked(vm.strings[id.to_u64()]) }
+
+/// The slot name for property key `v` of a script, which is not an object.
+priv fn slot_text(mut vm: Vm, v: u64) -> str fails { JsError } {
+    if is_symbol(v) { vm.strings[as_id(v).to_u64()].clone() } else { slot_name(prim_text(mut vm, v)?) }
+}
+
+/// A property name as messages show it.
+priv fn shown_key(name: str) -> str {
+    if name.starts_with(KEY_SYMBOL) { return "Symbol(${symbol_description(name) ?? ""})" }
+    if is_private_name(name) { return private_shown(name) }
+    key_text(name)
+}
+
+priv fn symbol_text(vm: Vm, v: u64) -> str { shown_key(vm.strings[as_id(v).to_u64()]) }
+
+/// A property key as the string that names its slot.
+priv fn slot_key(v: u64) -> u64 { if is_symbol(v) { val_str(as_id(v)) } else { v } }
+
+/// The slot name `id` of a property that is no symbol, as the string a script gets.
+priv fn key_value(mut vm: Vm, id: u32) -> u64 fails { JsError } {
+    if names_itself(vm, id) { val_str(id) } else { val_str(vm.intern_checked(key_text(vm.strings[id.to_u64()]))?) }
+}
+
+priv fn key_values(mut vm: Vm, move names: Vec<u64>) -> Vec<u64> fails { JsError } {
+    for i in 0u64..names.len() { names[i] = key_value(mut vm, as_id(names[i]))? }
+    names
+}
+
+/// ToPropertyKey, as the name of the slot. Expects `vm.protos` to be in place.
+pub fn Vm.to_key_str(mut vm: Vm, v: u64) -> str fails { JsError } {
+    let k: u64 = vm.to_primitive(v, true)?
+    slot_text(mut vm, k)?
+}
+
+/// The interned id of the slot that property key `v` of a script names, or NO_PID and the name when there is none yet.
+priv fn found_key(mut vm: Vm, v: u64) -> (u32, str) fails { JsError } {
+    if is_str(v) && vm.str_is_interned[as_id(v).to_u64()] && names_itself(vm, as_id(v)) { return (as_id(v), "") }
+    let ks: str = vm.to_key_str(v)?
+    if vm.str_intern.get_cloned(ks) is .Some(id) { (id, "") } else { (NO_PID, ks) }
+}
+
+/// The same, with a new id for a name that has none.
+priv fn made_key(mut vm: Vm, v: u64) -> u32 fails { JsError } {
+    if is_str(v) && is_permanent(vm, v) && names_itself(vm, as_id(v)) { return as_id(v) }
+    vm.intern_checked(vm.to_key_str(v)?)?
+}
+
+priv fn symbol_from_text(mut vm: Vm, move text: str) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let tmp: u32 = vm.alloc_dyn_str(move text)?
+    vm.temp_roots.push(val_str(tmp))
+    val_symbol(intern_key(mut vm, tmp.to_u64())?)
+}
+
+/// `Symbol(description)`
+priv fn symbol_call(mut vm: Vm, desc: u64) -> u64 fails { JsError } {
+    let text: str = if desc == VAL_UNDEFINED { "" } else { ":${vm.to_js_str(desc)?}" }
+    vm.symbol_count += 1u64
+    symbol_from_text(mut vm, "${KEY_SYMBOL}${vm.symbol_count}${text}")?
+}
+
+/// `Symbol.keyFor(v)`
+priv fn symbol_key_for(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    if !is_symbol(v) { fail vm_throw_type_err(mut vm, "${vm.brief(v)} is not a symbol") }
+    let text: str = vm.strings[as_id(v).to_u64()].clone()
+    if !text.starts_with(SYM_REGISTERED) { return VAL_UNDEFINED }
+    val_str(vm.alloc_dyn_str(symbol_description(text) ?? "")?)
+}
+
+/// `symbol.description`
+priv fn symbol_description_value(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    let .Some(d) = symbol_description(vm.strings[as_id(v).to_u64()]) else { return VAL_UNDEFINED }
+    val_str(vm.alloc_dyn_str(d)?)
+}
+
+@cold
+priv fn symbol_convert_err(mut vm: Vm, to: str) -> JsError { vm_throw_type_err(mut vm, "Cannot convert a Symbol value to a ${to}") }
+
+/// OP_KEY: what `kind` asks for about property key `v`.
+priv fn op_key(mut vm: Vm, v: u64, kind: u64) -> u64 fails { JsError } {
+    if kind == KEY_OF_VALUE && (is_symbol(v) || is_str(v)) { return v }
+    // The callers root what they still need: `v` may be a string made only for this
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    let key: u64 = vm.to_primitive(v, true)?
+    if is_symbol(key) && kind == KEY_OF_VALUE { return key }
+    let name: str = slot_text(mut vm, key)?
+    let text: str = match kind {
+        KEY_OF_GETTER => "${ACC_GET}${name}",
+        KEY_OF_SETTER => "${ACC_SET}${name}",
+        KEY_OF_NAME if is_symbol(key) => if symbol_description(name) is .Some(d) { "[${d}]" } else { "" },
+        _ => key_text(name),
+    }
+    val_str(vm.alloc_dyn_str(text)?)
+}
+
+/// Property `key_id`, a symbol, that `v` has from its built-in type: written there by a script, or known here.
+priv fn symbol_prop(mut vm: Vm, v: u64, key_id: u32) -> u64 fails { JsError } {
+    let own: u64 = vm.lib_prop(v, key_id)
+    if own != VAL_UNDEFINED { return own }
+    let given: u64 = if symbol_is_gone(vm, v, key_id) { VAL_UNDEFINED } else { built_in_symbol(mut vm, v, key_id)? }
+    if given == VAL_UNDEFINED { root_prop(vm, key_id) } else { given }
+}
+
+/// Did a script delete symbol `key_id` from the prototype of `v`?
+priv fn symbol_is_gone(vm: Vm, v: u64, key_id: u32) -> bool {
+    if !vm.fn_objs.any_gone { return false }
+    let owner: str = if is_obj(v) { chain_owner(vm, as_id(v)) } else { type_name(vm, v) }
+    let poid: u32 = proto_oid_of_owner(vm, owner)
+    poid != NO_PID && is_gone(vm, val_obj(poid), vm.strings[key_id.to_u64()])
+}
+
+/// What the engine itself has under symbol `key_id` for `v`.
+priv fn built_in_symbol(mut vm: Vm, v: u64, key_id: u32) -> u64 fails { JsError } {
+    let proto: str = if is_obj(v) { chain_owner(vm, as_id(v)) } else { "" }
+    let owner: str = if is_ctor_obj(vm, v) { "Function" } else if proto.is_empty() { type_name(vm, v) } else { proto }
+    if key_id == vm.wk.sym_iterator {
+        return match owner {
+            "Array" => method_value(vm.wk.values),
+            "TypedArray" | "Set" => typed_method(mut vm, owner, "values")?,
+            "Map" => typed_method(mut vm, owner, "entries")?,
+            "String" => typed_method(mut vm, owner, KEY_ITERATOR)?,
+            _ => VAL_UNDEFINED,
+        }
+    }
+    if (key_id == vm.wk.sym_to_primitive && (owner == "Date" || owner == "Symbol")) || (key_id == vm.wk.sym_has_instance && owner == "Function") { return typed_method(mut vm, owner, vm.strings[key_id.to_u64()].clone())? }
+    if owner == "Array" && vm.strings[key_id.to_u64()] == KEY_UNSCOPABLES { return array_unscopables(mut vm)? }
+    if owner == "RegExp" {
+        let ks: str = vm.strings[key_id.to_u64()]
+        if ks == KEY_MATCH || ks == KEY_MATCH_ALL || ks == KEY_REPLACE || ks == KEY_SEARCH || ks == KEY_SPLIT {
+            return typed_method(mut vm, "RegExp", ks.clone())?
+        }
+    }
+    if key_id != vm.wk.sym_to_string_tag { return VAL_UNDEFINED }
+    match owner {
+        "TypedArray" => if is_num_ta(v) { val_str(vm.intern(ctor_name(vm, ctor_of(vm, v)))) } else { VAL_UNDEFINED },
+        "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "BigInt" | "Symbol" | "Promise" => val_str(vm.intern(owner)),
+        _ => VAL_UNDEFINED,
+    }
+}
+
+priv const ARRAY_UNSCOPABLES: [str; 13] = [
+    "at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex",
+    "flat", "flatMap", "includes", "keys", "values",
+]
+
+priv fn array_unscopables(mut vm: Vm) -> u64 fails { JsError } {
+    let key: str = "\x01Array.unscopables"
+    if vm.helper_fns.get_cloned(key) is .Some(v) { return v }
+    vm.charge_mem(256u64)?
+    let oid: u32 = vm.alloc_obj()
+    vm.objects[oid.to_u64()].kind = OBJ_NULL_PROTO
+    vm.objects[oid.to_u64()].proto = NO_PID
+    let v: u64 = val_obj(oid)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    for n in ARRAY_UNSCOPABLES {
+        let kid: u32 = vm.intern_checked(n)?
+        add_slot(mut vm, oid, kid, VAL_TRUE)?
+    }
+    vm.helper_fns.insert(key, v)
+    v
+}
+
+/// The symbols among the own keys of `v`, only the enumerable ones unless `all`.
+priv fn own_symbols(mut vm: Vm, v: u64, all: bool) -> Vec<u64> fails { JsError } {
+    if is_proxy_val(vm, v) {
+        let out: Vec<u64> = []
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        let keys: Vec<u64> = proxy_own_keys(mut vm, v)?
+        for k in keys { vm.temp_roots.push(k) }
+        for k in keys {
+            if !is_symbol(k) { continue }
+            if all || (proxy_get_own_prop(mut vm, v, as_id(k))? is .Some(d) && d.enumerable) {
+                out.push(k)
+            }
+        }
+        return out
+    }
+    let oid: u32 = own_props(vm, v)
+    let out: Vec<u64> = []
+    if oid != NO_PID {
+        for k in own_key_ids(mut vm, oid, all, true)? { out.push(val_symbol(k)) }
+        if all && is_obj(v) { for k in proto_symbols(vm, oid) { out.push(val_symbol(k)) } }
+    }
+    if all && has_species_getter(vm, v) && !is_gone(vm, v, KEY_SPECIES) {
+        let sid: u32 = vm.well_known_symbol("species")
+        let sym: u64 = val_symbol(sid)
+        if !out.contains(sym) { out.push(sym) }
+    }
+    out
+}
+
+test "no text of a script is the slot name of something else" {
+    for t in ["", "a", "\x02", "\x01", "\x01\x01", "\x01_get_a", "\x01\x01_get_a", "\x01sym3"] {
+        let name: str = slot_name(t.clone())
+        assert key_text(name) == t && !name.starts_with(KEY_SYMBOL) && !is_internal_name(name)
+    }
+}
+
+test "symbol texts give back the description" {
+    assert symbol_description("\x01sym3").is_none()
+    assert symbol_description("\x01sym3:") == .Some("")
+    assert symbol_description("\x01symR:a:b") == .Some("a:b")
+    assert shown_key("\x01symW:Symbol.iterator") == "Symbol(Symbol.iterator)" && shown_key("plain") == "plain"
+}

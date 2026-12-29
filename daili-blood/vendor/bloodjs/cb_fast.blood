@@ -1,0 +1,870 @@
+namespace bloodjs
+
+// Inline straight-line callback evaluator for `Array.prototype.{forEach, map, filter}`.
+//
+// Pure interpreter — generates no machine code. When an array callback is a small pure straight-line
+// synchronous JS closure (`<= 24` instructions, `<= 16` regs, no jumps/calls/allocations/mutations),
+// evaluates it directly on a stack register array with a local monomorphic `(shape_id -> slot)` IC,
+// avoiding per-element `CallFrame` push/pop and `vm_exec_frame` entry/exit overhead.
+//
+// On any non-fast case (getter, Proxy, prototype lookup, missing property, string `+`, slow
+// conversion, non-plain object), bails cleanly at the exact index `i` BEFORE mutating `out_id`
+// or charging `i`'s step, so `exec_array_cb_loop` resumes from `i` in `vm_exec_frame`.
+
+priv const MAX_INLINE_CB: u64 = 32u64
+
+/// Can `eval_inline_cb` run this function? It may jump forwards only, and write one outer variable at its very end:
+/// whatever it cannot do itself has to come before anything changes.
+pub fn code_is_inline_cb(code: [u64], consts_len: u64, str_len: u64, uv_len: u64, max_r: u64) -> bool {
+    let n: u64 = code.len()
+    if n > MAX_INLINE_CB || max_r > 16u64 || consts_len > MAX_INLINE_CB { return false }
+    let reached: u64 = 0u64   // the furthest instruction a jump goes to
+    for pc in 0u64..n {
+        let ins: u64 = code[pc]
+        let op: u8 = dec_op(ins)
+        let a: u64 = dec_a(ins)
+        let b: u64 = dec_b(ins)
+        let c: u64 = dec_c(ins)
+        let imm: u64 = dec_imm(ins).to_u64()
+        let ok: bool = match op {
+            OP_GET_PROP => a < 16u64 && b < 16u64 && imm < str_len,
+            OP_LOAD_STR => a < 16u64 && imm < str_len,
+            OP_LOAD_K => a < 16u64 && imm < consts_len,
+            OP_LOAD_INT | OP_LOAD_PRIM | OP_JMP_FALSE | OP_JMP_TRUE | OP_JMP_NULLISH | OP_RET => a < 16u64,
+            OP_FMADD | OP_FMADD_L => a < 16u64 && b < 16u64 && c < 16u64 && imm < 16u64,
+            OP_MATH_ROUND | OP_MOVE | OP_NEG | OP_POS | OP_NOT | OP_BIT_NOT | OP_ADD_I32 | OP_SUB_I32 | OP_MUL_I32 | OP_BIT_AND_I32 | OP_USHR_I32
+            | OP_JMP_LT | OP_JMP_GE | OP_JMP_LE | OP_JMP_GT | OP_JMP_SEQ | OP_JMP_SNE => a < 16u64 && b < 16u64,
+            OP_JMP_LT_K | OP_JMP_GE_K | OP_JMP_LE_K | OP_JMP_GT_K | OP_JMP_NLE_K | OP_JMP_NGE_K
+            | OP_JMP_SEQ_K | OP_JMP_SNE_K => a < 16u64 && b < consts_len,
+            OP_GET_UPVAL => a < 16u64 && b < uv_len,
+            OP_GET_UPVAL_ELEM => a < 16u64 && b < uv_len && c < 16u64,
+            OP_SET_UPVAL => a < uv_len && b < 16u64 && only_returns(code, pc + 1u64),
+            OP_ADD_RK | OP_SUB_RK | OP_MUL_RK | OP_DIV_RK | OP_SUB_KR | OP_DIV_KR => a < 16u64 && b < 16u64 && imm < consts_len,
+            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_MOD
+            | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR | OP_USHR
+            | OP_LT | OP_LE | OP_GT | OP_GE | OP_EQ | OP_NE | OP_SEQ | OP_SNE | OP_GET_ELEM => a < 16u64 && b < 16u64 && c < 16u64,
+            OP_RET_UNDEF | OP_JMP | OP_NOP => true,
+            _ => false,
+        }
+        if !ok { return false }
+        if is_jump(op) {
+            if imm <= pc || imm >= n { return false }
+            if imm > reached { reached = imm }
+        }
+        // Nothing gets to what follows
+        if (op == OP_RET || op == OP_RET_UNDEF) && pc >= reached { return true }
+    }
+    false
+}
+
+/// Is there nothing from `from` on but the return, and what loads the value for it?
+priv fn only_returns(code: [u64], from: u64) -> bool {
+    for pc in from..code.len() {
+        match dec_op(code[pc]) {
+            OP_RET | OP_RET_UNDEF => return true,
+            OP_MOVE | OP_LOAD_INT | OP_LOAD_PRIM => {},
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A function `code_is_inline_cb` accepted, with what its property reads found so far.
+priv struct InlineCb {
+    code: [u64; 32]
+    str_ids: [u32; 32]
+    consts: [u64; 32]
+    shapes: [u32; 32]
+    slots: [u32; 32]
+    closure: u64
+    global_oid: u64
+    counted: bool
+}
+
+priv fn inline_cb(vm: Vm, pid: u64, cid: u64) -> InlineCb {
+    cb_from_proto(vm, vm.protos[pid], cid)
+}
+
+priv fn cb_from_proto(vm: Vm, p: RuntimeProto, cid: u64) -> InlineCb {
+    let cb: InlineCb = InlineCb {
+        code: [0u64; 32], str_ids: [0u32; 32], consts: [0u64; 32], shapes: [IC_INVALID_SHAPE; 32], slots: [0u32; 32],
+        closure: cid, global_oid: vm.global_this_oid.to_u64(), counted: vm.step_budget > 0u64,
+    }
+    for k in 0u64..std.num.min(p.code.len(), MAX_INLINE_CB) {
+        let ins: u64 = p.code[k]
+        cb.code[k] = ins
+        if (dec_op(ins) == OP_GET_PROP || dec_op(ins) == OP_LOAD_STR) && dec_imm(ins).to_u64() < p.str_ids.len() { cb.str_ids[k] = p.str_ids[dec_imm(ins).to_u64()] }
+    }
+    for k in 0u64..std.num.min(p.consts.len(), MAX_INLINE_CB) { cb.consts[k] = p.consts[k] }
+    cb
+}
+
+/// One callback can run for every property in a tree. Keep a decoded
+/// copy for its traversal only. The caller keeps the function rooted.
+priv struct PairCallback {
+    fun: u64
+    plan: Vec<InlineCb> = []
+    params: u8 = 0u8
+    epoch: u64 = 0u64
+}
+
+priv fn pair_callback(mut vm: Vm, fun: u64) -> PairCallback {
+    let cb: PairCallback = PairCallback { fun }
+    if !runs_in_one_frame(vm, fun) || vm.no_fast_paths || vm.gc_stress || vm.step_budget != 0u64
+        || vm.deadline_ns != 0u64 || vm.interrupt_fn.is_some() || vm.fn_objs.known_changed || vm.fn_objs.any_native_gone { return cb }
+    let cid: u64 = as_id(fun).to_u64()
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    if vm.closures[cid].vm_ctx_id != NO_PID || vm.protos[pid].gen != GEN_NONE
+        || vm.protos[pid].opt_flags & PFLAG_PLAIN == 0u8 || !is_inline_cb(mut vm, pid, cid) { return cb }
+    for w in vm.protos[pid].code { if dec_op(w) == OP_SET_UPVAL { return cb } }
+    cb.params = vm.protos[pid].param_count
+    cb.epoch = vm.layout_epoch
+    cb.plan.push(inline_cb(vm, pid, cid))
+    cb
+}
+
+priv fn apply_pair(mut cb: PairCallback, mut vm: Vm, recv: u64, key: u64, value: u64) -> u64 fails { JsError } {
+    // Other callbacks and getters can collect, change prototypes or
+    // escalate a plain read into a call between two visits.
+    if !cb.plan.is_empty() && vm.layout_epoch == cb.epoch && !vm.fn_objs.known_changed && !vm.fn_objs.any_native_gone
+        && vm.frames.len() < vm.frame_limit && vm.frame_limit <= vm.max_call_depth && vm.native_used + RUN_STACK <= vm.native_stack
+        && free_base(vm) + 32u64 <= vm.regs.len() {
+        let cr: [u64; 16] = [VAL_UNDEFINED; 16]
+        if cb.params > 0u8 { cr[0] = key }
+        if cb.params > 1u8 { cr[1] = value }
+        let (ok, r) = eval_inline_cb(mut vm, mut cb.plan[0], mut cr)
+        if ok { return r }
+    }
+    let a: [u64; 2] = [key, value]
+    vm.call_val(cb.fun, recv, a)?
+}
+
+/// Run a small, read-only callback without leaving the current
+/// interpreter loop. On a hole, coercion, or getter the whole operation
+/// can be replayed. No closure write or user-visible effect is allowed.
+@inline(never)
+priv fn short_array_cb(mut vm: Vm, protos: [RuntimeProto], recv: u64, key: u32, args: [u64]) -> u64 {
+    if args.is_empty() || !is_fn(args[0]) || is_native_fn(args[0]) || vm.no_fast_paths || vm.fn_objs.known_changed
+        || vm.fn_objs.any_native_gone || vm.frames.len() >= vm.frame_limit || vm.gc_stress
+        || vm.native_used + RUN_STACK + 2u64 * MID_STACK > vm.native_stack { return VAL_TDZ }
+    let aid: u64 = as_id(recv).to_u64()
+    if aid >= vm.arrays.len() || vm.arrays[aid].props_oid != NO_PID || !vm.arrays[aid].alive { return VAL_TDZ }
+    let len: u64 = vm.arrays[aid].elems.len()
+    if len > 64u64 || len == 0u64 { return VAL_TDZ }
+    let cid: u64 = as_id(args[0]).to_u64()
+    if cid >= vm.closures.len() || !vm.closures[cid].alive || vm.closures[cid].vm_ctx_id != NO_PID { return VAL_TDZ }
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    if pid >= protos.len() { return VAL_TDZ }
+    let p: view RuntimeProto = protos[pid]
+    if p.opt_flags & PFLAG_CB_OK == 0u8 || p.has_rest || p.is_async || p.gen != GEN_NONE
+        || !p.captured_params.is_empty() || p.code.len() > MAX_INLINE_CB || p.max_regs > 16u8 { return VAL_TDZ }
+    for w in p.code { if dec_op(w) == OP_SET_UPVAL { return VAL_TDZ } }
+    let reduce: bool = key == vm.wk.reduce
+    let some: bool = key == vm.wk.some
+    let acc: u64 = if args.len() > 1u64 { args[1] } else { VAL_TDZ }
+    let n: u64 = p.param_count.to_u64()
+    let cb: InlineCb = cb_from_proto(vm, p, cid)
+    let cr: [u64; 16] = [VAL_UNDEFINED; 16]
+    for i in 0u64..len {
+        let item: u64 = vm.arrays[aid].elems[i]
+        if item == VAL_TDZ { return VAL_TDZ }
+        if reduce && acc == VAL_TDZ { acc = item; continue }
+        for j in 0u64..p.max_regs.to_u64() { cr[j] = VAL_UNDEFINED }
+        let start: u64 = if reduce { 1u64 } else { 0u64 }
+        if reduce && n > 0u64 { cr[0] = acc }
+        if n > start { cr[start] = item }
+        if n > start + 1u64 { cr[start + 1u64] = val_int(i.to_i32()) }
+        if n > start + 2u64 { cr[start + 2u64] = recv }
+        let (done, res) = eval_inline_cb(mut vm, mut cb, mut cr)
+        if !done { return VAL_TDZ }
+        if reduce { acc = res } else if vm.is_truthy(res) == some { return val_bool(some) }
+    }
+    if reduce { acc } else { val_bool(!some) }
+}
+
+@inline(always)
+priv fn cb_num_fast(v: u64) -> (bool, f64) {
+    if v < TAG_BASE { return (true, as_f64_raw(v)) }
+    if is_int(v) { return (true, as_i32_raw(v).to_f64()) }
+    if is_text_or_more(v) { return (false, 0.0) }
+    (true, loop_num(v))
+}
+
+/// One call of `cb`, with its parameters in `cr` and undefined after them. False when the interpreter has to do it:
+/// then nothing has changed.
+@overflow(wrap)
+priv fn eval_inline_cb(mut vm: Vm, mut cb: InlineCb, mut cr: [u64; 16]) -> (bool, u64) {
+    let pc: u64 = 0u64
+    while pc < MAX_INLINE_CB {
+        let cur_pc: u64 = pc
+        pc += 1u64
+        let ins: u64 = cb.code[cur_pc]
+        let op: u8 = dec_op(ins)
+        let a: u64 = dec_a(ins) & 15u64
+        let b: u64 = dec_b(ins) & 15u64
+        let c: u64 = dec_c(ins) & 15u64
+
+        match op {
+            OP_GET_PROP => {
+                let obj_v: u64 = cr[b]
+                if !is_obj(obj_v) {
+                    if cb.str_ids[cur_pc] != vm.wk.length { return (false, VAL_UNDEFINED) }
+                    let ai: u64 = as_id(obj_v).to_u64()
+                    // The elements of the array that is gone through are elsewhere meanwhile
+                    if is_arr(obj_v) && ai < vm.arrays.len() && vm.arrays[ai].alive && !vm.arrays[ai].elems.is_empty() {
+                        cr[a] = val_int(vm.arrays[ai].elems.len().to_i32()); continue
+                    }
+                    if is_str(obj_v) && ai < vm.strings.len() { cr[a] = val_int(vm.str_u16[ai].to_i32()); continue }
+                    return (false, VAL_UNDEFINED)
+                }
+                let oi: u64 = as_id(obj_v).to_u64()
+                if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind != OBJ_PLAIN || oi == cb.global_oid {
+                    return (false, VAL_UNDEFINED)
+                }
+                let sh: u32 = vm.objects[oi].shape_id
+                if sh == cb.shapes[cur_pc] {
+                    let sl: u64 = cb.slots[cur_pc].to_u64()
+                    if sl < vm.objects[oi].slots.len() {
+                        let pv: u64 = vm.objects[oi].slots[sl]
+                        if pv != VAL_TDZ {
+                            cr[a] = pv
+                            continue
+                        }
+                    }
+                    return (false, VAL_UNDEFINED)
+                }
+                let key_id: u32 = cb.str_ids[cur_pc]
+                if sh.to_u64() < vm.shapes.len() && vm.shapes[sh.to_u64()].owner == NO_PID {
+                    if slot_of(vm, oi, key_id) is .Some(sl) {
+                        let pv: u64 = vm.objects[oi].slots[sl.to_u64()]
+                        if pv != VAL_TDZ {
+                            cb.shapes[cur_pc] = sh
+                            cb.slots[cur_pc] = sl
+                            cr[a] = pv
+                            continue
+                        }
+                    }
+                }
+                return (false, VAL_UNDEFINED)
+            },
+            OP_RET => return (true, cr[a]),
+            OP_RET_UNDEF => return (true, VAL_UNDEFINED),
+            OP_LOAD_INT => { cr[a] = TAG_INT | dec_imm(ins).to_u64() },
+            OP_LOAD_K => {
+                let ki: u64 = dec_imm(ins).to_u64()
+                cr[a] = cb.consts[ki & 31u64]
+            },
+            OP_LOAD_STR => { cr[a] = val_str(cb.str_ids[cur_pc]) },
+            OP_LOAD_PRIM => { cr[a] = TAG_PRIM | dec_b(ins) },
+            OP_MOVE => { cr[a] = cr[b] },
+            OP_GET_UPVAL => {
+                let ui: u64 = dec_b(ins)
+                let cid_c: u64 = vm.closures[cb.closure].upvals[ui].to_u64()
+                if cid_c >= vm.cells.len() || !vm.cell_alive[cid_c] || vm.cells[cid_c] == VAL_TDZ { return (false, VAL_UNDEFINED) }
+                cr[a] = vm.cells[cid_c]
+            },
+            OP_FMADD | OP_FMADD_L => {
+                let x: u64 = cr[b]
+                let y: u64 = cr[c]
+                let z: u64 = cr[dec_imm(ins).to_u64() & 15u64]
+                if !is_number(x) || !is_number(y) || !is_number(z) { return (false, VAL_UNDEFINED) }
+                // As in the interpreter, multiplication rounds before addition.
+                cr[a] = val_whole(val_to_f64(x) * val_to_f64(y) + val_to_f64(z))
+            },
+            OP_MATH_ROUND => {
+                if !is_number(cr[b]) { return (false, VAL_UNDEFINED) }
+                cr[a] = val_f64(js_math_round(val_to_f64(cr[b])))
+            },
+            OP_ADD => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if (lv & TAG_MASK) == TAG_INT && (rv & TAG_MASK) == TAG_INT {
+                    let s: i64 = as_i32_raw(lv).to_i64() + as_i32_raw(rv).to_i64()
+                    cr[a] = if s >= -2_147_483_648i64 && s <= 2_147_483_647i64 { val_int(s.to_i32()) } else { val_f64_unchecked(s.to_f64()) }
+                } else if lv < TAG_BASE && rv < TAG_BASE {
+                    cr[a] = val_f64(as_f64_raw(lv) + as_f64_raw(rv))
+                } else if !adds_as_str(lv) && !adds_as_str(rv) {
+                    cr[a] = val_f64(loop_num(lv) + loop_num(rv))
+                } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_SUB => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if (lv & TAG_MASK) == TAG_INT && (rv & TAG_MASK) == TAG_INT {
+                    let d: i64 = as_i32_raw(lv).to_i64() - as_i32_raw(rv).to_i64()
+                    cr[a] = if d >= -2_147_483_648i64 && d <= 2_147_483_647i64 { val_int(d.to_i32()) } else { val_f64_unchecked(d.to_f64()) }
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    let (ok2, y) = cb_num_fast(rv)
+                    if !ok1 || !ok2 { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(x - y)
+                }
+            },
+            OP_MUL => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if (lv & TAG_MASK) == TAG_INT && (rv & TAG_MASK) == TAG_INT {
+                    cr[a] = mul_int(as_i32_raw(lv), as_i32_raw(rv))
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    let (ok2, y) = cb_num_fast(rv)
+                    if !ok1 || !ok2 { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(x * y)
+                }
+            },
+            OP_DIV => {
+                let (ok1, x) = cb_num_fast(cr[b])
+                let (ok2, y) = cb_num_fast(cr[c])
+                if !ok1 || !ok2 { return (false, VAL_UNDEFINED) }
+                cr[a] = val_f64(x / y)
+            },
+            OP_MOD => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if (lv & TAG_MASK) == TAG_INT && (rv & TAG_MASK) == TAG_INT {
+                    let li: i32 = as_i32_raw(lv)
+                    let ri: i32 = as_i32_raw(rv)
+                    if ri != 0i32 && !(li == -2_147_483_648i32 && ri == -1i32) {
+                        let rem: i32 = li % ri
+                        cr[a] = if rem != 0i32 || li >= 0i32 { val_int(rem) } else { val_f64_unchecked(-0.0) }
+                    } else {
+                        cr[a] = val_f64(js_mod(li.to_f64(), ri.to_f64()))
+                    }
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    let (ok2, y) = cb_num_fast(rv)
+                    if !ok1 || !ok2 || cb.counted { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(js_mod(x, y))
+                }
+            },
+            OP_ADD_I32 => {
+                let lv: u64 = cr[b]
+                let ri: i32 = dec_imm(ins).to_i32()
+                if (lv & TAG_MASK) == TAG_INT {
+                    let s: i64 = as_i32_raw(lv).to_i64() + ri.to_i64()
+                    cr[a] = if s >= -2_147_483_648i64 && s <= 2_147_483_647i64 { val_int(s.to_i32()) } else { val_f64_unchecked(s.to_f64()) }
+                } else if lv < TAG_BASE {
+                    cr[a] = val_f64(as_f64_raw(lv) + ri.to_f64())
+                } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_SUB_I32 => {
+                let lv: u64 = cr[b]
+                let ri: i32 = dec_imm(ins).to_i32()
+                if (lv & TAG_MASK) == TAG_INT {
+                    let d: i64 = as_i32_raw(lv).to_i64() - ri.to_i64()
+                    cr[a] = if d >= -2_147_483_648i64 && d <= 2_147_483_647i64 { val_int(d.to_i32()) } else { val_f64_unchecked(d.to_f64()) }
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    if !ok1 { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(x - ri.to_f64())
+                }
+            },
+            OP_MUL_I32 => {
+                let lv: u64 = cr[b]
+                let ri: i32 = dec_imm(ins).to_i32()
+                if (lv & TAG_MASK) == TAG_INT {
+                    cr[a] = mul_int(as_i32_raw(lv), ri)
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    if !ok1 { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(x * ri.to_f64())
+                }
+            },
+            OP_ADD_RK | OP_SUB_RK | OP_MUL_RK | OP_DIV_RK | OP_SUB_KR | OP_DIV_KR => {
+                let lv: u64 = cr[b]
+                if op == OP_ADD_RK && adds_as_str(lv) { return (false, VAL_UNDEFINED) }
+                let (ok1, x) = cb_num_fast(lv)
+                if !ok1 { return (false, VAL_UNDEFINED) }
+                let ki: u64 = dec_imm(ins).to_u64()
+                let kv: u64 = cb.consts[ki & 31u64]
+                let k: f64 = val_to_f64(kv)
+                let r: f64 = match op {
+                    OP_ADD_RK => x + k, OP_SUB_RK => x - k, OP_MUL_RK => x * k,
+                    OP_DIV_RK => x / k, OP_SUB_KR => k - x, _ => k / x,
+                }
+                cr[a] = if is_int(lv) { val_whole(r) } else { val_f64(r) }
+            },
+            OP_NEG => {
+                let lv: u64 = cr[b]
+                if is_int(lv) {
+                    let n: i32 = as_i32_raw(lv)
+                    cr[a] = if n != 0i32 && n != -2_147_483_648i32 { val_int(-n) } else { val_f64(-n.to_f64()) }
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    if !ok1 { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(-x)
+                }
+            },
+            OP_POS => {
+                let lv: u64 = cr[b]
+                if is_number(lv) {
+                    cr[a] = lv
+                } else {
+                    let (ok1, x) = cb_num_fast(lv)
+                    if !ok1 { return (false, VAL_UNDEFINED) }
+                    cr[a] = val_f64(x)
+                }
+            },
+            OP_NOT => { cr[a] = val_bool(!vm.is_truthy(cr[b])) },
+            OP_BIT_NOT => {
+                let lv: u64 = cr[b]
+                if is_int(lv) { cr[a] = val_int(~as_i32_raw(lv)) } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR | OP_USHR => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if !is_int(lv) || !is_int(rv) { return (false, VAL_UNDEFINED) }
+                let x: i32 = as_i32_raw(lv)
+                let y: i32 = as_i32_raw(rv)
+                cr[a] = match op {
+                    OP_BIT_AND => val_int(x & y),
+                    OP_BIT_OR => val_int(x | y),
+                    OP_BIT_XOR => val_int(x ^ y),
+                    OP_SHL => val_int(x << (y.to_u32() & 31u32).to_i32()),
+                    OP_SHR => val_int(x >> (y.to_u32() & 31u32).to_i32()),
+                    _ => {
+                        let u: u32 = x.to_u32() >> (y.to_u32() & 31u32)
+                        if u <= 2_147_483_647u32 { val_int(u.to_i32()) } else { val_f64_unchecked(u.to_f64()) }
+                    },
+                }
+            },
+            OP_BIT_AND_I32 => {
+                let lv: u64 = cr[b]
+                if is_int(lv) { cr[a] = val_int(as_i32_raw(lv) & dec_imm(ins).to_i32()) } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_USHR_I32 => {
+                let lv: u64 = cr[b]
+                if !is_int(lv) { return (false, VAL_UNDEFINED) }
+                let u: u32 = as_i32_raw(lv).to_u32() >> (dec_imm(ins) & 31u32)
+                cr[a] = if u <= 2_147_483_647u32 { val_int(u.to_i32()) } else { val_f64_unchecked(u.to_f64()) }
+            },
+            OP_LT => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if is_int(lv) && is_int(rv) {
+                    cr[a] = val_bool(as_i32_raw(lv) < as_i32_raw(rv))
+                } else if lv < TAG_BASE && rv < TAG_BASE {
+                    cr[a] = val_bool(as_f64_raw(lv) < as_f64_raw(rv))
+                } else if !compares_slowly(vm, lv, rv) {
+                    cr[a] = val_bool(vm_lt(vm, lv, rv))
+                } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_LE => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if is_int(lv) && is_int(rv) {
+                    cr[a] = val_bool(as_i32_raw(lv) <= as_i32_raw(rv))
+                } else if lv < TAG_BASE && rv < TAG_BASE {
+                    cr[a] = val_bool(as_f64_raw(lv) <= as_f64_raw(rv))
+                } else if !compares_slowly(vm, lv, rv) {
+                    cr[a] = val_bool(vm_le(vm, lv, rv))
+                } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_GT => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if is_int(lv) && is_int(rv) {
+                    cr[a] = val_bool(as_i32_raw(lv) > as_i32_raw(rv))
+                } else if lv < TAG_BASE && rv < TAG_BASE {
+                    cr[a] = val_bool(as_f64_raw(lv) > as_f64_raw(rv))
+                } else if !compares_slowly(vm, lv, rv) {
+                    cr[a] = val_bool(vm_gt(vm, lv, rv))
+                } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_GE => {
+                let lv: u64 = cr[b]
+                let rv: u64 = cr[c]
+                if is_int(lv) && is_int(rv) {
+                    cr[a] = val_bool(as_i32_raw(lv) >= as_i32_raw(rv))
+                } else if lv < TAG_BASE && rv < TAG_BASE {
+                    cr[a] = val_bool(as_f64_raw(lv) >= as_f64_raw(rv))
+                } else if !compares_slowly(vm, lv, rv) {
+                    cr[a] = val_bool(vm_ge(vm, lv, rv))
+                } else { return (false, VAL_UNDEFINED) }
+            },
+            OP_EQ | OP_NE => {
+                // Nullish comparisons never coerce the other operand.
+                // Other loose comparisons may run arbitrary script.
+                let left: bool = cr[b] == VAL_NULL || cr[b] == VAL_UNDEFINED
+                let right: bool = cr[c] == VAL_NULL || cr[c] == VAL_UNDEFINED
+                if !left && !right { return (false, VAL_UNDEFINED) }
+                cr[a] = val_bool((left && right) == (op == OP_EQ))
+            },
+            OP_SEQ | OP_SNE => {
+                let .Some(same) = quick_eq(vm, cr[b], cr[c]) else { return (false, VAL_UNDEFINED) }
+                cr[a] = val_bool(same == (op == OP_SEQ))
+            },
+            OP_NOP => {
+                if cb.counted { return (false, VAL_UNDEFINED) }
+            },
+            OP_GET_ELEM => {
+                let (arr, at) = (cr[b], cr[c])
+                if is_obj(arr) && is_str(at) && !cb.counted && vm.jit_may_run() {
+                    let v: u64 = named_in_loop(mut vm, arr, at)
+                    if v == VAL_TDZ { return (false, VAL_UNDEFINED) }
+                    cr[a] = v
+                    continue
+                }
+                if !is_arr(arr) || !is_int(at) || as_i32_raw(at) < 0i32 { return (false, VAL_UNDEFINED) }
+                let (ai, k) = (as_id(arr).to_u64(), as_i32_raw(at).to_u64())
+                if ai >= vm.arrays.len() || k >= vm.arrays[ai].elems.len() { return (false, VAL_UNDEFINED) }
+                let ev: u64 = vm.arrays[ai].elems[k]
+                if ev == VAL_TDZ { return (false, VAL_UNDEFINED) }
+                cr[a] = ev
+            },
+            OP_GET_UPVAL_ELEM => {
+                let cell: u64 = vm.closures[cb.closure].upvals[dec_b(ins)].to_u64()
+                if cell >= vm.cells.len() || !vm.cell_alive[cell] { return (false, VAL_UNDEFINED) }
+                let (arr, at) = (vm.cells[cell], cr[c])
+                if is_obj(arr) && is_str(at) && dec_imm(ins) == 0u32 && !cb.counted && vm.jit_may_run() {
+                    let v: u64 = named_in_loop(mut vm, arr, at)
+                    if v == VAL_TDZ { return (false, VAL_UNDEFINED) }
+                    cr[a] = v
+                    continue
+                }
+                if !is_arr(arr) || !is_int(at) { return (false, VAL_UNDEFINED) }
+                let (ai, k) = (as_id(arr).to_u64(), as_i32_raw(at).to_i64() + dec_imm(ins).to_i64())
+                if k < 0i64 || ai >= vm.arrays.len() || k.to_u64() >= vm.arrays[ai].elems.len() { return (false, VAL_UNDEFINED) }
+                let ev: u64 = vm.arrays[ai].elems[k.to_u64()]
+                if ev == VAL_TDZ { return (false, VAL_UNDEFINED) }
+                cr[a] = ev
+            },
+            OP_SET_UPVAL => {
+                let cell: u64 = vm.closures[cb.closure].upvals[dec_a(ins)].to_u64()
+                if cell >= vm.cells.len() || !vm.cell_alive[cell] { return (false, VAL_UNDEFINED) }
+                vm.cells[cell] = cr[b]
+                gc_wrote_cell(mut vm, cell, cr[b])
+            },
+            OP_JMP => { pc = dec_imm(ins).to_u64() },
+            OP_JMP_FALSE => { if !vm.is_truthy(cr[a]) { pc = jump_to(ins) } },
+            OP_JMP_TRUE => { if vm.is_truthy(cr[a]) { pc = jump_to(ins) } },
+            OP_JMP_NULLISH => { if cr[a] == VAL_NULL || cr[a] == VAL_UNDEFINED { pc = jump_to(ins) } },
+            OP_JMP_SEQ | OP_JMP_SNE | OP_JMP_SEQ_K | OP_JMP_SNE_K => {
+                let r: u64 = if op == OP_JMP_SEQ || op == OP_JMP_SNE { cr[b] } else { cb.consts[dec_b(ins) & 31u64] }
+                let .Some(same) = quick_eq(vm, cr[a], r) else { return (false, VAL_UNDEFINED) }
+                if same == (op == OP_JMP_SEQ || op == OP_JMP_SEQ_K) { pc = jump_to(ins) }
+            },
+            OP_JMP_LT | OP_JMP_GE | OP_JMP_LE | OP_JMP_GT | OP_JMP_LT_K | OP_JMP_GE_K | OP_JMP_LE_K | OP_JMP_GT_K
+            | OP_JMP_NLE_K | OP_JMP_NGE_K => {
+                let l: u64 = cr[a]
+                let r: u64 = if op == OP_JMP_LT || op == OP_JMP_GE || op == OP_JMP_LE || op == OP_JMP_GT { cr[b] } else { cb.consts[dec_b(ins) & 31u64] }
+                if compares_slowly(vm, l, r) { return (false, VAL_UNDEFINED) }
+                let goes: bool = match op {
+                    OP_JMP_LT | OP_JMP_LT_K => vm_lt(vm, l, r),
+                    OP_JMP_GE | OP_JMP_GE_K => !vm_lt(vm, l, r),
+                    OP_JMP_LE | OP_JMP_LE_K => !vm_gt(vm, l, r),
+                    OP_JMP_GT | OP_JMP_GT_K => vm_gt(vm, l, r),
+                    OP_JMP_NLE_K => !vm_le(vm, l, r),
+                    _ => !vm_ge(vm, l, r),
+                }
+                if goes { pc = jump_to(ins) }
+            },
+            _ => return (false, VAL_UNDEFINED),
+        }
+    }
+    (false, VAL_UNDEFINED)
+}
+
+/// Evaluate pure straight-line `forEach(0)` / `map(1)` / `filter(2)` callback inline across `0..len`.
+/// Returns `(completed, next_index)` — if `!completed`, `exec_array_cb_loop` resumes from `next_index`.
+@inline(never)
+@overflow(wrap)
+pub fn exec_array_cb_inline(
+    mut vm: Vm,
+    recv: u64,
+    aid: u64,
+    out_id: u32,
+    pid_u: u64,
+    cid_u: u64,
+    pcount: u64,
+    max_r: u64,
+    len: u64,
+    mode: u8,
+) -> (bool, u64) fails { JsError } {
+    if pid_u >= vm.protos.len() || cid_u >= vm.closures.len() { return (false, 0u64) }
+    let code_len: u64 = vm.protos[pid_u].code.len()
+    let cb: InlineCb = inline_cb(vm, pid_u, cid_u)
+    let global_oid: u64 = cb.global_oid
+    let out_u: u64 = out_id.to_u64()
+    let step_budget: u64 = vm.step_budget
+    let deadline_ns: u64 = vm.deadline_ns
+    let steps: u64 = vm.steps_used
+
+    // Hoist source & output element Vecs (callback is pure: cannot mutate arrays or trigger GC)
+    let has_out: bool = mode != 0u8 && out_u != aid
+    let src_elems: Vec<u64> = std.mem.take(mut vm.arrays[aid].elems)
+    let out_elems: Vec<u64> = if has_out { std.mem.take(mut vm.arrays[out_u].elems) } else { [] }
+    let out_start_len: u64 = out_elems.len()
+    defer {
+        vm.arrays[aid].elems = std.mem.take(mut src_elems)
+        if has_out {
+            let grew: bool = out_elems.len() > out_start_len
+            vm.arrays[out_u].elems = std.mem.take(mut out_elems)
+            if grew && vm.arrays[out_u].mark == vm.gc_epoch { gc_redo_arr(mut vm, out_u) }
+        }
+    }
+    let eff_len: u64 = if len < src_elems.len() { len } else { src_elems.len() }
+
+    // Specialized tight loop 1: `arr.filter(o => o.prop <cmp> const)` (exact 4-op straight-line)
+    if mode == 2u8 && has_out && pcount >= 1u64 && code_len >= 4u64
+        && dec_op(cb.code[0]) == OP_GET_PROP && dec_b(cb.code[0]) == 0u64
+        && (dec_op(cb.code[1]) == OP_LOAD_INT || dec_op(cb.code[1]) == OP_LOAD_K)
+        && dec_op(cb.code[3]) == OP_RET && dec_a(cb.code[3]) == dec_a(cb.code[2])
+    {
+        let cmp_op: u8 = dec_op(cb.code[2])
+        let r_prop: u64 = dec_a(cb.code[0])
+        let r_k: u64 = dec_a(cb.code[1])
+        let swapped: bool = dec_b(cb.code[2]) == r_k && dec_c(cb.code[2]) == r_prop
+        let normal: bool = dec_b(cb.code[2]) == r_prop && dec_c(cb.code[2]) == r_k
+        if (normal || swapped) && r_prop != r_k && (cmp_op == OP_LT || cmp_op == OP_LE || cmp_op == OP_GT || cmp_op == OP_GE) {
+            let kv: u64 = if dec_op(cb.code[1]) == OP_LOAD_INT {
+                TAG_INT | dec_imm(cb.code[1]).to_u64()
+            } else {
+                let ki: u64 = dec_imm(cb.code[1]).to_u64()
+                cb.consts[ki & 31u64]
+            }
+            if is_int(kv) || kv < TAG_BASE {
+                let k_is_int: bool = is_int(kv)
+                let k_i32: i32 = if k_is_int { as_i32_raw(kv) } else { 0i32 }
+                let k_f64: f64 = if k_is_int { k_i32.to_f64() } else { as_f64_raw(kv) }
+                let eff_op: u8 = if !swapped {
+                    cmp_op
+                } else {
+                    match cmp_op { OP_LT => OP_GT, OP_LE => OP_GE, OP_GT => OP_LT, _ => OP_LE }
+                }
+                let key_id: u32 = cb.str_ids[0]
+                let sh_ic: u32 = IC_INVALID_SHAPE
+                let sl_ic: u64 = 0u64
+                for i in 0u64..eff_len {
+                    if step_budget > 0u64 {
+                        let ns: u64 = sat_add_u64(steps, 1u64)
+                        if ns > step_budget { vm.steps_used = ns; fail JsError.StepBudgetExceeded { limit: step_budget } }
+                    }
+                    if deadline_ns > 0u64 && (i & 255u64) == 0u64 && std.perf.now_ns() > deadline_ns {
+                        vm.steps_used = steps; fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
+                    }
+                    if (i & 255u64) == 0u64 && is_interrupted(vm) {
+                        vm.steps_used = steps; fail js_runtime_err(vm.interrupt_msg)
+                    }
+                    let item: u64 = src_elems[i]
+                    if !is_obj(item) { vm.steps_used = steps; return (false, i) }
+                    let oi: u64 = as_id(item).to_u64()
+                    if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind != OBJ_PLAIN || oi == global_oid {
+                        vm.steps_used = steps; return (false, i)
+                    }
+                    let sh: u32 = vm.objects[oi].shape_id
+                    if sh != sh_ic {
+                        if sh_ic != IC_INVALID_SHAPE || sh.to_u64() >= vm.shapes.len() || vm.shapes[sh.to_u64()].owner != NO_PID {
+                            vm.steps_used = steps; return (false, i)
+                        }
+                        if slot_of(vm, oi, key_id) is .Some(sl) {
+                            sh_ic = sh
+                            sl_ic = sl.to_u64()
+                        } else {
+                            vm.steps_used = steps; return (false, i)
+                        }
+                    }
+                    if sl_ic >= vm.objects[oi].slots.len() { vm.steps_used = steps; return (false, i) }
+                    let pv: u64 = vm.objects[oi].slots[sl_ic]
+                    if pv == VAL_TDZ { vm.steps_used = steps; return (false, i) }
+                    let hit: bool = if k_is_int && is_int(pv) {
+                        let x: i32 = as_i32_raw(pv)
+                        match eff_op { OP_GT => x > k_i32, OP_LT => x < k_i32, OP_GE => x >= k_i32, _ => x <= k_i32 }
+                    } else if pv < TAG_BASE {
+                        let x: f64 = as_f64_raw(pv)
+                        match eff_op { OP_GT => x > k_f64, OP_LT => x < k_f64, OP_GE => x >= k_f64, _ => x <= k_f64 }
+                    } else if is_int(pv) {
+                        let x: f64 = as_i32_raw(pv).to_f64()
+                        match eff_op { OP_GT => x > k_f64, OP_LT => x < k_f64, OP_GE => x >= k_f64, _ => x <= k_f64 }
+                    } else {
+                        vm.steps_used = steps; return (false, i)
+                    }
+                    if step_budget > 0u64 { steps = sat_add_u64(steps, 1u64) }
+                    if hit { out_elems.push(item) }
+                }
+                vm.steps_used = steps
+                return (true, len)
+            }
+        }
+    }
+
+    // Specialized tight loop 2: `arr.map(o => o.p1 <+|-|*|/> o.p2)` (exact 4-op straight-line)
+    if mode == 1u8 && has_out && pcount >= 1u64 && code_len >= 4u64
+        && dec_op(cb.code[0]) == OP_GET_PROP && dec_b(cb.code[0]) == 0u64
+        && dec_op(cb.code[1]) == OP_GET_PROP && dec_b(cb.code[1]) == 0u64
+        && dec_op(cb.code[3]) == OP_RET && dec_a(cb.code[3]) == dec_a(cb.code[2])
+    {
+        let bin_op: u8 = dec_op(cb.code[2])
+        let r1: u64 = dec_a(cb.code[0])
+        let r2: u64 = dec_a(cb.code[1])
+        if r1 != 0u64 && r1 != r2 && dec_b(cb.code[2]) == r1 && dec_c(cb.code[2]) == r2
+            && (bin_op == OP_ADD || bin_op == OP_SUB || bin_op == OP_MUL || bin_op == OP_DIV)
+        {
+            let key1: u32 = cb.str_ids[0]
+            let key2: u32 = cb.str_ids[1]
+            let sh_ic: u32 = IC_INVALID_SHAPE
+            let sl1: u64 = 0u64
+            let sl2: u64 = 0u64
+            for i in 0u64..eff_len {
+                if step_budget > 0u64 {
+                    let ns: u64 = sat_add_u64(steps, 1u64)
+                    if ns > step_budget { vm.steps_used = ns; fail JsError.StepBudgetExceeded { limit: step_budget } }
+                }
+                if deadline_ns > 0u64 && (i & 255u64) == 0u64 && std.perf.now_ns() > deadline_ns {
+                    vm.steps_used = steps; fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
+                }
+                if (i & 255u64) == 0u64 && is_interrupted(vm) {
+                    vm.steps_used = steps; fail js_runtime_err(vm.interrupt_msg)
+                }
+                let item: u64 = src_elems[i]
+                if !is_obj(item) { vm.steps_used = steps; return (false, i) }
+                let oi: u64 = as_id(item).to_u64()
+                if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind != OBJ_PLAIN || oi == global_oid {
+                    vm.steps_used = steps; return (false, i)
+                }
+                let sh: u32 = vm.objects[oi].shape_id
+                if sh != sh_ic {
+                    if sh_ic != IC_INVALID_SHAPE || sh.to_u64() >= vm.shapes.len() || vm.shapes[sh.to_u64()].owner != NO_PID {
+                        vm.steps_used = steps; return (false, i)
+                    }
+                    if slot_of(vm, oi, key1) is .Some(s1) && slot_of(vm, oi, key2) is .Some(s2) {
+                        sh_ic = sh
+                        sl1 = s1.to_u64()
+                        sl2 = s2.to_u64()
+                    } else {
+                        vm.steps_used = steps; return (false, i)
+                    }
+                }
+                let slen: u64 = vm.objects[oi].slots.len()
+                if sl1 >= slen || sl2 >= slen { vm.steps_used = steps; return (false, i) }
+                let lv: u64 = vm.objects[oi].slots[sl1]
+                let rv: u64 = vm.objects[oi].slots[sl2]
+                if lv == VAL_TDZ || rv == VAL_TDZ { vm.steps_used = steps; return (false, i) }
+                let res: u64 = if lv < TAG_BASE && rv < TAG_BASE {
+                    let x: f64 = as_f64_raw(lv)
+                    let y: f64 = as_f64_raw(rv)
+                    val_f64(match bin_op { OP_ADD => x + y, OP_SUB => x - y, OP_MUL => x * y, _ => x / y })
+                } else if is_int(lv) && is_int(rv) {
+                    let x: i64 = as_i32_raw(lv).to_i64()
+                    let y: i64 = as_i32_raw(rv).to_i64()
+                    match bin_op {
+                        OP_ADD => { let s: i64 = x + y; if s >= -2_147_483_648i64 && s <= 2_147_483_647i64 { val_int(s.to_i32()) } else { val_f64_unchecked(s.to_f64()) } },
+                        OP_SUB => { let d: i64 = x - y; if d >= -2_147_483_648i64 && d <= 2_147_483_647i64 { val_int(d.to_i32()) } else { val_f64_unchecked(d.to_f64()) } },
+                        OP_MUL => mul_int(as_i32_raw(lv), as_i32_raw(rv)),
+                        _ => val_f64(x.to_f64() / y.to_f64()),
+                    }
+                } else if (lv < TAG_BASE || is_int(lv)) && (rv < TAG_BASE || is_int(rv)) {
+                    let x: f64 = if lv < TAG_BASE { as_f64_raw(lv) } else { as_i32_raw(lv).to_f64() }
+                    let y: f64 = if rv < TAG_BASE { as_f64_raw(rv) } else { as_i32_raw(rv).to_f64() }
+                    val_f64(match bin_op { OP_ADD => x + y, OP_SUB => x - y, OP_MUL => x * y, _ => x / y })
+                } else {
+                    vm.steps_used = steps; return (false, i)
+                }
+                if step_budget > 0u64 { steps = sat_add_u64(steps, 1u64) }
+                out_elems.push(res)
+            }
+            vm.steps_used = steps
+            return (true, len)
+        }
+    }
+
+    // Specialized tight loop 3: `arr.filter(o => o.prop)` (exact 2-op straight-line, 2-shape polymorphic IC)
+    if mode == 2u8 && has_out && pcount >= 1u64 && code_len >= 2u64
+        && dec_op(cb.code[0]) == OP_GET_PROP && dec_b(cb.code[0]) == 0u64
+        && dec_op(cb.code[1]) == OP_RET && dec_a(cb.code[1]) == dec_a(cb.code[0])
+    {
+        let key_id: u32 = cb.str_ids[0]
+        let sh0: u32 = IC_INVALID_SHAPE
+        let sl0: u64 = 0u64
+        let sh1: u32 = IC_INVALID_SHAPE
+        let sl1: u64 = 0u64
+        for i in 0u64..eff_len {
+            if step_budget > 0u64 {
+                let ns: u64 = sat_add_u64(steps, 1u64)
+                if ns > step_budget { vm.steps_used = ns; fail JsError.StepBudgetExceeded { limit: step_budget } }
+            }
+            if deadline_ns > 0u64 && (i & 255u64) == 0u64 && std.perf.now_ns() > deadline_ns {
+                vm.steps_used = steps; fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
+            }
+            if (i & 255u64) == 0u64 && is_interrupted(vm) {
+                vm.steps_used = steps; fail js_runtime_err(vm.interrupt_msg)
+            }
+            let item: u64 = src_elems[i]
+            if !is_obj(item) { vm.steps_used = steps; return (false, i) }
+            let oi: u64 = as_id(item).to_u64()
+            if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind != OBJ_PLAIN || oi == global_oid {
+                vm.steps_used = steps; return (false, i)
+            }
+            let sh: u32 = vm.objects[oi].shape_id
+            let sl: u64 = if sh == sh0 {
+                sl0
+            } else if sh == sh1 {
+                sl1
+            } else {
+                if sh.to_u64() >= vm.shapes.len() || vm.shapes[sh.to_u64()].owner != NO_PID {
+                    vm.steps_used = steps; return (false, i)
+                }
+                if slot_of(vm, oi, key_id) is .Some(found) {
+                    let f: u64 = found.to_u64()
+                    if sh0 == IC_INVALID_SHAPE { sh0 = sh; sl0 = f }
+                    else if sh1 == IC_INVALID_SHAPE { sh1 = sh; sl1 = f }
+                    else { sh1 = sh0; sl1 = sl0; sh0 = sh; sl0 = f }
+                    f
+                } else {
+                    vm.steps_used = steps; return (false, i)
+                }
+            }
+            if sl >= vm.objects[oi].slots.len() { vm.steps_used = steps; return (false, i) }
+            let pv: u64 = vm.objects[oi].slots[sl]
+            if pv == VAL_TDZ { vm.steps_used = steps; return (false, i) }
+            if step_budget > 0u64 { steps = sat_add_u64(steps, 1u64) }
+            if vm.is_truthy(pv) { out_elems.push(item) }
+        }
+        vm.steps_used = steps
+        return (true, len)
+    }
+
+    let cr: [u64; 16] = [VAL_UNDEFINED; 16]
+
+    for i in 0u64..eff_len {
+        if step_budget > 0u64 {
+            let ns: u64 = sat_add_u64(steps, 1u64)
+            if ns > step_budget {
+                vm.steps_used = ns
+                fail JsError.StepBudgetExceeded { limit: step_budget }
+            }
+        }
+        if deadline_ns > 0u64 && (i & 255u64) == 0u64 && std.perf.now_ns() > deadline_ns {
+            vm.steps_used = steps
+            fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
+        }
+        if (i & 255u64) == 0u64 && is_interrupted(vm) {
+            vm.steps_used = steps
+            fail js_runtime_err(vm.interrupt_msg)
+        }
+        let item: u64 = src_elems[i]
+        if item == VAL_TDZ { vm.steps_used = steps; return (false, i) }
+        if pcount > 0u64 { cr[0] = item }
+        if pcount > 1u64 { cr[1] = val_int(i.to_i32()) }
+        if pcount > 2u64 { cr[2] = recv }
+        let ri: u64 = if pcount < 3u64 { pcount } else { 3u64 }
+        while ri < max_r { cr[ri & 15u64] = VAL_UNDEFINED; ri += 1u64 }
+
+        let (done, res) = eval_inline_cb(mut vm, mut cb, mut cr)
+        if !done {
+            vm.steps_used = steps
+            return (false, i)
+        }
+        if step_budget > 0u64 { steps = sat_add_u64(steps, 1u64) }
+        if mode == 1u8 {
+            if has_out { out_elems.push(res) } else { vm.arrays[out_u].elems.push(res); gc_wrote_arr(mut vm, out_u, res) }
+        } else if mode == 2u8 {
+            if vm.is_truthy(res) {
+                if has_out { out_elems.push(item) } else { arr_push(mut vm, out_u, item) }
+            }
+        }
+    }
+    vm.steps_used = steps
+    (true, len)
+}
+

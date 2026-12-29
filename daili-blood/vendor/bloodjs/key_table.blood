@@ -1,0 +1,154 @@
+namespace bloodjs
+
+// Position of each key in a Map or Set. Keys are canonical values (see `table_key`): numbers, or ids of
+// interned strings and objects. The hash is a cheap one, but seeded, because scripts choose the numbers.
+
+pub struct KeyTable {
+    pub keys: Vec<u64>   // power-of-two size, linear probing; VAL_TDZ is a free place
+    pub at: Vec<u64>
+    pub count: u64
+    pub s0: u64
+    pub s1: u64
+}
+
+pub fn KeyTable.with_key(key: std.crypto.SipKey) -> KeyTable {
+    KeyTable { keys: [], at: [], count: 0u64, s0: key.hash13_le(1u64, 1u64), s1: key.hash13_le(2u64, 1u64) | 1u64 }
+}
+
+pub fn KeyTable.len(t: KeyTable) -> u64 { t.count }
+
+@inline(always)
+@overflow(wrap)
+priv fn KeyTable.home(t: KeyTable, key: u64) -> u64 {
+    let w: std.u64.Wide = (key ^ t.s0).mul_wide(t.s1)
+    (w.lo ^ w.hi) & (t.keys.len() - 1u64)
+}
+
+/// Place that holds `key`, or the free place where it would go. The table is never full.
+@inline(always)
+@overflow(wrap)
+priv fn KeyTable.place(t: KeyTable, key: u64) -> u64 {
+    let i: u64 = t.home(key)
+    while t.keys[i] != key && t.keys[i] != VAL_TDZ { i = (i + 1u64) & (t.keys.len() - 1u64) }
+    i
+}
+
+pub fn KeyTable.get_cloned(t: KeyTable, key: u64) -> Option<u64> {
+    if t.count == 0u64 { return .None }
+    let i: u64 = t.place(key)
+    if t.keys[i] == VAL_TDZ { .None } else { .Some(t.at[i]) }
+}
+
+pub fn KeyTable.contains(t: KeyTable, key: u64) -> bool { t.get_cloned(key).is_some() }
+
+/// Return the existing position, or install the new one on a miss.
+/// Overwriting an existing entry must not cause a resize.
+pub fn KeyTable.claim(mut t: KeyTable, key: u64, at: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    if !t.keys.is_empty() {
+        i = t.place(key)
+        if t.keys[i] != VAL_TDZ { return .Some(t.at[i]) }
+    }
+    if (t.count + 1u64) * 2u64 > t.keys.len() {
+        t.resize(if t.keys.is_empty() { 8u64 } else { t.keys.len() * 2u64 })
+        i = t.place(key)
+    }
+    t.count += 1u64
+    t.keys[i] = key
+    t.at[i] = at
+    .None
+}
+
+pub fn KeyTable.insert(mut t: KeyTable, key: u64, at: u64) {
+    if (t.count + 1u64) * 2u64 > t.keys.len() { t.resize(if t.keys.is_empty() { 8u64 } else { t.keys.len() * 2u64 }) }
+    let i: u64 = t.place(key)
+    if t.keys[i] == VAL_TDZ { t.count += 1u64 }
+    t.keys[i] = key
+    t.at[i] = at
+}
+
+/// Capacity for a known number of distinct entries. Use the same load
+/// factor and minimum size as incremental insertion.
+priv fn reserve_entries(mut t: KeyTable, entries: u64) {
+    if entries <= t.keys.len() / 2u64 { return }
+    let size: u64 = 8u64
+    while entries > size / 2u64 { size *= 2u64 }
+    t.resize(size)
+}
+
+/// For bulk construction after reserve_entries with an upper bound
+/// on the input length. A duplicate keeps its first insertion position.
+@inline(always)
+priv fn claim_reserved(mut t: KeyTable, key: u64, at: u64) -> bool {
+    let i: u64 = t.place(key)
+    if t.keys[i] != VAL_TDZ { return false }
+    t.keys[i] = key
+    t.at[i] = at
+    t.count += 1u64
+    true
+}
+
+/// Drop unused reservation after constructing a set with duplicate keys.
+priv fn trim_entries(mut t: KeyTable) {
+    let n: u64 = t.keys.len()
+    while n > 8u64 && t.count <= n / 4u64 { n /= 2u64 }
+    if n < t.keys.len() { t.resize(n) }
+}
+
+priv fn KeyTable.resize(mut t: KeyTable, size: u64) {
+    let keys: Vec<u64> = std.mem.take(mut t.keys)
+    let at: Vec<u64> = std.mem.take(mut t.at)
+    t.keys = Vec.filled(size, VAL_TDZ)
+    t.at = Vec.filled(size, 0u64)
+    for i in 0u64..keys.len() {
+        if keys[i] == VAL_TDZ { continue }
+        let p: u64 = t.place(keys[i])
+        t.keys[p] = keys[i]
+        t.at[p] = at[i]
+    }
+}
+
+@overflow(wrap)
+pub fn KeyTable.remove(mut t: KeyTable, key: u64) -> Option<u64> {
+    if t.count == 0u64 { return .None }
+    let hole: u64 = t.place(key)
+    if t.keys[hole] == VAL_TDZ { return .None }
+    let was: u64 = t.at[hole]
+    t.count -= 1u64
+    // Move later keys of the run back, so that no lookup stops early at the hole
+    let mask: u64 = t.keys.len() - 1u64
+    let j: u64 = hole
+    loop {
+        j = (j + 1u64) & mask
+        if t.keys[j] == VAL_TDZ { break }
+        if ((j - t.home(t.keys[j])) & mask) >= ((j - hole) & mask) {
+            t.keys[hole] = t.keys[j]
+            t.at[hole] = t.at[j]
+            hole = j
+        }
+    }
+    t.keys[hole] = VAL_TDZ
+    .Some(was)
+}
+
+pub fn KeyTable.all_keys(t: KeyTable) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(t.count)
+    for k in t.keys { if k != VAL_TDZ { out.push(k) } }
+    out
+}
+
+/// Give back most of the storage when hardly any of it is in use.
+pub fn KeyTable.give_back(mut t: KeyTable) {
+    if t.keys.len() > 64u64 && t.count * 8u64 < t.keys.len() { t.resize(t.keys.len() / 2u64) }
+}
+
+pub fn KeyTable.clear(mut t: KeyTable) {
+    if t.count == 0u64 && t.keys.len() <= 64u64 { return }
+    t.count = 0u64
+    if t.keys.len() > 64u64 {
+        t.keys = []
+        t.at = []
+    } else {
+        for k in mut t.keys { k = VAL_TDZ }
+    }
+}

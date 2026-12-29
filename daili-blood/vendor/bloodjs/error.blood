@@ -1,0 +1,35 @@
+namespace bloodjs
+
+/// Error raised by the BloodJS lexer, parser, compiler, serializer, or VM.
+@derive(Eq, Show)
+pub enum JsError {
+    Syntax { line: u64, col: u64, msg: str }
+    Compile { msg: str }
+    Runtime { msg: str }
+    StepBudgetExceeded { limit: u64 }
+    TimeoutExceeded { limit_ms: u64 }
+    MemoryLimitExceeded { limit: u64, requested: u64 }
+    StackOverflow { limit: u64 }
+    TypeErr { msg: str }
+    BadBytecode { msg: str }
+    JsThrow { val: u64 }
+}
+
+pub fn js_syntax_err(line: u64, col: u64, msg: str) -> JsError {
+    JsError.Syntax { line, col, msg: msg.clone() }
+}
+
+pub fn js_compile_err(msg: str) -> JsError {
+    JsError.Compile { msg: msg.clone() }
+}
+
+pub fn js_runtime_err(msg: str) -> JsError {
+    JsError.Runtime { msg: msg.clone() }
+}
+
+pub fn js_type_err(msg: str) -> JsError {
+    JsError.TypeErr { msg: msg.clone() }
+}
+
+/// Did the script reach a limit, rather than do something wrong?
+priv fn is_limit(e: JsError) -> bool { e is JsError.StepBudgetExceeded { .. } | JsError.MemoryLimitExceeded { .. } | JsError.TimeoutExceeded { .. } }

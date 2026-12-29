@@ -33,6 +33,7 @@ Workspace {
         "platform/win32",
         "ui/desktop",
         "cli/daili-cli",
+        "vendor/bloodjs",
     ]
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
 }

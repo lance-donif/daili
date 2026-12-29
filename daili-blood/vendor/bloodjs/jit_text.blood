@@ -1,0 +1,510 @@
+namespace bloodjs
+
+// Short, non-reentrant text operations for compiled code. A failed
+// attempt leaves the original instruction safe to execute in the VM.
+// No accessors, object coercions, collector calls or storage relocation.
+
+pub fn Vm.jit_formats(vm: Vm, value: u64, key: u32) -> bool {
+    if is_arr(value) { return key == vm.wk.join }
+    if is_number(value) { return key == vm.wk.to_string || vm.strings[key.to_u64()] == "toFixed" }
+    is_str(value) && (key == vm.wk.replace || key == vm.wk.replace_all || key == vm.wk.repeat || key == vm.wk.pad_start || key == vm.wk.pad_end || key == vm.wk.to_lower_case || key == vm.wk.to_upper_case)
+}
+
+// Large enough for a table of short lines, with a hard bound on
+// the work between VM safepoints.
+priv const JIT_JOIN_BYTES: u64 = 65_536u64
+priv const JIT_PARTS: u64 = 4096u64
+
+/// Store an ASCII result only once all the checks have succeeded.
+priv fn Vm.jit_ascii(mut vm: Vm, move text: str) -> u64 {
+    let n: u64 = text.len()
+    if n >= JIT_JOIN_BYTES || !str_room(vm) || !vm.has_room(n + 24u64) { return VAL_TDZ }
+    vm.memory_used += n + 24u64
+    val_str(vm.take_str(move text, n))
+}
+
+priv fn ascii_piece(vm: Vm, v: u64, mut out: str, limit: u64 = LONG_STR) -> bool {
+    let whole: u64 = as_whole(v)
+    if is_int(whole) { std.text.push_i64(mut out, as_i32_raw(whole).to_i64()) }
+    else if is_number(v) { out.push(num_to_js_str(val_to_f64(v))) }
+    else if is_str(v) {
+        let i: u64 = as_id(v).to_u64()
+        let n: u64 = vm.strings[i].len()
+        if n >= LONG_STR || n != vm.str_u16[i].to_u64() { return false }
+        out.push(vm.strings[i])
+    } else if v == VAL_TRUE { out.push("true") }
+    else if v == VAL_FALSE { out.push("false") }
+    else if v == VAL_NULL { out.push("null") }
+    else if v == VAL_UNDEFINED { out.push("undefined") }
+    else { return false }
+    out.len() < limit
+}
+
+priv fn join_pieces(vm: Vm, sep: u64, items: [u64]) -> Option<str> {
+    if items.len() > JIT_PARTS { return .None }
+    let delimiter: str = ""
+    if sep == VAL_UNDEFINED { delimiter = "," }
+    else if !ascii_piece(vm, sep, mut delimiter) { return .None }
+    let out: str = ""
+    for i in 0u64..items.len() {
+        if i != 0u64 { out.push(delimiter) }
+        let v: u64 = items[i]
+        if out.len() >= JIT_JOIN_BYTES || (v != VAL_NULL && v != VAL_UNDEFINED && !ascii_piece(vm, v, mut out, JIT_JOIN_BYTES)) { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn Vm.jit_pad(mut vm: Vm, text: u64, key: u32, args: [u64]) -> u64 {
+    let id: u64 = as_id(text).to_u64()
+    let n: u64 = vm.strings[id].len()
+    if args.is_empty() || args[0] == VAL_UNDEFINED { return text }
+    if !is_number(args[0]) { return VAL_TDZ }
+    let size: f64 = to_integer_or_inf(vm, args[0])
+    if size <= n.to_f64() { return text }
+    if size >= LONG_STR.to_f64() { return VAL_TDZ }
+    let fill: str = ""
+    if args.len() < 2u64 || args[1] == VAL_UNDEFINED { fill = " " }
+    else if !ascii_piece(vm, args[1], mut fill) { return VAL_TDZ }
+    if fill.is_empty() { return text }
+    let out: str = ""
+    if key == vm.wk.pad_end { out.push(vm.strings[id]) }
+    let left: u64 = size.to_u64() - n
+    while left >= fill.len() { out.push(fill); left -= fill.len() }
+    if left != 0u64 { out.push(fill[0u64..left]) }
+    if key == vm.wk.pad_start { out.push(vm.strings[id]) }
+    vm.jit_ascii(move out)
+}
+
+/// Formatting has operation-specific step costs. Use the interpreter
+/// whenever those costs, a deadline or an interrupt may be observed.
+priv fn jit_format(mut vm: Vm, what: u64, v: u64, key: u32, args: [u64]) -> u64 {
+    if !vm.jit_may_run() || vm.jit_step_limit() != 0u64 || vm.gc_stress { return VAL_TDZ }
+    if what == ASK_STRING {
+        if is_str(v) { return v }
+        let out: str = ""
+        if !ascii_piece(vm, v, mut out) { return VAL_TDZ }
+        return vm.jit_ascii(move out)
+    }
+    if what == ASK_JOIN {
+        let .Some(out) = join_pieces(vm, v, args) else { return VAL_TDZ }
+        return vm.jit_ascii(move out)
+    }
+    if !vm.jit_formats(v, key) { return VAL_TDZ }
+    if is_arr(v) {
+        let i: u64 = as_id(v).to_u64()
+        if vm.arrays[i].props_oid != NO_PID || !vm.str_visiting.is_empty() { return VAL_TDZ }
+        let sep: u64 = if args.is_empty() { VAL_UNDEFINED } else { args[0] }
+        let .Some(out) = join_pieces(vm, sep, vm.arrays[i].elems.view_of()) else { return VAL_TDZ }
+        return vm.jit_ascii(move out)
+    }
+    if is_number(v) {
+        if key == vm.wk.to_string {
+            let radix: u32 = 10u32
+            if !args.is_empty() && args[0] != VAL_UNDEFINED {
+                if !is_number(args[0]) { return VAL_TDZ }
+                let r: f64 = to_integer_or_inf(vm, args[0])
+                if r < 2.0 || r > 36.0 || !r.is_finite() { return VAL_TDZ }
+                radix = r.to_u32()
+            }
+            let number: f64 = val_to_f64(v)
+            let out: str = if radix == 10u32 { num_to_js_str(number) } else { num_to_radix_str(number, radix) }
+            return vm.jit_ascii(move out)
+        }
+        let digits: u64 = if args.is_empty() || args[0] == VAL_UNDEFINED { 0u64 } else {
+            if !is_number(args[0]) { return VAL_TDZ }
+            let df: f64 = to_integer_or_inf(vm, args[0])
+            if !df.is_finite() || df < 0.0 || df > 100.0 { return VAL_TDZ }
+            df.to_u64()
+        }
+        return vm.jit_ascii(num_to_fixed_str(val_to_f64(v), digits))
+    }
+    let id: u64 = as_id(v).to_u64()
+    if key == vm.wk.replace || key == vm.wk.replace_all {
+        if args.len() != 2u64 { return VAL_TDZ }
+        return jit_answer(try jit_replace(mut vm, v, args[0], args[1], key == vm.wk.replace_all))
+    }
+    let n: u64 = vm.strings[id].len()
+    if n != vm.str_u16[id].to_u64() || n >= LONG_STR { return VAL_TDZ }
+    if key == vm.wk.repeat {
+        if args.len() != 1u64 || !is_number(args[0]) { return VAL_TDZ }
+        let count: f64 = to_integer_or_inf(vm, args[0])
+        if !count.is_finite() || count < 0.0 || count >= JIT_JOIN_BYTES.to_f64() || count.to_u64() * n >= JIT_JOIN_BYTES { return VAL_TDZ }
+        if n == 0u64 || count == 1.0 { return v }
+        let out: str = ""
+        for _ in 0u64..count.to_u64() { out.push(vm.strings[id]) }
+        return vm.jit_ascii(move out)
+    }
+    if key == vm.wk.pad_start || key == vm.wk.pad_end { return vm.jit_pad(v, key, args) }
+    let out: str = ascii_case(vm.strings[id], key == vm.wk.to_upper_case)
+    vm.jit_ascii(move out)
+}
+
+/// Literal separators on ASCII strings. The array and all pieces
+/// must fit without moving a table addressed by native code. Compute
+/// byte offsets first so a failed attempt publishes nothing.
+priv fn jit_split(mut vm: Vm, text: u64, sep: u64) -> u64 {
+    if !is_str(text) || !is_str(sep) || !vm.jit_may_run() || vm.fn_objs.any_native_gone
+        || vm.jit_step_limit() != 0u64 || vm.gc_stress || (vm.free_arrays.is_empty() && vm.arrays.len() == vm.arrays.cap()) { return VAL_TDZ }
+    let id: u64 = as_id(text).to_u64()
+    let sid: u64 = as_id(sep).to_u64()
+    let n: u64 = vm.strings[id].len()
+    let m: u64 = vm.strings[sid].len()
+    if n >= JIT_JOIN_BYTES || m > 64u64 || n != vm.str_u16[id].to_u64() || m != vm.str_u16[sid].to_u64() { return VAL_TDZ }
+    // Most one-byte separators make just a few pieces. Keep those
+    // boundaries on the stack and scan the subject once.
+    if m == 1u64 && n <= 256u64 {
+        let cuts: [(u32, u32); 16] = [(0u32, 0u32); 16]
+        let (count, start, ch) = (0u64, 0u32, vm.strings[sid].byte(0u64))
+        let text_bytes: [u8] = vm.strings[id]
+        for i in 0u64..n {
+            if text_bytes[i] != ch { continue }
+            cuts[count] = (start, i.to_u32())
+            count += 1u64
+            if count == 16u64 { break }
+            start = i.to_u32() + 1u32
+        }
+        if count < 16u64 {
+            cuts[count] = (start, n.to_u32())
+            return ascii_parts(mut vm, id, cuts[0u64..count + 1u64], n - count)
+        }
+    }
+    let cuts: Vec<(u32, u32)> = []
+    if m == 0u64 {
+        if n > JIT_PARTS { return VAL_TDZ }
+        for i in 0u64..n { cuts.push((i.to_u32(), (i + 1u64).to_u32())) }
+    } else {
+        let pos: u64 = 0u64
+        loop {
+            if cuts.len() == JIT_PARTS { return VAL_TDZ }
+            let found: i32 = str_find_from(vm.strings[id], vm.strings[sid], pos)
+            if found < 0i32 { cuts.push((pos.to_u32(), n.to_u32())); break }
+            cuts.push((pos.to_u32(), found.to_u32()))
+            pos = found.to_u64() + m
+        }
+    }
+    let bytes: u64 = n - m * (if cuts.is_empty() { 0u64 } else { cuts.len() - 1u64 })
+    ascii_parts(mut vm, id, cuts.view_of(), bytes)
+}
+
+priv fn ascii_parts(mut vm: Vm, id: u64, cuts: [(u32, u32)], bytes: u64) -> u64 {
+    if vm.free_arrays.is_empty() && vm.arrays.len() == vm.arrays.cap() { return VAL_TDZ }
+    let extra: u64 = cuts.len() - std.num.min(cuts.len(), vm.free_strings.len())
+    let need: u64 = vm.strings.len() + extra
+    let cost: u64 = 32u64 + 8u64 * cuts.len()
+    if !vm.has_room(cost + 24u64 * cuts.len() + bytes) || vm.strings.cap() < need || vm.str_is_interned.cap() < need
+        || vm.str_is_key.cap() < need || vm.str_u16.cap() < need { return VAL_TDZ }
+    let a: u32 = vm.alloc_arr_charged(cuts.len(), cost)
+    vm.memory_used += cost
+    for cut in cuts {
+        let pos: u64 = cut.0.to_u64()
+        let end: u64 = cut.1.to_u64()
+        // A short substring often names a property. Reuse the existing
+        // key directly, without copying the text or interning user input.
+        // With a memory limit, keep the same per-piece allocation and
+        // GC boundary even when an equal string happens to be interned.
+        let value: u32 = if vm.memory_limit == 0u64 && end - pos <= JIT_INTERN_LIMIT
+            && vm.str_intern.get_cloned(vm.strings[id][pos..end]) is .Some(key) {
+            key
+        } else {
+            let part: str = vm.strings[id][pos..end].clone()
+            vm.memory_used += 24u64 + end - pos
+            vm.take_str(move part, end - pos)
+        }
+        vm.arrays[a.to_u64()].elems.push(val_str(value))
+    }
+    val_arr(a)
+}
+
+/// A source byte that is a literal on its own. Restrict the flags and
+/// replacement syntax so no match object, captures or callback can escape.
+pub fn Vm.jit_literal_replace(vm: Vm, pat: u32, flags: u32, rep: u32) -> bool {
+    let s: view str = vm.strings[pat.to_u64()]
+    let t: view str = vm.strings[rep.to_u64()]
+    s.len() == 1u64 && s.byte(0u64) >= 32u8 && s.byte(0u64) < 127u8 && !".^$*+?()[]{}|\\/".contains(s)
+        && vm.strings[flags.to_u64()] == "g" && t.len() == vm.str_u16[rep.to_u64()].to_u64()
+        && t.len() < LONG_STR && !t.contains("$")
+}
+
+/// Virtual RegExp literals are dead after their calls. Apply each
+/// replacement to the result of the preceding one. A later pattern may
+/// match text introduced by an earlier replacement.
+priv fn replace_bytes_in_loop(mut vm: Vm, v: u64, pairs: [u64]) -> u64 {
+    if !is_str(v) || vm.fn_objs.known_changed || vm.fn_objs.any_native_gone || vm.gc_stress
+        || vm.jit_step_limit() != 0u64 || vm.native_used + RE_PARSE_FRAME + RUN_STACK > vm.native_stack
+        || !vm.has_room(RE_NODE_BYTES + 144u64 * RE_ENTRY_BYTES + 128u64 * pairs.len()) { return VAL_TDZ }
+    let sid: u64 = as_id(v).to_u64()
+    if vm.strings[sid].len() >= JIT_JOIN_BYTES || vm.strings[sid].len() != vm.str_u16[sid].to_u64() { return VAL_TDZ }
+    let changed: bool = false
+    let cost: u64 = 128u64 * pairs.len()
+    let out: str = ""
+    for i in 0u64..pairs.len() / 2u64 {
+        let ch: view str = vm.strings[as_id(pairs[2u64 * i]).to_u64()]
+        let rep: view str = vm.strings[as_id(pairs[2u64 * i + 1u64]).to_u64()]
+        if changed {
+            if !out.contains(ch) { continue }
+            if out.len() * rep.len() >= JIT_JOIN_BYTES { return VAL_TDZ }
+            out = out.replace(ch, rep)
+        } else {
+            if !vm.strings[sid].contains(ch) { continue }
+            if vm.strings[sid].len() * rep.len() >= JIT_JOIN_BYTES { return VAL_TDZ }
+            out = vm.strings[sid].replace(ch, rep)
+            changed = true
+        }
+        // A tight heap can observe failure at any intermediate call.
+        // Retry in the VM before publishing a result in that case.
+        cost += out.len() + 24u64
+        if !vm.has_room(cost) { return VAL_TDZ }
+    }
+    if changed { vm.jit_ascii(move out) } else { v }
+}
+
+/// A borrowed ASCII slice or a small nonnegative integer. A short
+/// replacement function can project a capture, take a substring, and
+/// transform it without allocating JS arguments or a JS call frame.
+@derive(Copy)
+priv struct ReplacementPiece {
+    id: u32 = NO_PID
+    at: u64 = 0u64
+    len: u64 = 0u64
+    number: bool = false
+    copies: u64 = 1u64
+    casing: u8 = 0u8
+}
+
+/// Only read local registers, the match and linked string constants.
+/// No write, coercion of an object or arbitrary call can be replayed.
+/// If any operation is outside this subset, discard the private buffer
+/// and retry the original replace with lastIndex still unchanged.
+priv fn emit_replacement(vm: Vm, callback: u64, sid: u64, m: ReMatch, mut out: str) -> bool {
+    if !is_fn(callback) || is_native_fn(callback) || vm.no_fast_paths || vm.frames.len() >= vm.frame_limit
+        || vm.native_used + RUN_STACK + 2u64 * MID_STACK > vm.native_stack { return false }
+    let cid: u32 = as_id(callback)
+    if vm.jit_elsewhere(cid) || !vm.closures[cid.to_u64()].alive { return false }
+    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    if pid >= vm.protos.len() { return false }
+    let p: view RuntimeProto = vm.protos[pid]
+    if p.has_rest || p.is_async || p.gen != GEN_NONE || !p.captured_params.is_empty()
+        || p.code.len() > 16u64 || p.max_regs > 16u8 || p.param_count > 16u8 { return false }
+    let reg: [ReplacementPiece; 16] = [ReplacementPiece {}; 16]
+    for i in 0u64..p.param_count.to_u64() {
+        if i < m.groups.len() {
+            if m.groups[i] is .Some((a, b)) { reg[i] = ReplacementPiece { id: sid.to_u32(), at: a, len: b - a } }
+        } else if i == m.groups.len() { reg[i] = ReplacementPiece { number: true, len: m.start } }
+        else if i == m.groups.len() + 1u64 { reg[i] = ReplacementPiece { id: sid.to_u32(), len: vm.strings[sid].len() } }
+    }
+    for w in p.code {
+        let (a, b, c) = (dec_a(w), dec_b(w), dec_c(w))
+        let imm: u64 = dec_imm(w).to_u64()
+        if a >= 16u64 || b >= 16u64 { return false }
+        let x: ReplacementPiece = reg[b]
+        match dec_op(w) {
+            OP_MOVE => reg[a] = x,
+            OP_LOAD_INT if imm < JIT_JOIN_BYTES => reg[a] = ReplacementPiece { number: true, len: imm },
+            OP_LOAD_STR if imm < p.str_ids.len() => {
+                let id: u32 = p.str_ids[imm]
+                let n: u64 = vm.strings[id.to_u64()].len()
+                if n >= JIT_JOIN_BYTES || n != vm.str_u16[id.to_u64()].to_u64() { return false }
+                reg[a] = ReplacementPiece { id, len: n }
+            },
+            OP_GET_PROP if x.id != NO_PID && imm < p.str_ids.len() && p.str_ids[imm] == vm.wk.length => {
+                reg[a] = ReplacementPiece { number: true, len: x.len * x.copies }
+            },
+            OP_GET_ELEM if x.id != NO_PID && c < 16u64 && reg[c].number && reg[c].len < x.len && x.copies == 1u64 => {
+                x.at += reg[c].len
+                x.len = 1u64
+                reg[a] = x
+            },
+            OP_CALL_METHOD if x.id != NO_PID && imm < p.str_ids.len() && b + c < 16u64 => {
+                let key: u32 = p.str_ids[imm]
+                if c == 0u64 && (key == vm.wk.to_upper_case || key == vm.wk.to_lower_case) {
+                    x.casing = if key == vm.wk.to_upper_case { 1u8 } else { 2u8 }
+                } else if c == 1u64 && key == vm.wk.repeat && reg[b + 1u64].number {
+                    let count: u64 = reg[b + 1u64].len
+                    if x.copies * count >= JIT_JOIN_BYTES || x.len * x.copies * count >= JIT_JOIN_BYTES { return false }
+                    x.copies *= count
+                } else if key == vm.wk.slice && x.copies == 1u64 && (c == 1u64 || c == 2u64)
+                    && reg[b + 1u64].number && (c != 2u64 || reg[b + 2u64].number) {
+                    let first: u64 = std.num.min(x.len, reg[b + 1u64].len)
+                    let end: u64 = if c == 1u64 { x.len } else { std.num.min(x.len, reg[b + 2u64].len) }
+                    x.at += first
+                    x.len = end - std.num.min(first, end)
+                } else { return false }
+                reg[a] = x
+            },
+            OP_RET => {
+                let r: ReplacementPiece = reg[a]
+                if r.number { std.text.push_u64(mut out, r.len); return out.len() < JIT_JOIN_BYTES }
+                if r.id == NO_PID || out.len() + r.len * r.copies >= JIT_JOIN_BYTES { return false }
+                if r.len == 0u64 || r.copies == 0u64 { return true }
+                if r.casing == 0u8 { for _ in 0u64..r.copies { out.push(vm.strings[r.id.to_u64()][r.at..r.at + r.len]) } }
+                else {
+                    let part: str = vm.strings[r.id.to_u64()][r.at..r.at + r.len].clone()
+                    let converted: str = ascii_case(part, r.casing == 1u8)
+                    for _ in 0u64..r.copies { out.push(converted) }
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A global pattern resets lastIndex
+/// even on a miss. Delay that change until the result can be published
+/// and never collect or call user code from the native stack.
+priv fn jit_replace(mut vm: Vm, text: u64, pattern: u64, repl: u64, all: bool) -> u64 fails { JsError } {
+    let callback: bool = is_fn(repl)
+    if !(is_str(repl) || callback) || vm.fn_objs.any_native_gone { return VAL_TDZ }
+    let sid: u64 = as_id(text).to_u64()
+    let rep: u64 = if callback { sid } else { as_id(repl).to_u64() }
+    let size: u64 = vm.strings[sid].len()
+    let n: u64 = if callback { 0u64 } else { vm.strings[rep].len() }
+    if size >= JIT_JOIN_BYTES || size != vm.str_u16[sid].to_u64()
+        || !callback && (n >= LONG_STR || n != vm.str_u16[rep].to_u64() || vm.strings[rep].contains("$")) { return VAL_TDZ }
+    if is_str(pattern) {
+        let k: u64 = as_id(pattern).to_u64()
+        let m: u64 = vm.strings[k].len()
+        if m == 0u64 || m > 64u64 || m != vm.str_u16[k].to_u64() { return VAL_TDZ }
+        let pos: i32 = str_find_from(vm.strings[sid], vm.strings[k], 0u64)
+        if pos < 0i32 { return text }
+        if callback { return VAL_TDZ }
+        if all {
+            if n > m && size + (size / m) * (n - m) >= JIT_JOIN_BYTES { return VAL_TDZ }
+            return vm.jit_ascii(vm.strings[sid].replace(vm.strings[k], vm.strings[rep]))
+        }
+        let start: u64 = pos.to_u64()
+        let out: str = vm.strings[sid][0u64..start].clone()
+        out.push(vm.strings[rep])
+        out.push(vm.strings[sid][start + m..size])
+        return vm.jit_ascii(move out)
+    }
+    if !is_regex(pattern) || has_side_props(vm, pattern) { return VAL_TDZ }
+    let rid: u64 = as_id(pattern).to_u64()
+    let bytes: u64 = vm.regexes[rid].pattern.len() * RE_NODE_BYTES
+    if (all && !vm.regexes[rid].global) || vm.regexes[rid].flags.contains("y")
+        || !vm.has_room(bytes + 144u64 * RE_ENTRY_BYTES) || vm.native_used + regex_stack(vm.regexes[rid].pattern) > vm.native_stack { return VAL_TDZ }
+    let sc: RegexScan = RegexScan { prog: vm_regex_take_rid(mut vm, rid)?, pos: 0u64, done: false }
+    defer vm_regex_keep_rid(mut vm, rid, move sc.prog)
+    let result: u64 = text
+    if !callback && replaces_byte(sc.prog) && n * size < JIT_JOIN_BYTES {
+        if vm.strings[sid].contains(sc.prog.pattern) {
+            result = vm.jit_ascii(vm.strings[sid].replace(sc.prog.pattern, vm.strings[rep]))
+        }
+    } else {
+        let out: str = ""
+        let prev: u64 = 0u64
+        let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else { vm.memory_limit - vm.memory_used - bytes }
+        let lim: ReLimits = ReLimits.of(regex_allowance(vm), free)
+        let matched: bool = false
+        while sc.next(vm.strings[sid], mut lim)? is .Some(m) {
+            if out.len() + (m.start - prev) + n >= JIT_JOIN_BYTES { return VAL_TDZ }
+            out.push(vm.strings[sid][prev..m.start])
+            if callback {
+                if !emit_replacement(vm, repl, sid, m, mut out) { return VAL_TDZ }
+            } else { out.push(vm.strings[rep]) }
+            prev = m.end
+            matched = true
+        }
+        if matched {
+            out.push(vm.strings[sid][prev..size])
+            result = vm.jit_ascii(move out)
+        }
+    }
+    if result != VAL_TDZ && sc.prog.global { vm.regexes[rid].last_index = 0u32 }
+    result
+}
+
+/// String.match with the built-in RegExp protocol. A non-global match
+/// has the same captures and properties as exec. Global matches retain
+/// just the spans, without publishing a partially initialized array.
+priv fn jit_match(mut vm: Vm, text: u64, pattern: u64) -> u64 fails { JsError } {
+    if !is_str(text) || !is_regex(pattern) || vm.fn_objs.known_changed || vm.fn_objs.any_native_gone
+        || has_side_props(vm, pattern) || vm.gc_stress || vm.jit_step_limit() != 0u64 { return VAL_TDZ }
+    let rid: u64 = as_id(pattern).to_u64()
+    if !vm.regexes[rid].global { return regexp_in_loop(mut vm, pattern, vm.wk.exec_re, text)? }
+    let id: u64 = as_id(text).to_u64()
+    let space: u64 = vm.regexes[rid].pattern.len() * RE_NODE_BYTES
+    if vm.strings[id].len() != vm.str_u16[id].to_u64() || vm.strings[id].len() >= JIT_JOIN_BYTES
+        || !vm.has_room(space + RE_ENTRY_BYTES * 144u64) || vm.native_used + regex_stack(vm.regexes[rid].pattern) > vm.native_stack { return VAL_TDZ }
+    let sc: RegexScan = RegexScan { prog: vm_regex_take_rid(mut vm, rid)?, pos: 0u64, done: false }
+    defer vm_regex_keep_rid(mut vm, rid, move sc.prog)
+    let spans: Vec<(u32, u32)> = []
+    let bytes: u64 = 0u64
+    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else { vm.memory_limit - vm.memory_used - space }
+    let lim: ReLimits = ReLimits.of(regex_allowance(vm), free)
+    while sc.next(vm.strings[id], mut lim)? is .Some(m) {
+        if spans.len() == JIT_PARTS { return VAL_TDZ }
+        spans.push((m.start.to_u32(), m.end.to_u32()))
+        bytes += m.end - m.start
+    }
+    let result: u64 = if spans.is_empty() { VAL_NULL } else { ascii_parts(mut vm, id, spans.view_of(), bytes) }
+    if result != VAL_TDZ { vm.regexes[rid].last_index = 0u32 }
+    result
+}
+
+/// An immediately consumed RegExp string iterator only exposes its matches.
+/// Require the same plain iterator that open_source would leave unwrapped.
+/// The original RegExp keeps its lastIndex, even if we have to retry.
+priv fn jit_match_list(mut vm: Vm, text: u64, pattern: u64) -> u64 fails { JsError } {
+    if !is_str(text) || !is_regex(pattern) || !vm.jit_plain_strings() || vm.fn_objs.any_native_gone
+        || has_side_props(vm, pattern) || vm.gc_stress || vm.jit_step_limit() != 0u64 || vm.fn_objs.iter_return { return VAL_TDZ }
+    let proto: u32 = vm.iter_protos[IP_REGEX]
+    if proto == NO_PID || vm.prop_find(proto, vm.wk.return_fn, true).kind != PROP_NONE { return VAL_TDZ }
+    let iter: PropHit = vm.prop_find(proto, vm.wk.sym_iterator, false)
+    let next: PropHit = vm.prop_find(proto, vm.wk.next, false)
+    if iter.kind != PROP_DATA || iter.val != val_native(NAT_ITER_SELF)
+        || next.kind != PROP_DATA || next.val != val_native(NAT_ITER_NEXT) { return VAL_TDZ }
+    let rid: u64 = as_id(pattern).to_u64()
+    let sid: u64 = as_id(text).to_u64()
+    let space: u64 = vm.regexes[rid].pattern.len() * RE_NODE_BYTES
+    if !vm.regexes[rid].global || vm.strings[sid].len() != vm.str_u16[sid].to_u64()
+        || vm.strings[sid].len() >= JIT_JOIN_BYTES || vm.regexes[rid].flags.contains("d")
+        || !vm.has_room(space + RE_ENTRY_BYTES * 144u64 + 32u64)
+        || vm.native_used + regex_stack(vm.regexes[rid].pattern) > vm.native_stack
+        || vm.free_arrays.is_empty() && vm.arrays.len() == vm.arrays.cap() { return VAL_TDZ }
+    let start: u64 = vm.regexes[rid].last_index.to_u64()
+    let sc: RegexScan = RegexScan { prog: vm_regex_take_rid(mut vm, rid)?, pos: start, done: false }
+    defer vm_regex_keep_rid(mut vm, rid, move sc.prog)
+    let aid: u32 = vm.alloc_arr_charged(0u64, 32u64)
+    vm.memory_used += 32u64
+    let a: u64 = aid.to_u64()
+    let lim: ReLimits = ReLimits.of(regex_allowance(vm), RE_MAX_STACKS)
+    loop {
+        if vm.memory_limit != 0u64 { lim.max_bytes = std.num.min(RE_MAX_STACKS, vm.memory_limit - vm.memory_used) }
+        let .Some(m) = sc.next(vm.strings[sid], mut lim)? else { break }
+        if vm.arrays[a].elems.len() >= 64u64 || !vm.has_room(8u64) { return VAL_TDZ }
+        vm.memory_used += 8u64
+        vm.arrays[a].charged[0u64] += 8u64
+        let value: u64 = match_in_loop(mut vm, m, text)?
+        if value == VAL_TDZ { return VAL_TDZ }
+        vm.arrays[a].elems.push(value)
+    }
+    gc_redo_arr(mut vm, a)
+    val_arr(aid)
+}
+
+/// Function metadata can be shadowed, deleted or redefined by script.
+/// Read only an own data property or the original virtual name/length.
+/// A hit can reuse an immutable key instead of allocating another name.
+priv fn function_text_in_loop(mut vm: Vm, f: u64, key: u32) -> u64 {
+    if is_native_fn(f) || vm.gc_stress || vm.jit_step_limit() != 0u64 || !vm.jit_may_run() { return VAL_TDZ }
+    let cid: u32 = as_id(f)
+    if vm.jit_elsewhere(cid) || !vm.closures[cid.to_u64()].alive { return VAL_TDZ }
+    let oid: u32 = vm.closures[cid.to_u64()].props_oid
+    if oid != NO_PID {
+        let hit: PropHit = vm.prop_find(oid, key, false)
+        if hit.kind == PROP_PROXY || hit.links == MAX_PROTO_DEPTH.to_u32() { return VAL_TDZ }
+        if hit.kind != PROP_NONE && hit.oid == oid { return if hit.kind == PROP_DATA { hit.val } else { VAL_TDZ } }
+        if is_gone(vm, f, vm.strings[key.to_u64()]) { return VAL_TDZ }
+        if hidden_prop(vm, f, if key == vm.wk.name { KEY_NAME } else { KEY_LENGTH }) is .Some(v) { return v }
+    }
+    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    if pid >= vm.protos.len() { return VAL_TDZ }
+    if key == vm.wk.length { return val_f64(vm.protos[pid].js_length.to_f64()) }
+    if vm.protos[pid].name.len() >= LONG_STR { return VAL_TDZ }
+    if vm.str_intern.get_cloned(vm.protos[pid].name) is .Some(id) { return val_str(id) }
+    if !str_is_ascii(vm.protos[pid].name) { return VAL_TDZ }
+    let value: u64 = vm.jit_ascii(vm.protos[pid].name.clone())
+    vm.jit_intern_short(value)
+}

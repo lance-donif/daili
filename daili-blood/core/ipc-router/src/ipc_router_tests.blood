@@ -9,7 +9,13 @@ test "ipc_router unit tests" {
     assert resolve_route("unknown_cmd").domain == .Unknown
     assert !is_mutating_command("get_clash_info")
     assert is_mutating_command("patch_verge_config")
-    assert all_core_routes().len() == 60
+    assert all_core_routes().len() == 66
+    assert classify_command("write_profile_file") == .Profile
+    assert classify_command("update_profile") == .Profile
+    assert classify_command("update_all_profiles") == .Profile
+    assert classify_command("restore_local_backup") == .Backup
+    assert classify_command("delete_local_backup") == .Backup
+    assert classify_command("get_exit_ip_info") == .MediaUnlock
 }
 
 test "pbt resolve_route matches policy" (seed: u64, mut random: std.Tape) {

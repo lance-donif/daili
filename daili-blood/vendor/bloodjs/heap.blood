@@ -1,0 +1,774 @@
+namespace bloodjs
+
+// Heap structures: Hidden Classes (Shapes), Inline Caches, Objects, Arrays,
+// TypedArrays, Maps, Closures, Upvalue Cells, and Interned Strings.
+
+@derive(Copy, Eq)
+pub struct IcEntry {
+    pub shape_id: u32
+    pub slot: u32
+    pub s1: u32 = IC_INVALID_SHAPE
+    pub slot1: u32 = 0u32
+    pub s2: u32 = IC_INVALID_SHAPE
+    pub slot2: u32 = 0u32
+    pub s3: u32 = IC_INVALID_SHAPE
+    pub slot3: u32 = 0u32
+    pub count: u8 = 0u8
+    // Inline prototype-chain hit (IC_PROTO_GET) or add-property transition (IC_PROTO_ADD).
+    pub proto_kind: u8 = IC_PROTO_NONE
+    pub proto_shape: u32 = IC_INVALID_SHAPE
+    pub proto_recv: u32 = NO_PID
+    pub proto_holder: u32 = NO_PID // holder oid for IC_PROTO_GET; target shape_id for IC_PROTO_ADD
+    pub proto_slot: u32 = 0u32
+    pub proto_epoch: u32 = 0u32
+}
+
+pub const IC_INVALID_SHAPE: u32 = 0xFFFF_FFFFu32
+pub const IC_MAX_PIC: u8 = 4u8
+pub const IC_MEGAMORPHIC: u8 = 5u8
+pub const IC_PROTO_NONE: u8 = 0u8
+pub const IC_PROTO_GET: u8 = 1u8
+pub const IC_PROTO_ADD: u8 = 2u8
+
+@derive(Copy, Eq)
+pub struct ShapeTrans {
+    pub key_id: u32
+    pub next_shape: u32
+}
+
+// How far an object or array is closed. Each level includes the ones before it.
+pub const OPEN: u8 = 0u8
+pub const CLOSED: u8 = 1u8   // Object.preventExtensions: no new properties
+pub const SEALED: u8 = 2u8   // Object.seal: no property can be deleted or redefined
+pub const FROZEN: u8 = 3u8   // Object.freeze: no property can be written
+
+/// Slot name ids that hold the attributes of one property; NO_PID for a name never used.
+@derive(Copy, Eq)
+pub struct AttrIds {
+    pub hidden: u32
+    pub readonly: u32
+    pub fixed: u32
+}
+
+/// Hidden class describing the ordered property keys of a JS object.
+pub struct Shape {
+    pub keys: Vec<u32>
+    pub transitions: Vec<ShapeTrans>
+    pub level: u8            // OPEN, CLOSED, SEALED or FROZEN: what the object with this shape no longer allows
+    pub marked: bool         // some key is an attribute of a property (ATTR_*, descriptors.blood)
+    pub owner: u32           // the only object with this shape, which changes it in place; NO_PID when objects share it, LITERAL_OWNER for an object literal
+    pub line: [u32; 1]       // where `Vm.line_slots` has the places of its keys, or NO_PID: see `join_line` and `index_own`; an array so that the JIT can ask where it is
+}
+
+pub struct JsObject {
+    pub shape_id: u32
+    pub proto: u32           // prototype object id, or NO_PID
+    pub kind: u8             // OBJ_* (props.blood)
+    pub is_proto: bool = false // true once used as another object's prototype (for proto_epoch)
+    pub cont: u32            // suspended frame of a generator that is not finished, or NO_PID
+    pub slots: Vec<u64>
+    pub charged: [u64; 1]  // memory accounted for; an array so that the JIT can ask where it is
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+}
+
+// Monotonic element kind lattice for JsArray (0 -> 1 -> 2 -> 3).
+pub const EK_PACKED_SMI: u8 = 0u8
+pub const EK_PACKED_DOUBLE: u8 = 1u8
+pub const EK_PACKED_ANY: u8 = 2u8
+pub const EK_HOLEY: u8 = 3u8
+
+@inline(always)
+pub fn val_elems_kind(v: u64) -> u8 {
+    if (v & TAG_MASK) == TAG_INT { EK_PACKED_SMI }
+    else if v < TAG_BASE { EK_PACKED_DOUBLE }
+    else if v == VAL_TDZ { EK_HOLEY }
+    else { EK_PACKED_ANY }
+}
+
+pub struct JsArray {
+    pub elems: Vec<u64>
+    pub props_oid: u32       // object holding named properties (`match.index`), or NO_PID
+    pub level: u8             // OPEN, CLOSED, SEALED or FROZEN
+    pub elems_kind: u8 = EK_HOLEY // conservative default for snapshot-restored arrays
+    pub charged: [u64; 1]   // an array so that the JIT can find where it is
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+}
+
+/// Insertion-ordered map. Deleted entries leave a VAL_TDZ hole in `keys` until the table is compacted.
+/// A WeakMap is one too, and so is a WeakSet, with `true` for every key: gc.blood deletes their entries.
+pub struct JsMap {
+    pub kind: u64             // TA_MAP, TA_WEAK_MAP or TA_WEAK_SET
+    pub keys: Vec<u64>
+    pub vals: Vec<u64>
+    pub index: KeyTable   // canonical key -> position
+    // Entries are numbered in insertion order, so that loops can go on after the table was compacted or
+    // cleared. Position `p` has number `first + p`, or `seqs[p]` if `seqs` is not empty; `seqs` also holds
+    // the number of the next entry
+    pub first: u64 = 0u64
+    pub seqs: Vec<u64> = []
+    pub charged: [u64; 1]
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+}
+
+/// Insertion-ordered set, with VAL_TDZ holes like `JsMap`.
+pub struct JsSet {
+    pub items: Vec<u64>
+    pub index: KeyTable
+    pub first: u64 = 0u64
+    pub seqs: Vec<u64> = []
+    pub charged: [u64; 1]
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+}
+
+pub const PROMISE_PENDING: u8 = 0u8
+pub const PROMISE_FULFILLED: u8 = 1u8
+pub const PROMISE_REJECTED: u8 = 2u8
+/// No promise of the script, only the pair of functions that a `then` got: see `settle_input`.
+pub const PROMISE_INPUT: u8 = 3u8
+
+@derive(Copy, Eq)
+pub struct PromiseReaction {
+    pub on_fulfill: u64    // closure/native fn or VAL_UNDEFINED
+    pub on_reject: u64     // closure/native fn or VAL_UNDEFINED
+    pub child_pid: u32     // child JsPromise id (0xFFFF_FFFF if none)
+    pub is_finally: bool
+    pub cont_data: u64 = VAL_UNDEFINED
+}
+
+@derive(Copy, Eq)
+pub struct PromiseAllState {
+    pub out_pid: u32
+    pub results_aid: u32
+    pub remaining: u64
+    pub settled: bool
+    pub mode: u8
+}
+
+pub const ALL_FULFILLED: u8 = 0u8  // Promise.all
+pub const ALL_SETTLED: u8 = 1u8    // Promise.allSettled
+pub const ALL_RACE: u8 = 2u8       // Promise.race
+pub const ALL_ANY: u8 = 3u8        // Promise.any: `results` holds the reasons
+
+pub struct PendingHostCall {
+    pub op_id: u32
+    pub fn_id: u32
+    pub fn_name: str
+    pub args: Vec<u64>
+    pub promise_id: u32
+}
+
+pub struct JsPromise {
+    pub state: u8
+    pub locked: bool               // resolved with a promise that has not settled yet
+    pub early: bool = false        // there before the script that the host started last: see `note_earlier`
+    pub value: u64
+    pub reactions: Vec<PromiseReaction>
+    pub waiters: Vec<u32>          // suspended AsyncCont ids awaiting this promise
+    pub all_waiters: Vec<(u32, u32)> // (PromiseAllState id, slot_idx)
+    pub host_op_id: u32            // 0 if JS-managed, >0 if backed by async host op
+    pub ctx: u32 = NO_PID          // the context of the script that made it, known if `Vm.own_queues`
+    pub charged: u64
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+}
+
+pub const CONT_AWAIT: u8 = 0u8      // an async function that waits for a promise
+pub const CONT_START: u8 = 1u8      // a generator that has not run yet
+pub const CONT_YIELD: u8 = 2u8      // at a `yield`
+pub const CONT_GEN_AWAIT: u8 = 3u8  // an async generator at an `await`
+pub const CONT_STAR: u8 = 4u8       // at a `yield*`
+pub const CONT_RUNNING: u8 = 5u8    // a generator that runs right now: the frame is on the stack
+
+/// A suspended frame. That of a generator belongs to its object `owner`, which keeps it alive.
+pub struct AsyncCont {
+    pub kind: u8 = CONT_AWAIT
+    pub owner: u32 = NO_PID
+    pub frame: CallFrame
+    pub saved_regs: Vec<u64>
+    pub saved_tries: Vec<TryHandler>
+    pub dst_reg: u8
+    pub promise_id: u32
+    pub cont_data: u64 = VAL_UNDEFINED
+    pub alive: bool
+}
+
+@derive(Copy, Eq)
+pub struct Microtask {
+    pub kind: u8           // 0 = promise reaction, 1 = resume async cont, 2 = adopt thenable, 3 = queueMicrotask callback,
+                           // 4 = outcome of input `fn_val` of the Promise.all call `cont_id`, or JOB_ADOPT or JOB_SETTLE
+    pub promise_id: u32
+    pub fn_val: u64
+    pub arg_val: u64
+    pub child_pid: u32
+    pub cont_id: u32
+    pub is_reject: bool
+    pub is_finally: bool
+    pub cont_data: u64 = VAL_UNDEFINED
+}
+
+/// Promise `child_pid` was resolved with promise `arg_val`: wait for that one. `is_finally` if it was pending then.
+pub const JOB_ADOPT: u8 = 5u8
+/// Settle promise `child_pid` with `arg_val`. `is_finally` if that costs a step.
+pub const JOB_SETTLE: u8 = 6u8
+/// Run a FinalizationRegistry cleanup callback `fn_val(arg_val)` after GC reclaimed a target.
+pub const JOB_FINALIZER: u8 = 7u8
+
+pub struct JsRegex {
+    pub pattern: str         // as `source` shows it
+    pub flags: str
+    pub global: bool
+    pub ignore_case: bool
+    pub multiline: bool
+    pub dot_all: bool
+    pub last_index: u32      // UTF-16 index where the next `g`/`y` match starts
+    pub charged: u64
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+    pub prog: Option<Regex> = .None
+    pub used: bool = false
+}
+
+pub struct JsClosure {
+    pub proto_id: u32
+    pub upvals: Vec<u32>     // indices into Vm.cells
+    pub props_oid: u32       // optional attached object id (for class static props & prototype, 0xFFFF_FFFF if none)
+    pub vm_ctx_id: u32 = NO_PID // vm.createContext() record index if created inside a vm context
+    pub charged: [u64; 1]   // an array so that the JIT can find where it is
+    pub alive: bool
+    pub mark: u8              // GC_NEW or the epoch that last reached it (gc.blood)
+}
+
+pub const PFLAG_SR_CHECKED: u8 = 1u8
+pub const PFLAG_SR_OK: u8 = 2u8
+pub const PFLAG_CB_CHECKED: u8 = 4u8
+pub const PFLAG_CB_OK: u8 = 8u8
+pub const PFLAG_PLAIN: u8 = 16u8   // a call needs its arguments and a frame, nothing else
+pub const PFLAG_TREE: u8 = 32u8    // `call_tree`: `vm_exec_call_fast` may be the better one to run it
+pub const PFLAG_ARR_TREE: u8 = 64u8 // self-recursive integer function over one captured flat array
+
+/// Loaded runtime prototype (bound to VM-global string IDs and shape IDs).
+pub struct RuntimeProto {
+    pub name: str
+    pub source_url: str = ""
+    pub param_count: u8
+    pub js_length: u32        // what the script sees as `f.length`
+    pub max_regs: u8
+    pub is_async: bool
+    pub gen: u8              // GEN_*
+    pub has_rest: bool
+    pub call_tree: bool      // see `code_is_call_tree`
+    pub opt_flags: u8 = 0u8  // cached PFLAG_* bits (fits in existing alignment byte)
+    pub native_retry: u8 = 0u8 // high bit schedules a retry on the next invocation, low bits bound consecutive misses
+    pub tree_misses: u8 = 0u8  // runs in a row that were not worth it as a native call tree; see `tree_before_unit`
+    pub field_method: Option<FieldMethod> = .None
+    pub code: Vec<u64>
+    pub fast: Vec<u64>       // `code` for the interpreter loop (fused.blood); empty until the function first runs there
+    pub ufast: Vec<u64> = [] // the same while machine code takes over hot functions; see `unit_code`
+    pub consts: Vec<u64>
+    pub upvals: Vec<UpvalDesc>
+    pub captured_params: Vec<u8>
+    pub str_ids: Vec<u32>          // the names `code` uses: operand -> VM interned str ID
+    pub tpl_shapes: Vec<u32>       // its object literals: operand -> VM shape ID
+    pub kids: Vec<u32>             // functions `code` makes closures of
+    pub sloppy: bool = false       // see `FuncProto.sloppy`
+}
+
+@derive(Copy, Eq)
+pub struct CallFrame {
+    pub proto_id: u32
+    pub closure_id: u32
+    pub base: u64
+    pub pc: u64
+    pub this_val: u64
+    pub try_base: u64
+    // Only live constructors have an override. Keep the wide fields
+    // together so the frame stays the same size on 64-bit hosts.
+    pub target_override: u64 = VAL_UNDEFINED
+    pub async_pid: u32             // 0xFFFF_FFFF if sync frame, else JsPromise id
+    pub max_regs: u8
+    pub ret_reg: u8
+    pub has_ret: bool
+    pub is_ctor: bool
+}
+
+@derive(Copy, Eq)
+pub struct TryHandler {
+    pub frame_idx: u64
+    pub catch_reg: u8
+    pub catch_pc: u64
+    pub kind: u8
+}
+
+pub const TRY_CATCH: u8 = 0u8
+pub const TRY_ITER: u8 = 1u8     // closes the iterator record `catch_pc`; the loop or pattern it belongs to keeps that alive
+pub const TRY_KIND_MAX: u8 = 1u8 // of those that a suspended function can have
+priv const TRY_SCRIPT: u8 = 2u8  // the frame it belongs to runs script `catch_pc` of `vm_scripts`: see `push_script_frame`
+
+// Native function IDs (stored in TAG_FN | FN_NATIVE_BIT | id)
+pub const NAT_CTOR_F32: u32 = 1u32
+pub const NAT_CTOR_F64: u32 = 2u32
+pub const NAT_CTOR_I32: u32 = 3u32
+pub const NAT_CTOR_U32: u32 = 4u32
+pub const NAT_CTOR_U16: u32 = 5u32
+pub const NAT_CTOR_U8: u32 = 6u32
+pub const NAT_CTOR_ARRAY: u32 = 7u32
+pub const NAT_CTOR_MAP: u32 = 8u32
+
+pub const NAT_MATH_SIN: u32 = 10u32
+pub const NAT_MATH_COS: u32 = 11u32
+pub const NAT_MATH_TAN: u32 = 12u32
+pub const NAT_MATH_SQRT: u32 = 13u32
+pub const NAT_MATH_ABS: u32 = 14u32
+pub const NAT_MATH_FLOOR: u32 = 15u32
+pub const NAT_MATH_CEIL: u32 = 16u32
+pub const NAT_MATH_ROUND: u32 = 17u32
+pub const NAT_MATH_SIGN: u32 = 18u32
+pub const NAT_MATH_HYPOT: u32 = 19u32
+pub const NAT_MATH_ATAN2: u32 = 20u32
+pub const NAT_MATH_MIN: u32 = 21u32
+pub const NAT_MATH_MAX: u32 = 22u32
+pub const NAT_MATH_POW: u32 = 23u32
+pub const NAT_MATH_EXP: u32 = 24u32
+pub const NAT_MATH_LOG: u32 = 25u32
+pub const NAT_MATH_RANDOM: u32 = 26u32
+
+pub const NAT_ARRAY_FROM: u32 = 30u32
+pub const NAT_ARRAY_IS_ARRAY: u32 = 31u32
+pub const NAT_OBJ_KEYS: u32 = 32u32
+pub const NAT_OBJ_VALUES: u32 = 33u32
+pub const NAT_JSON_STRINGIFY: u32 = 34u32
+pub const NAT_JSON_PARSE: u32 = 35u32
+pub const NAT_CONSOLE_LOG: u32 = 36u32
+pub const NAT_CTOR_SET: u32 = 37u32
+pub const NAT_CTOR_PROMISE: u32 = 38u32
+pub const NAT_CTOR_REGEX: u32 = 39u32
+pub const NAT_CTOR_ERROR: u32 = 40u32
+pub const NAT_CTOR_TYPE_ERROR: u32 = 41u32
+pub const NAT_CTOR_RANGE_ERROR: u32 = 42u32
+pub const NAT_CTOR_SYNTAX_ERROR: u32 = 43u32
+pub const NAT_CTOR_REF_ERROR: u32 = 44u32
+pub const NAT_CTOR_URI_ERROR: u32 = 70u32
+pub const NAT_CTOR_EVAL_ERROR: u32 = 193u32
+pub const NAT_CTOR_OBJECT: u32 = 71u32
+pub const NAT_OBJ_TO_STRING: u32 = 72u32
+pub const NAT_OBJ_GET_PROTO: u32 = 73u32
+pub const NAT_OBJ_SET_PROTO: u32 = 74u32
+pub const NAT_ERR_TO_STRING: u32 = 80u32
+pub const NAT_CTOR_I16: u32 = 75u32
+pub const NAT_CTOR_ARRAY_BUFFER: u32 = 76u32
+pub const NAT_CTOR_DATA_VIEW: u32 = 77u32
+pub const NAT_CTOR_WEAK_MAP: u32 = 78u32
+pub const NAT_CTOR_WEAK_SET: u32 = 79u32
+pub const NAT_CTOR_I8: u32 = 157u32
+pub const NAT_CTOR_U8C: u32 = 158u32
+pub const NAT_CTOR_BIG_I64: u32 = 380u32
+pub const NAT_CTOR_BIG_U64: u32 = 381u32
+/// Not a function: marks the list of a loop over a Map or Set (`loop_list`).
+pub const NAT_LOOP_LIST: u32 = 159u32
+pub const NAT_CTOR_SYMBOL: u32 = 160u32
+pub const NAT_SYMBOL_FOR: u32 = 161u32
+pub const NAT_SYMBOL_KEY_FOR: u32 = 162u32
+pub const NAT_OBJ_GET_OWN_SYMBOLS: u32 = 163u32
+pub const NAT_ITER_NEXT: u32 = 164u32
+pub const NAT_ITER_SELF: u32 = 165u32    // the `[Symbol.iterator]` of iterators
+pub const NAT_GEN_NEXT: u32 = 166u32
+pub const NAT_GEN_THROW: u32 = 167u32
+pub const NAT_GEN_RETURN: u32 = 168u32
+pub const NAT_ASYNC_GEN_NEXT: u32 = 169u32
+pub const NAT_ASYNC_GEN_THROW: u32 = 170u32
+pub const NAT_ASYNC_GEN_RETURN: u32 = 171u32
+pub const NAT_ASYNC_ITER_SELF: u32 = 172u32
+pub const NAT_GEN_STEP: u32 = 173u32     // only for the helpers written in JS (generators.blood)
+// The methods of `Iterator.prototype`, in the order of ITER_HELPERS
+pub const NAT_ITER_MAP: u32 = 174u32
+pub const NAT_ITER_FILTER: u32 = 175u32
+pub const NAT_ITER_FLAT_MAP: u32 = 176u32
+pub const NAT_ITER_TAKE: u32 = 177u32
+pub const NAT_ITER_DROP: u32 = 178u32
+pub const NAT_ITER_REDUCE: u32 = 179u32
+pub const NAT_ITER_TO_ARRAY: u32 = 180u32
+pub const NAT_ITER_FOR_EACH: u32 = 181u32
+pub const NAT_ITER_SOME: u32 = 182u32
+pub const NAT_ITER_EVERY: u32 = 183u32
+pub const NAT_ITER_FIND: u32 = 184u32
+pub const NAT_HELPER_RETURN: u32 = 185u32
+pub const NAT_HELPER_OPEN: u32 = 186u32  // only for the helpers written in JS (iterator_helpers.blood)
+pub const NAT_WRAP_NEXT: u32 = 187u32
+pub const NAT_WRAP_RETURN: u32 = 188u32
+pub const NAT_ITER_FROM: u32 = 189u32
+pub const NAT_CTOR_ITERATOR: u32 = 190u32
+pub const NAT_ITER_LAST: u32 = 190u32
+pub const NAT_CTOR_AGGREGATE_ERROR: u32 = 191u32
+pub const NAT_PROMISE_ANY: u32 = 192u32
+pub const NAT_ERROR_CAPTURE_STACK_TRACE: u32 = 427u32
+pub const NAT_PROMISE_WITH_RESOLVERS: u32 = 428u32
+pub const NAT_ARRBUF_TRANSFER: u32 = 429u32
+pub const NAT_ARRBUF_TRANSFER_FIXED: u32 = 430u32
+pub const NAT_CTOR_SHARED_ARRAY_BUFFER: u32 = 431u32
+pub const NAT_SAB_SLICE: u32 = 432u32
+pub const NAT_ESM_IMPORT_META: u32 = 433u32
+pub const NAT_ESM_DYNAMIC_IMPORT: u32 = 434u32
+pub const NAT_ESM_EVAL_SETTLE: u32 = 435u32
+pub const NAT_ESM_EVAL_DEP_DONE: u32 = 436u32
+pub const NAT_ESM_HOST_COMPILE: u32 = 437u32
+pub const NAT_ESM_HOST_OP: u32 = 438u32
+pub const NAT_ESM_HOST_CALLBACKS: u32 = 439u32
+pub const NAT_ERR_GET_STACK: u32 = 440u32
+pub const NAT_ERR_SET_STACK: u32 = 441u32
+pub const NAT_CS_GET_THIS: u32 = 442u32
+pub const NAT_CS_GET_TYPE_NAME: u32 = 443u32
+pub const NAT_CS_GET_FUNCTION: u32 = 444u32
+pub const NAT_CS_GET_FUNCTION_NAME: u32 = 445u32
+pub const NAT_CS_GET_METHOD_NAME: u32 = 446u32
+pub const NAT_CS_GET_FILE_NAME: u32 = 447u32
+pub const NAT_CS_GET_SCRIPT_NAME: u32 = 448u32
+pub const NAT_CS_GET_LINE: u32 = 449u32
+pub const NAT_CS_GET_COLUMN: u32 = 450u32
+pub const NAT_CS_GET_EVAL_ORIGIN: u32 = 451u32
+pub const NAT_CS_IS_TOPLEVEL: u32 = 452u32
+pub const NAT_CS_IS_EVAL: u32 = 453u32
+pub const NAT_CS_IS_NATIVE: u32 = 454u32
+pub const NAT_CS_IS_CONSTRUCTOR: u32 = 455u32
+pub const NAT_CS_IS_ASYNC: u32 = 456u32
+pub const NAT_CS_IS_PROMISE_ALL: u32 = 457u32
+pub const NAT_CS_GET_PROMISE_INDEX: u32 = 458u32
+pub const NAT_CS_TO_STRING: u32 = 459u32
+pub const NAT_VM_CREATE_CONTEXT: u32 = 460u32
+pub const NAT_VM_COMPILE_SCRIPT: u32 = 461u32
+pub const NAT_VM_SCRIPT_RUN: u32 = 462u32
+pub const NAT_VM_CREATE_CACHED_DATA: u32 = 463u32
+pub const NAT_ARRBUF_RESIZE: u32 = 464u32
+pub const NAT_VM_CTX_GET: u32 = 465u32
+pub const NAT_VM_CTX_HAS: u32 = 466u32
+pub const NAT_ASYNC_SET_PROMISE_HOOKS: u32 = 467u32
+pub const NAT_ASYNC_GET_CONTINUATION: u32 = 468u32
+pub const NAT_ASYNC_SET_CONTINUATION: u32 = 469u32
+pub const NAT_ASYNC_ENQUEUE_MICROTASK: u32 = 470u32
+pub const NAT_HEAP_OP: u32 = 471u32
+pub const NAT_CONTEXT_POLICY: u32 = 472u32
+pub const NAT_PROTO_DENY: u32 = 473u32
+pub const NAT_VM_CTX_DESC: u32 = 474u32
+pub const NAT_CTOR_DATE: u32 = 45u32
+pub const NAT_CTOR_STRING: u32 = 46u32
+pub const NAT_CTOR_NUMBER: u32 = 47u32
+pub const NAT_CTOR_BOOLEAN: u32 = 48u32
+pub const NAT_OBJ_ENTRIES: u32 = 49u32
+pub const NAT_OBJ_FROM_ENTRIES: u32 = 50u32
+pub const NAT_OBJ_ASSIGN: u32 = 51u32
+pub const NAT_OBJ_HAS_OWN: u32 = 52u32
+pub const NAT_PROMISE_RESOLVE: u32 = 53u32
+pub const NAT_PROMISE_REJECT: u32 = 54u32
+pub const NAT_PROMISE_ALL: u32 = 55u32
+pub const NAT_PROMISE_ALL_SETTLED: u32 = 56u32
+pub const NAT_PROMISE_RACE: u32 = 57u32
+pub const NAT_QUEUE_MICROTASK: u32 = 194u32
+pub const NAT_DATE_NOW: u32 = 58u32
+pub const NAT_PARSE_INT: u32 = 59u32
+pub const NAT_PARSE_FLOAT: u32 = 60u32
+pub const NAT_IS_NAN: u32 = 61u32
+pub const NAT_IS_FINITE: u32 = 62u32
+pub const NAT_ENCODE_URI_COMP: u32 = 63u32
+pub const NAT_DECODE_URI_COMP: u32 = 64u32
+pub const NAT_OBJ_REST: u32 = 65u32
+pub const NAT_DATE_PARSE: u32 = 68u32
+pub const NAT_DATE_UTC: u32 = 69u32
+
+// Host bridge native IDs (game engine hooks)
+pub const NAT_HOST_GET_ENTITY: u32 = 100u32
+pub const NAT_HOST_UI_SET_TEXT: u32 = 101u32
+pub const NAT_HOST_STORAGE_SAVE: u32 = 102u32
+pub const NAT_HOST_STORAGE_LOAD: u32 = 103u32
+pub const NAT_HOST_QUERY_COLUMNS: u32 = 104u32
+pub const NAT_HOST_DELETE_ENTITY: u32 = 105u32
+/// Calls into the program that embeds the VM, through `Vm.hooks`.
+pub const NAT_HOST_NOW_MS: u32 = 106u32
+pub const NAT_HOST_CALL_STR: u32 = 107u32
+pub const NAT_HOST_DEFINE_SYSTEM: u32 = 108u32
+pub const NAT_HOST_CALL_NUM: u32 = 120u32
+pub const NAT_ARRBUF_IS_VIEW: u32 = 130u32
+pub const NAT_OBJ_DEFINE_PROP: u32 = 131u32
+pub const NAT_REFLECT_GET: u32 = 132u32
+pub const NAT_REFLECT_SET: u32 = 133u32
+pub const NAT_REFLECT_HAS: u32 = 134u32
+pub const NAT_REFLECT_OWN_KEYS: u32 = 135u32
+pub const NAT_TA_SUBARRAY: u32 = 136u32
+pub const NAT_CTOR_BIGINT: u32 = 137u32
+pub const NAT_BIG_AS_UINT_N: u32 = 138u32
+pub const NAT_BIG_AS_INT_N: u32 = 139u32
+
+// Generic embedder custom host function base ID (1000+)
+pub const NAT_HOST_CUSTOM_BASE: u32 = 1000u32
+// A built-in method read as a value: NAT_METHOD_BASE + interned id of its name
+pub const NAT_METHOD_BASE: u32 = 0x2000_0000u32
+// Promise executor bound resolver/rejecter base IDs (encoded via high native ID ranges)
+pub const NAT_PROMISE_RES_BASE: u32 = 0x4000_0000u32
+pub const NAT_PROMISE_REJ_BASE: u32 = 0x8000_0000u32
+
+// Extra tag values stored inside TAG_TA (kinds 6..9, 12 and 13) so no extra top-level NaN-box tag is needed!
+pub const TA_MAP: u64 = 6u64
+pub const TA_SET: u64 = 7u64
+pub const TA_PROMISE: u64 = 8u64
+pub const TA_REGEX: u64 = 9u64
+pub const TA_WEAK_MAP: u64 = 12u64
+pub const TA_WEAK_SET: u64 = 13u64
+
+/// Memory charged for a typed array that shares another one's elements.
+pub const TA_VIEW_BYTES: u64 = 48u64
+
+@inline(always)
+pub fn val_map(id: u32) -> u64 {
+    val_ta(TA_MAP, id)
+}
+
+@inline(always)
+pub fn is_map(v: u64) -> bool {
+    is_ta(v) && as_ta_kind(v) == TA_MAP
+}
+
+/// Is `v` a WeakMap or a WeakSet?
+@inline(always)
+pub fn is_weak(v: u64) -> bool {
+    is_ta(v) && as_ta_kind(v) >= TA_WEAK_MAP
+}
+
+@inline(always)
+pub fn val_set(id: u32) -> u64 {
+    val_ta(TA_SET, id)
+}
+
+@inline(always)
+pub fn is_set(v: u64) -> bool {
+    is_ta(v) && as_ta_kind(v) == TA_SET
+}
+
+@inline(always)
+pub fn val_promise(id: u32) -> u64 {
+    val_ta(TA_PROMISE, id)
+}
+
+@inline(always)
+pub fn is_promise(v: u64) -> bool {
+    is_ta(v) && as_ta_kind(v) == TA_PROMISE
+}
+
+@inline(always)
+pub fn val_regex(id: u32) -> u64 {
+    val_ta(TA_REGEX, id)
+}
+
+@inline(always)
+pub fn is_regex(v: u64) -> bool {
+    is_ta(v) && as_ta_kind(v) == TA_REGEX
+}
+
+/// Well-known interned string IDs pre-populated in every Vm.
+pub struct WellKnownStrs {
+    pub length: u32
+    pub push: u32
+    pub pop: u32
+    pub fill: u32
+    pub slice: u32
+    pub splice: u32
+    pub map: u32
+    pub filter: u32
+    pub for_each: u32
+    pub find: u32
+    pub find_index: u32
+    pub reduce: u32
+    pub sort: u32
+    pub some: u32
+    pub every: u32
+    pub flat: u32
+    pub flat_map: u32
+    pub concat: u32
+    pub reverse: u32
+    pub shift: u32
+    pub unshift: u32
+    pub at: u32
+    pub join: u32
+    pub includes: u32
+    pub index_of: u32
+    pub last_index_of: u32
+    pub get: u32
+    pub set: u32
+    pub add: u32
+    pub has: u32
+    pub delete: u32
+    pub clear: u32
+    pub size: u32
+    pub starts_with: u32
+    pub ends_with: u32
+    pub trim: u32
+    pub trim_start: u32
+    pub trim_end: u32
+    pub split: u32
+    pub substring: u32
+    pub replace: u32
+    pub replace_all: u32
+    pub match_str: u32
+    pub to_lower_case: u32
+    pub to_upper_case: u32
+    pub repeat: u32
+    pub pad_start: u32
+    pub pad_end: u32
+    pub char_at: u32
+    pub char_code_at: u32
+    pub code_point_at: u32
+    pub to_string: u32
+    pub test_re: u32
+    pub exec_re: u32
+    pub then_fn: u32
+    pub catch_fn: u32
+    pub finally_fn: u32
+    pub get_time: u32
+    pub to_iso_string: u32
+    pub message: u32
+    pub name: u32
+    pub keys: u32
+    pub values: u32
+    pub entries: u32
+    pub prototype: u32
+    pub constructor: u32
+    pub to_json: u32
+    pub value_of: u32
+    pub last_index: u32
+    pub sym_iterator: u32
+    pub sym_async_iterator: u32
+    pub sym_has_instance: u32
+    pub sym_to_primitive: u32
+    pub sym_to_string_tag: u32
+    pub sym_species: u32
+    pub next: u32
+    pub return_fn: u32
+    pub done: u32
+    pub value: u32
+    pub enumerable: u32
+    pub configurable: u32
+    pub writable: u32
+    pub hidden_end: u32
+    pub date: u32
+    pub resolve: u32
+    pub call_fn: u32
+    pub apply_fn: u32
+    pub bind_fn: u32
+}
+
+/// The strings before `bind_well_known` finds their ids.
+priv fn no_well_known() -> WellKnownStrs {
+    WellKnownStrs {
+        length: 0u32, push: 0u32, pop: 0u32, fill: 0u32, slice: 0u32, splice: 0u32,
+        map: 0u32, filter: 0u32, for_each: 0u32, find: 0u32, find_index: 0u32,
+        reduce: 0u32, sort: 0u32, some: 0u32, every: 0u32, flat: 0u32, flat_map: 0u32,
+        concat: 0u32, reverse: 0u32, shift: 0u32, unshift: 0u32, at: 0u32,
+        join: 0u32, includes: 0u32, index_of: 0u32, last_index_of: 0u32,
+        get: 0u32, set: 0u32, add: 0u32, has: 0u32, delete: 0u32,
+        clear: 0u32, size: 0u32, starts_with: 0u32, ends_with: 0u32,
+        trim: 0u32, trim_start: 0u32, trim_end: 0u32, split: 0u32, substring: 0u32,
+        replace: 0u32, replace_all: 0u32, match_str: 0u32, to_lower_case: 0u32,
+        to_upper_case: 0u32, repeat: 0u32, pad_start: 0u32, pad_end: 0u32,
+        char_at: 0u32, char_code_at: 0u32, code_point_at: 0u32, to_string: 0u32, test_re: 0u32,
+        exec_re: 0u32, then_fn: 0u32, catch_fn: 0u32, finally_fn: 0u32,
+        get_time: 0u32, to_iso_string: 0u32, message: 0u32, name: 0u32,
+        keys: 0u32, values: 0u32, entries: 0u32, prototype: 0u32, constructor: 0u32, to_json: 0u32, value_of: 0u32, last_index: 0u32,
+        sym_iterator: 0u32, sym_async_iterator: 0u32, sym_has_instance: 0u32, sym_to_primitive: 0u32, sym_to_string_tag: 0u32, sym_species: 0u32,
+        next: 0u32, return_fn: 0u32, done: 0u32, value: 0u32,
+        enumerable: 0u32, configurable: 0u32, writable: 0u32, hidden_end: 0u32, date: 0u32,
+        resolve: 0u32, call_fn: 0u32, apply_fn: 0u32, bind_fn: 0u32,
+    }
+}
+
+priv fn bind_well_known(mut vm: Vm) {
+    vm.wk.length = vm.intern("length")
+    vm.wk.push = vm.intern("push")
+    vm.wk.pop = vm.intern("pop")
+    vm.wk.fill = vm.intern("fill")
+    vm.wk.slice = vm.intern("slice")
+    vm.wk.splice = vm.intern("splice")
+    vm.wk.map = vm.intern("map")
+    vm.wk.filter = vm.intern("filter")
+    vm.wk.for_each = vm.intern("forEach")
+    vm.wk.find = vm.intern("find")
+    vm.wk.find_index = vm.intern("findIndex")
+    vm.wk.reduce = vm.intern("reduce")
+    vm.wk.sort = vm.intern("sort")
+    vm.wk.some = vm.intern("some")
+    vm.wk.every = vm.intern("every")
+    vm.wk.flat = vm.intern("flat")
+    vm.wk.flat_map = vm.intern("flatMap")
+    vm.wk.concat = vm.intern("concat")
+    vm.wk.reverse = vm.intern("reverse")
+    vm.wk.shift = vm.intern("shift")
+    vm.wk.unshift = vm.intern("unshift")
+    vm.wk.at = vm.intern("at")
+    vm.wk.join = vm.intern("join")
+    vm.wk.includes = vm.intern("includes")
+    vm.wk.index_of = vm.intern("indexOf")
+    vm.wk.last_index_of = vm.intern("lastIndexOf")
+    vm.wk.get = vm.intern("get")
+    vm.wk.set = vm.intern("set")
+    vm.wk.add = vm.intern("add")
+    vm.wk.has = vm.intern("has")
+    vm.wk.delete = vm.intern("delete")
+    vm.wk.clear = vm.intern("clear")
+    vm.wk.size = vm.intern("size")
+    vm.wk.starts_with = vm.intern("startsWith")
+    vm.wk.ends_with = vm.intern("endsWith")
+    vm.wk.trim = vm.intern("trim")
+    vm.wk.trim_start = vm.intern("trimStart")
+    vm.wk.trim_end = vm.intern("trimEnd")
+    vm.wk.split = vm.intern("split")
+    vm.wk.substring = vm.intern("substring")
+    vm.wk.replace = vm.intern("replace")
+    vm.wk.replace_all = vm.intern("replaceAll")
+    vm.wk.match_str = vm.intern("match")
+    vm.wk.to_lower_case = vm.intern("toLowerCase")
+    vm.wk.to_upper_case = vm.intern("toUpperCase")
+    vm.wk.repeat = vm.intern("repeat")
+    vm.wk.pad_start = vm.intern("padStart")
+    vm.wk.pad_end = vm.intern("padEnd")
+    vm.wk.char_at = vm.intern("charAt")
+    vm.wk.char_code_at = vm.intern("charCodeAt")
+    vm.wk.code_point_at = vm.intern("codePointAt")
+    vm.wk.to_string = vm.intern("toString")
+    vm.wk.test_re = vm.intern("test")
+    vm.wk.exec_re = vm.intern("exec")
+    vm.wk.then_fn = vm.intern("then")
+    vm.wk.catch_fn = vm.intern("catch")
+    vm.wk.finally_fn = vm.intern("finally")
+    vm.wk.get_time = vm.intern("getTime")
+    vm.wk.to_iso_string = vm.intern("toISOString")
+    vm.wk.message = vm.intern("message")
+    vm.wk.name = vm.intern("name")
+    vm.wk.keys = vm.intern("keys")
+    vm.wk.values = vm.intern("values")
+    vm.wk.entries = vm.intern("entries")
+    vm.wk.prototype = vm.intern("prototype")
+    vm.wk.constructor = vm.intern("constructor")
+    vm.wk.to_json = vm.intern("toJSON")
+    vm.wk.value_of = vm.intern("valueOf")
+    vm.wk.last_index = vm.intern("lastIndex")
+    for n in WELL_KNOWN_SYMBOLS { let _ = vm.well_known_symbol(n) } // `native_static` finds them by text
+    vm.wk.sym_iterator = vm.well_known_symbol("iterator")
+    vm.wk.sym_async_iterator = vm.well_known_symbol("asyncIterator")
+    vm.wk.sym_has_instance = vm.well_known_symbol("hasInstance")
+    vm.wk.sym_to_primitive = vm.well_known_symbol("toPrimitive")
+    vm.wk.sym_to_string_tag = vm.well_known_symbol("toStringTag")
+    vm.wk.sym_species = vm.well_known_symbol("species")
+    vm.wk.next = vm.intern("next")
+    vm.wk.return_fn = vm.intern("return")
+    vm.wk.done = vm.intern("done")
+    vm.wk.value = vm.intern("value")
+    vm.wk.enumerable = vm.intern("enumerable")
+    vm.wk.configurable = vm.intern("configurable")
+    vm.wk.writable = vm.intern("writable")
+    vm.wk.hidden_end = vm.intern(KEY_HIDDEN_END)
+    vm.wk.date = vm.intern(KEY_DATE)
+    vm.wk.resolve = vm.intern("resolve")
+    vm.wk.call_fn = vm.intern("call")
+    vm.wk.apply_fn = vm.intern("apply")
+    vm.wk.bind_fn = vm.intern("bind")
+}

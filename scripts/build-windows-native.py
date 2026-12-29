@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BLOOD_DIR = ROOT / "daili-blood"
 BUNDLE_SCRIPT = ROOT / "scripts" / "windows-bundle.py"
-EXPECTED_BLOOD = "0.0.25"
+EXPECTED_BLOOD = "0.0.26"
 
 # Environment variables cleared only for child processes so a frozen offline
 # build never picks up an ambient proxy configuration.
@@ -197,6 +197,14 @@ def build(args) -> Path:
             if p.returncode != 0 or "daili-cli ok" not in p.stdout:
                 raise BuildError(f"smoke self-check failed (exit {p.returncode}): {p.stdout!r} {p.stderr!r}")
             print("[build] smoke: daili-cli.exe self-check ok")
+            desktop_exe = stage / "daili-desktop.exe"
+            dp = subprocess.run(
+                [str(desktop_exe), "--check"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30, env=smoke_env,
+            )
+            if dp.returncode != 0 or "ok" not in dp.stdout:
+                raise BuildError(f"smoke desktop --check failed (exit {dp.returncode}): {dp.stdout!r} {dp.stderr!r}")
+            print("[build] smoke: daili-desktop.exe --check ok")
 
         cmd = [sys.executable, BUNDLE_SCRIPT, stage, "--out", out]
         if licenses is not None:

@@ -667,19 +667,14 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys
     }
 
     let st = default_state()
-    if has_flag(args, "--window") || (std.os.target() is .Windows && args.len() == 0) {
-        if !(std.os.target() is .Windows) {
-            std.sys.Stdio.write_out("unsupported_os: win32 native window requires Windows\n") catch {
-                std.sys.IoError { .. } => return 1,
-            }
-            return 2
+    if has_flag(args, "--ui") || (std.os.target() is .Windows && args.len() == 0) {
+        return provide { ui.WindowHost } { run_native_ui_window() }
+    }
+    if has_flag(args, "--window") {
+        std.sys.Stdio.write_out("usage: daili-desktop --window <port> <token>\n") catch {
+            std.sys.IoError { .. } => return 1,
         }
-        // Real WndProc callback address binding is not yet exposed by the runtime.
-        // Fail fast with an explicit diagnostic instead of passing hardcoded 0 pointers.
-        std.sys.Stdio.eprintln(
-            win32_window_error_message(daili_platform_win32.Win32WindowError.InvalidWndProc),
-        )
-        return 1
+        return 2
     }
 
     let st = if args.len() >= 1 { set_locale(st, args[0]) } else { st }

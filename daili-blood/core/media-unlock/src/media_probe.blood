@@ -305,3 +305,103 @@ pub fn probe_batch_real(specs: Vec<ProbeSpec>, opts: ProbeBatchOptions) -> Vec<U
     }
     out
 }
+
+// Performs an HTTPS/TLS 1.3 GET probe using Blood's official `http.Client`.
+pub fn http_fetch_probe_https_with_client(url: str, timeout_ms: u64) -> ProbeHttpResult needs { http.Client } {
+    if !mp_starts_with(url.clone(), "https://") {
+        return probe_http_err("unsupported_scheme")
+    }
+    let tmo: u64 = if timeout_ms < 1u64 { 1u64 } else if timeout_ms > 60000u64 { 60000u64 } else { timeout_ms }
+    let timeout = http.ClientTimeout {
+        connect_ms: tmo,
+        headers_ms: tmo,
+        total_ms: tmo,
+        idle_ms: tmo,
+    }
+    let req = http.ClientRequest.get(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(1_048_576u64)
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Tls { .. } => return probe_http_err("tls_failed"),
+            http.RequestError.Timeout { .. } => return probe_http_err("timeout"),
+            http.RequestError.Dns { .. } => return probe_http_err("dns_failed"),
+            http.RequestError.Connect { .. } => return probe_http_err("connect_failed"),
+            _ => return probe_http_err("request_failed"),
+        },
+        _ => return probe_http_err("response_failed"),
+    }
+    let code = resp.status.to_u64()
+    let body = resp.text() catch {
+        _ => return probe_http_err("bad_response"),
+    }
+    probe_http_ok(code, body)
+}
+
+pub fn http_fetch_probe_https(url: str, timeout_ms: u64) -> ProbeHttpResult needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    provide { http.DnsLookup, http.Client.Live } {
+        http_fetch_probe_https_with_client(url, timeout_ms)
+    }
+}
+
+// Unified unlock batch probe: HTTPS uses official Blood `http` + `pkg/tls` (TLS 1.3),
+// while HTTP uses the loopback-only plain HTTP probe transport.
+pub fn probe_batch_auto(specs: Vec<ProbeSpec>, opts: ProbeBatchOptions) -> Vec<UnlockResult> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let out: Vec<UnlockResult> = []
+    let width = clamp_concurrency(opts.max_concurrency)
+    let n = specs.len()
+    let base: u64 = 0
+    while base < n {
+        let count = width
+        if base + count > n {
+            count = n - base
+        }
+        let j: u64 = 0
+        while j < count {
+            let spec = specs[base + j].clone()
+            let resp = if mp_starts_with(spec.url.clone(), "https://") {
+                http_fetch_probe_https(spec.url.clone(), opts.timeout_ms)
+            } else {
+                http_fetch_probe(spec.url.clone(), opts.timeout_ms)
+            }
+            out.push(classify_probe_result(spec.platform, spec.region_from_body, resp))
+            j += 1
+        }
+        base += count
+    }
+    out
+}
+
+// Probes exit IP info from an HTTP(S) JSON endpoint (defaults to https://api.ipify.org?format=json).
+pub fn probe_exit_ip(endpoint: str, timeout_ms: u64) -> ProbeHttpResult needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let url = if endpoint.trim().is_empty() { "https://api.ipify.org?format=json".clone() } else { endpoint.trim() }
+    if mp_starts_with(url.clone(), "https://") {
+        http_fetch_probe_https(url, timeout_ms)
+    } else {
+        http_fetch_probe(url, timeout_ms)
+    }
+}
