@@ -23,15 +23,15 @@
 优先使用 Blood `0.0.26` 官方一等包，其次社区包，仅在生态空白处使用本地 `ffi` 包自研。
 
 - **工作区成员（34 个）**：`core/*`（30 个）、`platform/win32`、`ui/desktop`、`cli/daili-cli`、`vendor/bloodjs`。
-- **已进入 `package.lock` 的依赖（30 个官方/社区包）**：
-  - 官方包：`abi`、`cache`、`color`、`fuzzy`、`gpu`、`html`、`http`、`jsonrpc`、`log`、`motion`、`ratelimit`、`regex`、`schedule`、`syntax`、`time`、`tls`、`tls.io`、`trie`、`ui`（`allow_ffi` + `allow_callbacks: ["blood_ui_live_relayout_cb"]`）、`ui.app`（`allow_ffi`）、`ui.authority`、`ui.desktop`（`allow_ffi`）、`ui.doc`、`ui.handoff`、`ui.render_plan`、`ui.tokens`、`verify`（`test_only`）、`yaml`、`zip`。
+- **已进入 `package.lock` 的依赖（29 个官方/社区包）**：
+  - 官方包：`abi`、`cache`、`color`、`fuzzy`、`gpu`、`html`、`http`、`jsonrpc`、`log`、`motion`、`ratelimit`、`regex`、`schedule`、`syntax`、`time`、`tls`、`tls.io`、`trie`、`ui`（`allow_ffi` + `allow_callbacks: ["blood_ui_live_relayout_cb"]`）、`ui.app`（`allow_ffi`）、`ui.authority`、`ui.doc`、`ui.handoff`、`ui.render_plan`、`ui.tokens`、`verify`（`test_only`）、`yaml`、`zip`（暂缓未使用的 `ui.desktop`：受上游 `anomalyco/blood#214` 影响在 Windows Clang 20+ 下 `<wchar.h>`/`<intrin.h>` `__asm__` 被拒绝）。
   - 社区包：`qr`（`adonm/blood-qr`）。
   - **临时兼容内置**：`vendor/bloodjs`（`bona-sh/bloodjs` `v0.5.1` MIT 纯 `.blood` 源码，不含任何 `.js`/`.ts`；仅含 1 行 `0.0.26` `std.Storable` 补丁：`bench.blood:1699` `aot_row<S: std.Storable>`，待上游跟进 `0.0.26` 后切回 `.Git`）。
 - **HTTPS / TLS 策略（已确认）**：
   - 采用 **官方 `http` + `tls` + `tls.io`（TLS 1.3）+ 加固后的自研 `core/tls12`（TLS 1.2）**，以确保 Linux 当前环境与 Windows 均可测试。
   - **安全须知**：Blood 官方 `pkg/tls`、`std.crypto` 以及自研 `core/tls12` 均标注为 **未经过独立安全审计（unaudited）**；生产关键场景应持续跟踪官方审计进展并严格保持证书链/SAN/BasicConstraints/KeyUsage/签名/失败封闭校验。
 - **桌面原生 UI**：
-  - `ui/desktop` 直接依赖官方 `ui`、`ui.app`、`ui.desktop`、`ui.tokens`、`color`、`motion`、`fuzzy`、`syntax`、`qr`。
+  - `ui/desktop` 直接依赖官方 `ui`、`ui.app`、`ui.tokens`、`color`、`motion`、`fuzzy`、`syntax`、`qr`。
   - Windows 平台差异能力（托盘 `Shell_NotifyIconW`、全局热键 `RegisterHotKey`、WinINet 系统代理/PAC/守护、SCM 系统服务、Job Object、Named Pipe、UAC 提权、自启、系统信息）统一由本地 `platform/win32` 承接。
 
 ## 3. 环境、依赖与自动升级（必做）
