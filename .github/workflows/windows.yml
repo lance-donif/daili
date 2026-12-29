@@ -1,0 +1,274 @@
+name: Windows Portable Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_SHA256: "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb"
+      MIHOMO_VERSION: "v1.19.36"
+      MIHOMO_ASSET: "mihomo-windows-amd64-v1-v1.19.36.zip"
+      MIHOMO_SHA256: "a8d1ed596cf647bcc6075a4b277c75b5a11335e4c8d894efc3d663c412f99da1"
+      XRAY_VERSION: "v26.12.22"
+      XRAY_ASSET: "Xray-windows-64.zip"
+      XRAY_SHA256: "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
+      WINTUN_VERSION: "0.14.1"
+      WINTUN_URL: "https://www.wintun.net/builds/wintun-0.14.1.zip"
+      WINTUN_ZIP_SHA256: "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+      WINTUN_DLL_SHA256: "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+      BLOOD_CACHE_MAX_GB: "2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run purity gate
+        shell: pwsh
+        run: python scripts/check_parity_and_purity.py
+
+      - name: Locate Clang (BLOOD_CC)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin\clang.exe",
+            "C:\Program Files (x86)\LLVM\bin\clang.exe"
+          )
+          $cmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates += $cmd.Source }
+          $clang = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $clang) {
+            throw "clang.exe not found on runner. Checked: $($candidates -join ', ')"
+          }
+          Write-Host "BLOOD_CC=$clang"
+          & $clang --version
+          "BLOOD_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_TOOLCHAIN=local" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Blood toolchain (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          $dest = "$env:RUNNER_TEMP\blood"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:BLOOD_SHA256.ToLowerInvariant()) {
+            throw "Blood SHA-256 mismatch: expected $($env:BLOOD_SHA256), got $actual"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) {
+            throw "blood.exe not found in extracted archive"
+          }
+          $bloodDir = $bloodExe.DirectoryName
+          "$bloodDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_HOME=$bloodDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $bloodExe.FullName --version
+
+      - name: Fetch Blood packages and check workspace
+        working-directory: daili-blood
+        shell: pwsh
+        run: |
+          blood pkg fetch
+          blood check
+
+      - name: Run Blood native test suite
+        working-directory: daili-blood
+        shell: pwsh
+        run: blood test --engine native
+
+      - name: Build daili-cli.exe and daili-desktop.exe
+        working-directory: daili-blood
+        shell: pwsh
+        run: |
+          $stage = "$env:RUNNER_TEMP\stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          blood build daili_cli.main --release -o "$stage\daili-cli.exe"
+          blood build daili_desktop.main --release -o "$stage\daili-desktop.exe"
+          Get-ChildItem $stage | Format-Table Name, Length
+
+      - name: Smoke test Windows binaries
+        shell: pwsh
+        run: |
+          $stage = "$env:RUNNER_TEMP\stage"
+          $cli = "$stage\daili-cli.exe"
+          $desktop = "$stage\daili-desktop.exe"
+
+          $sc = (& $cli self-check | Out-String).Trim()
+          Write-Host "self-check: $sc"
+          if ($LASTEXITCODE -ne 0 -or $sc -notmatch "daili-cli ok" -or $sc -notmatch "lang=zh" -or $sc -notmatch "ipc_routes=66") {
+            throw "self-check failed: $sc"
+          }
+          $rt = (& $cli route rule ads.blocked.test 443 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $rt -ne "REJECT") { throw "route failed: $rt" }
+          $fp = (& $cli fake-ip 42 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $fp -ne "198.18.0.43") { throw "fake-ip failed: $fp" }
+          & $cli check-legacy "allowInsecure: true"
+          if ($LASTEXITCODE -ne 1) { throw "check-legacy should return 1" }
+          & $cli check-legacy "pinnedPeerCertSha256"
+          if ($LASTEXITCODE -ne 0) { throw "check-legacy should return 0" }
+          $lang = (& $cli i18n-resolve "ja-JP" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $lang -ne "zh") { throw "i18n-resolve failed: $lang" }
+          $tr = (& $cli i18n-t "zh" "tray.exit" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tr)) { throw "i18n-t failed: $tr" }
+          & $cli webdav-url "ftp://bad.example.com"
+          if ($LASTEXITCODE -ne 1) { throw "webdav-url should reject ftp://" }
+          & $cli webdav-name "../evil.zip"
+          if ($LASTEXITCODE -ne 1) { throw "webdav-name should reject traversal" }
+          & $cli tun-mtu 100
+          if ($LASTEXITCODE -ne 1) { throw "tun-mtu should reject 100" }
+          $hk = (& $cli hotkey-norm "Ctrl + Shift + A" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $hk -ne "ctrl+shift+a") { throw "hotkey-norm failed: $hk" }
+          & $cli auth-check "10.0.0.1" "" ""
+          if ($LASTEXITCODE -ne 1) { throw "auth-check should deny remote empty secret" }
+
+          # daili-desktop.exe is SUBSYSTEM:WINDOWS; redirect stdout to file for reliable capture.
+          $outFile = "$env:RUNNER_TEMP\desktop-check.out"
+          $errFile = "$env:RUNNER_TEMP\desktop-check.err"
+          $proc = Start-Process -FilePath $desktop -ArgumentList "--check" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          $deskOut = (Get-Content -Path $outFile -Raw -ErrorAction SilentlyContinue)
+          $deskErr = (Get-Content -Path $errFile -Raw -ErrorAction SilentlyContinue)
+          Write-Host "desktop-check (exit=$($proc.ExitCode)): $deskOut"
+          if ($deskErr) { Write-Host "desktop-check stderr: $deskErr" }
+          if ($proc.ExitCode -ne 0 -or $deskOut -notmatch "ok daili-desktop" -or $deskOut -notmatch "locales=1" -or $deskOut -notmatch "routes=66") {
+            throw "daili-desktop --check failed"
+          }
+          exit 0
+
+      - name: Download and verify Mihomo, Xray, and Wintun
+        shell: pwsh
+        run: |
+          $core = "$env:RUNNER_TEMP\core"
+          $lic = "$env:RUNNER_TEMP\licenses"
+          $dl = "$env:RUNNER_TEMP\downloads"
+          New-Item -ItemType Directory -Force -Path $core, $lic, $dl | Out-Null
+
+          function Fetch-Verified([string]$url, [string]$outFile, [string]$expectedSha) {
+            Invoke-WebRequest -Uri $url -OutFile $outFile
+            $actual = (Get-FileHash -Path $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expectedSha.ToLowerInvariant()) {
+              throw "SHA-256 mismatch for $url : expected $expectedSha, got $actual"
+            }
+          }
+
+          # Mihomo
+          $mihomoZip = "$dl\$($env:MIHOMO_ASSET)"
+          Fetch-Verified "https://github.com/MetaCubeX/mihomo/releases/download/$($env:MIHOMO_VERSION)/$($env:MIHOMO_ASSET)" $mihomoZip $env:MIHOMO_SHA256
+          Expand-Archive -Path $mihomoZip -DestinationPath "$dl\mihomo" -Force
+          $mihomoExe = Get-ChildItem -Path "$dl\mihomo" -Recurse -Filter "*.exe" | Select-Object -First 1
+          if (-not $mihomoExe) { throw "mihomo executable not found in archive" }
+          Copy-Item -Path $mihomoExe.FullName -Destination "$core\mihomo.exe" -Force
+
+          # Xray-core
+          $xrayZip = "$dl\$($env:XRAY_ASSET)"
+          Fetch-Verified "https://github.com/XTLS/Xray-core/releases/download/$($env:XRAY_VERSION)/$($env:XRAY_ASSET)" $xrayZip $env:XRAY_SHA256
+          Expand-Archive -Path $xrayZip -DestinationPath "$dl\xray" -Force
+          $xrayExe = Get-ChildItem -Path "$dl\xray" -Recurse -Filter "xray.exe" | Select-Object -First 1
+          if (-not $xrayExe) { throw "xray.exe not found in archive" }
+          Copy-Item -Path $xrayExe.FullName -Destination "$core\xray.exe" -Force
+          if (Test-Path "$dl\xray\LICENSE") {
+            Copy-Item -Path "$dl\xray\LICENSE" -Destination "$lic\XRAY-LICENSE.txt" -Force
+          }
+
+          # Wintun
+          $wintunZip = "$dl\wintun-$($env:WINTUN_VERSION).zip"
+          Fetch-Verified $env:WINTUN_URL $wintunZip $env:WINTUN_ZIP_SHA256
+          Expand-Archive -Path $wintunZip -DestinationPath "$dl\wintun" -Force
+          $wintunDll = "$dl\wintun\wintun\bin\amd64\wintun.dll"
+          $dllHash = (Get-FileHash -Path $wintunDll -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($dllHash -ne $env:WINTUN_DLL_SHA256.ToLowerInvariant()) {
+            throw "wintun.dll SHA-256 mismatch: expected $($env:WINTUN_DLL_SHA256), got $dllHash"
+          }
+          Copy-Item -Path $wintunDll -Destination "$core\wintun.dll" -Force
+          if (Test-Path "$dl\wintun\wintun\LICENSE.txt") {
+            Copy-Item -Path "$dl\wintun\wintun\LICENSE.txt" -Destination "$lic\WINTUN-LICENSE.txt" -Force
+          }
+          if (Test-Path "daili-blood\vendor\bloodjs\LICENSE") {
+            Copy-Item -Path "daili-blood\vendor\bloodjs\LICENSE" -Destination "$lic\BLOODJS-LICENSE.txt" -Force
+          }
+
+          Get-ChildItem $core | Format-Table Name, Length
+          Get-ChildItem $lic | Format-Table Name, Length
+
+      - name: Package green portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          python scripts/windows-bundle.py "$env:RUNNER_TEMP\stage" --out dist `
+            --core-dir "$env:RUNNER_TEMP\core" `
+            --licenses "$env:RUNNER_TEMP\licenses" `
+            --portable
+          $zip = "dist\daili-windows-x64.zip"
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  daili-windows-x64.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii -NoNewline
+          Write-Host "Packaged $zip (sha256=$hash)"
+          "ZIP_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daili-windows-x64
+          path: |
+            dist/daili-windows-x64.zip
+            dist/daili-windows-x64.zip.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release and remove obsolete assets
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME } else { "latest" }
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $title = "Daili Windows x64 绿色便携版 ($tag / $shortSha)"
+          $notes = @(
+            "纯 Blood ``$($env:BLOOD_VERSION)`` 绿色便携包（未签名，仅简体中文）。"
+            ""
+            "- Commit: ``$($env:GITHUB_SHA)``"
+            "- 内置内核与驱动（已 SHA-256 校验）: ``mihomo.exe`` ($($env:MIHOMO_VERSION)), ``xray.exe`` ($($env:XRAY_VERSION)), ``wintun.dll`` ($($env:WINTUN_VERSION))"
+            "- 压缩包校验 (SHA-256): ``$($env:ZIP_SHA256)``"
+            "- 解压后双击 ``daili-desktop.exe`` 启动桌面端（含 ``.portable`` 标记），或运行 ``daili-cli.exe self-check``。"
+            "- **说明**：本包未经代码签名；Blood 官方 ``pkg/tls``、``std.crypto`` 及自研 ``core/tls12`` 未经独立安全审计；Windows 实机 D3D12 / WinINet / TUN / SCM / 托盘 / 热键仍处于验收测试阶段。"
+          ) -join "`n"
+
+          $notesFile = "$env:RUNNER_TEMP\release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $title --notes-file $notesFile --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          } else {
+            gh release edit $tag --title $title --notes-file $notesFile --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          }
+
+          # Remove obsolete assets from earlier builds.
+          $obsolete = @("daili-blood-windows-x64.zip", "daili-cli.exe", "Clash.Verge_2.6.0_x64-setup.exe")
+          foreach ($asset in $obsolete) {
+            gh release delete-asset $tag $asset --yes 2>$null
+          }
+
+          gh release upload $tag dist/daili-windows-x64.zip dist/daili-windows-x64.zip.sha256 --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }

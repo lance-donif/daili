@@ -13,7 +13,7 @@
 - **语言红线**：
   - 仓库内仅允许 Blood 代码与 Python/Shell 门禁、测试、环境脚本（以及纯文档 `*.md` / `skills/blood/`）。
   - **严禁**引入任何 `.rs` / `.ts` / `.tsx` / `.js` / `.jsx` / `.mjs` / `.cjs` / `.css` / `.scss` / `.vue` 文件，严禁保留 `blood-bridge/`、`frontend/`、`upstream/`、`src-tauri/` 目录。
-  - `frontend/`、`blood-bridge/`、`.github/workflows/windows.yml` **均已删除**；仓库当前**没有任何 GitHub Actions workflow**，不要假设存在远端 CI。
+  - `frontend/`、`blood-bridge/` **均已删除**；`.github/workflows/windows.yml` 仅用于构建并发布纯 Blood 绿色便携版 `dist/daili-windows-x64.zip`（含 SHA-256 校验的 `mihomo.exe`/`xray.exe`/`wintun.dll`）。
 - **目标平台与测试环境**：
   - 最终交付目标为 **Windows x64 绿色便携 ZIP**；当前开发机为 Linux x86_64（`blood 0.0.26` + `clang` 18+），使用本地 **`XTLS/Xray-core` + `Mihomo`** 做真实回环/多协议流量 E2E（`tests/e2e-xray/run_e2e.py`、`tests/e2e-mihomo-xray/run_test.py`、`tests/e2e-mihomo-xray/test_urltest.py`）。
   - Linux 无头测试 Windows `.exe` 优先采用 **`bubblewrap (bwrap)` + Wine（纯 64 位 WoW64）+ `xvfb-run` + `xdotool`**（本 VM 无 `/dev/kvm`、无 `/dev/ntsync`、无运行中 Docker 守护进程，不支持 `dockur/windows` / `krun` microVM）。
