@@ -644,7 +644,7 @@ priv fn bjson(v: bool) -> str {
 
 priv fn settings_json(s: daili_config_store.VergeSettings, mode: str) -> str {
     let lang = bridge_json_string(s.language.clone())
-    "{\"theme\":\"${theme_name(s.theme)}\",\"language\":${lang},\"enable_tun\":${bjson(s.enable_tun)},\"enable_sys_proxy\":${bjson(s.enable_sys_proxy)},\"enable_proxy_guard\":${bjson(s.enable_proxy_guard)},\"proxy_guard_duration_sec\":${s.proxy_guard_duration_sec},\"mixed_port\":${s.mixed_port},\"socks_port\":${s.socks_port},\"http_port\":${s.http_port},\"auto_launch\":${bjson(s.auto_launch)},\"silent_start\":${bjson(s.silent_start)},\"mode\":\"${mode}\"}"
+    "{\"theme\":\"${theme_name(s.theme)}\",\"language\":${lang},\"enable_tun\":${bjson(s.enable_tun)},\"tun_mtu\":${s.tun_mtu},\"enable_sys_proxy\":${bjson(s.enable_sys_proxy)},\"enable_proxy_guard\":${bjson(s.enable_proxy_guard)},\"proxy_guard_duration_sec\":${s.proxy_guard_duration_sec},\"mixed_port\":${s.mixed_port},\"socks_port\":${s.socks_port},\"http_port\":${s.http_port},\"auto_launch\":${bjson(s.auto_launch)},\"silent_start\":${bjson(s.silent_start)},\"mode\":\"${mode}\"}"
 }
 
 priv fn settings_valid(s: daili_config_store.VergeSettings) -> bool {
@@ -999,7 +999,7 @@ priv fn validate_settings_action_plans(route_name: str, s: daili_config_store.Ve
                 auto_route: true,
                 auto_detect_interface: true,
                 strict_route: false,
-                mtu: 1500u64,
+                mtu: s.tun_mtu,
             }
             let tun_plan = daili_feat_actions.plan_tun_action(tun_cfg) catch {
                 daili_feat_actions.ActionPlanError.InvalidProxyPort { port } => return .Some(action_plan_error_result(route_name, daili_feat_actions.ActionPlanError.InvalidProxyPort { port: port })),
@@ -1645,7 +1645,7 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
         }
         if !object_has_only(pn, [
             "mixed_port", "socks_port", "http_port", "proxy_guard_duration_sec",
-            "language", "theme", "enable_tun", "enable_sys_proxy", "enable_proxy_guard",
+            "language", "theme", "enable_tun", "tun_mtu", "enable_sys_proxy", "enable_proxy_guard",
             "auto_launch", "silent_start", "draft_only", "apply_draft", "discard_draft",
             "expected_rev", "token"
         ], false) {
@@ -1690,6 +1690,14 @@ priv fn dispatch_config(home: str, m: str, root: std.json.DocNode) -> RouteResul
                 "system" => s1.theme = .System,
                 _ => return route_invalid_params("invalid theme"),
             },
+        }
+        match param_u64(root.clone(), "tun_mtu") {
+            .Absent => {}
+            .Invalid => return route_invalid_params("invalid tun_mtu"),
+            .Value { value } => {
+                if !daili_sysproxy_tun.validate_tun_mtu(value) { return route_invalid_params("tun_mtu must be in 1280..=9000") }
+                s1.tun_mtu = value
+            }
         }
         match param_bool(root.clone(), "enable_tun") {
             .Absent => {}

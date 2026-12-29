@@ -88,6 +88,7 @@ fn update_settings(dir: str, key: str, value: str) -> Reply needs { std.sys.Fs, 
     if matches_any(key, ["enable_tun", "enable_sys_proxy", "auto_launch", "silent_start", "enable_proxy_guard"])
         && !flag && value != "false" { return error("expected true or false") }
     match key {
+        "tun_mtu" => s.tun_mtu = n
         "mixed_port" => s.mixed_port = n
         "http_port" => s.http_port = n
         "socks_port" => s.socks_port = n

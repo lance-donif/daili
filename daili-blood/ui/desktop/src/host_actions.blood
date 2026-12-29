@@ -42,6 +42,14 @@ test "host browser rejects missing hosts and command expansion" {
 // Single-shot actions use the same RPC helpers as the desktop shell.
 pub fn desktop_action(cfg: IpcClientConfig, action: str, value: str) -> IpcCallOutcome needs { std.sys.Net } {
     let ids = new_rpc_id_counter(1u64)
+    if action == "get_verge_config" { return ipc_call(cfg, next_rpc_id(mut ids), action, "{}") }
+    if action == "save_mtu" {
+        let mtu = std.num.parse_u64(value) ?? 0u64
+        if mtu < 1280u64 || mtu > 9000u64 {
+            return .Err { err: .RpcFailed { code: -32602i64, message: "MTU must be 1280 to 9000" } }
+        }
+        return ipc_call(cfg, next_rpc_id(mut ids), "patch_verge_config", "{\"tun_mtu\":${mtu}}")
+    }
     if action == "get_connections" { return rpc_get_connections(cfg, mut ids) }
     if action == "close_connection" { return rpc_close_connection(cfg, mut ids, value) }
     if action == "close_all_connections" { return rpc_close_all_connections(cfg, mut ids) }
@@ -52,7 +60,7 @@ pub fn desktop_action(cfg: IpcClientConfig, action: str, value: str) -> IpcCallO
     if action == "stop_core" { return rpc_stop_core(cfg, mut ids) }
     if action == "restart_core" { return rpc_restart_core(cfg, mut ids) }
     if action == "change_clash_core" { return rpc_change_clash_core(cfg, mut ids, value) }
-    if action == "get_clash_info" || action == "get_clash_logs" || action == "get_runtime_logs" || action == "install_service" || action == "uninstall_service" || action == "open_devtools" || action == "check_update" {
+    if action == "invoke_uwp_tool" || action == "clear_logs" || action == "get_clash_info" || action == "get_clash_logs" || action == "get_runtime_logs" || action == "install_service" || action == "uninstall_service" || action == "open_devtools" || action == "check_update" {
         return ipc_call(cfg, next_rpc_id(mut ids), action, "{}")
     }
     .Err { err: .RpcFailed { code: -32601i64, message: "unknown desktop action" } }
@@ -64,8 +72,13 @@ pub fn service_action_allowed(action: str) -> bool {
     action == "status" || action == "start" || action == "stop"
 }
 
-pub fn host_service(action: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
-    if !service_action_allowed(action.clone()) { return 2 }
+struct ServiceReply {
+    code: u8
+    detail: str
+}
+
+fn service_command(action: str) -> ServiceReply needs { std.sys.Process } {
+    if !service_action_allowed(action.clone()) { return ServiceReply { code: 2, detail: "Unknown service action" } }
     let win = std.os.target() is .Windows
     let mac = std.os.target() is .MacOs
     let program = if win { "sc.exe" } else if mac { "/bin/launchctl" } else { "/usr/bin/systemctl" }
@@ -89,15 +102,28 @@ pub fn host_service(action: str) -> u8 needs { std.sys.Process, std.sys.Stdio } 
     }
     std.sys.timeout(mut cmd, 10_000_000_000u64)
     let output = std.sys.Process.run_status(cmd) catch {
-        _ => {
-            std.sys.Stdio.eprintln("service manager unavailable")
-            return 1
-        }
+        _ => return ServiceReply { code: 1, detail: "Service manager unavailable" }
     }
-    if output.stdout != "" { std.sys.Stdio.write_out(output.stdout) catch { _ => return 1 } }
-    if output.stderr != "" { std.sys.Stdio.eprintln(output.stderr) }
-    if !(output.status is .Code { code: 0 }) { return 1 }
-    0
+    let ok = output.status is .Code { code: 0 }
+    let detail = "${output.stdout}${output.stderr}"
+    if !ok && detail == "" { return ServiceReply { code: 1, detail: "Service manager rejected request" } }
+    ServiceReply { code: if ok { 0 } else { 1 }, detail: detail }
+}
+
+pub fn host_service(action: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let result = service_command(action)
+    if result.code != 0 { std.sys.Stdio.eprintln(result.detail) }
+    else { std.sys.Stdio.write_out(result.detail) catch { _ => return 1 } }
+    result.code
+}
+
+fn service_dialog(action: str) -> str needs { std.sys.Process } {
+    let reply = service_command(action.clone())
+    if reply.code != 0 { return "Service ${action} failed: ${reply.detail}" }
+    if action == "status" { return reply.detail }
+    let status = service_command("status")
+    if status.code != 0 { return "Request accepted. Status unavailable: ${status.detail}" }
+    status.detail
 }
 
 test "host service actions exclude manager options and other units" {

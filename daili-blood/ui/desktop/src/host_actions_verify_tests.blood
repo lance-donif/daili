@@ -36,3 +36,44 @@ test "verify: browser ASCII suffix policy in both launcher modes" {
     let explored = sp.explore(.{ name: "browser_ascii" })
     assert explored.is_exhausted() && explored.states_len() == 256u64
 }
+
+// Every sequence of up to four confirmation/cancellation events for one prompt.
+pub struct PromptModel {}
+
+impl verify.Model<u64, u64> for PromptModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(1u64) }
+    fn actions(_m: Self, s: u64, mut out: Vec<u64>) {
+        if s < 16u64 { out.push(0u64)
+            out.push(1u64) }
+    }
+    fn step(_m: Self, s: u64, a: u64) -> Option<u64> { .Some(s * 2u64 + a) }
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        let p = LivePanel { confirmation: "close_connection", value: "target" }
+        let sequence = s
+        let issued = 0u64
+        while sequence > 1u64 {
+            resolve_confirmation(mut p, sequence % 2u64 == 1u64)
+            if p.pending != "" {
+                if p.pending != "close_connection" || p.value != "target" {
+                    broken.push(verify.FailureId.invariant("prompt", verify.FailureKind.Custom("wrong_target")))
+                }
+                issued += 1u64
+                p.pending = ""
+            }
+            sequence = sequence / 2u64
+        }
+        if s > 1u64 && (issued != s % 2u64 || p.confirmation != "") {
+            broken.push(verify.FailureId.invariant("prompt", verify.FailureKind.Custom("first_decision_only")))
+        }
+    }
+}
+
+impl verify.Named<u64> for PromptModel {
+    fn action_name(_m: Self, a: u64) -> str { if a == 0u64 { "cancel" } else { "confirm" } }
+}
+
+test "verify: dialog consumes the first decision once" {
+    let sp = verify.spec<PromptModel, u64, u64>(PromptModel {})
+    let explored = sp.explore(.{ name: "prompt_decisions" })
+    assert explored.is_exhausted() && explored.states_len() == 31u64
+}

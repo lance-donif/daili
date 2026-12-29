@@ -56,6 +56,7 @@ pub fn parse_verge_settings_yaml(raw: str) -> VergeSettings fails { yaml.Error }
     VergeSettings {
         theme: parse_theme_str(doc_str(doc, root, "theme", "system")),
         language: doc_str(doc, root, "language", base.language.clone()),
+        tun_mtu: parse_u64_ascii(doc_str(doc, root, "tun_mtu", ""), base.tun_mtu),
         enable_tun: parse_bool_ascii(doc_str(doc, root, "enable_tun", "false"), base.enable_tun),
         enable_sys_proxy: parse_bool_ascii(doc_str(doc, root, "enable_sys_proxy", "false"), base.enable_sys_proxy),
         enable_proxy_guard: parse_bool_ascii(doc_str(doc, root, "enable_proxy_guard", "false"), base.enable_proxy_guard),
@@ -76,7 +77,7 @@ pub fn render_verge_settings_yaml(s: VergeSettings) -> str {
     let guard = if s.enable_proxy_guard { "true" } else { "false" }
     let auto_l = if s.auto_launch { "true" } else { "false" }
     let silent = if s.silent_start { "true" } else { "false" }
-    "theme: ${th}\nlanguage: ${lang}\nenable_tun: ${tun}\nenable_sys_proxy: ${sysp}\nenable_proxy_guard: ${guard}\nproxy_guard_duration_sec: ${s.proxy_guard_duration_sec}\nmixed_port: ${s.mixed_port}\nsocks_port: ${s.socks_port}\nhttp_port: ${s.http_port}\nauto_launch: ${auto_l}\nsilent_start: ${silent}\n"
+    "theme: ${th}\nlanguage: ${lang}\nenable_tun: ${tun}\ntun_mtu: ${s.tun_mtu}\nenable_sys_proxy: ${sysp}\nenable_proxy_guard: ${guard}\nproxy_guard_duration_sec: ${s.proxy_guard_duration_sec}\nmixed_port: ${s.mixed_port}\nsocks_port: ${s.socks_port}\nhttp_port: ${s.http_port}\nauto_launch: ${auto_l}\nsilent_start: ${silent}\n"
 }
 
 test "yaml verge settings roundtrip via official yaml 1.2.2 parser" {
@@ -112,6 +113,7 @@ test "pbt yaml verge settings roundtrip preserves ports and booleans" (seed: u64
     let s = VergeSettings {
         theme: if t.pick(2) == 0 { .Light } else { .Dark },
         language: "en",
+        tun_mtu: 1280u64 + t.pick(7721),
         enable_tun: t.pick(2) == 1,
         enable_sys_proxy: t.pick(2) == 1,
         enable_proxy_guard: t.pick(2) == 1,
@@ -137,7 +139,7 @@ pub fn checked_settings(raw: str) -> Option<VergeSettings> {
     let doc = yaml.parse(raw) catch { _ => return .None }
     let .Some(root) = doc.root_id() else { return .None }
     if doc.kind(root) != .Map { return .None }
-    for key in ["mixed_port", "socks_port", "http_port", "proxy_guard_duration_sec"] {
+    for key in ["tun_mtu", "mixed_port", "socks_port", "http_port", "proxy_guard_duration_sec"] {
         if doc.get(root, key) is .Some(id) {
             let n = std.num.parse_u64(doc.as_str(id) ?? "") catch { _ => return .None }
             if n > 65535 { return .None }
@@ -157,4 +159,16 @@ pub fn checked_settings(raw: str) -> Option<VergeSettings> {
 fn matches_any(value: str, items: [str]) -> bool {
     for item in items { if item == value { return true } }
     false
+}
+
+test "TUN MTU defaults only when absent and survives port edits" {
+    let .Some(old) = checked_settings("enable_tun: false\n") else { assert false
+        return }
+    assert old.tun_mtu == 1500u64
+    let .Some(custom) = checked_settings("tun_mtu: 1280\n") else { assert false
+        return }
+    assert patch_port(custom, "mixed", 9001u64).tun_mtu == 1280u64
+    assert checked_settings("tun_mtu: 1279\n") is .None
+    assert checked_settings("tun_mtu: 9001\n") is .None
+    assert checked_settings("tun_mtu: broken\n") is .None
 }

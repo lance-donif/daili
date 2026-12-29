@@ -92,3 +92,7 @@ ipc-serve 收到已鉴权的请求时，限量读取受管内核的标准输出�
 在已连接的实验窗口中，Core 显示受管进程的 PID、名称和控制器版本。进程存活但未取得版本时显示 Controller unavailable。启动和重启在配置了控制器时等待健康检查。
 
 URLTest 接受单节点或策略组名称和自定义 HTTP(S) 地址，只在点击测试按钮后发起请求。分组测试由 Mihomo 并发执行，界面逐页列出返回的节点，每页 12 项。控制器可能省略超时节点，成功数只统计正延迟样本，delay_ms 为其中的最小值。设置上述三个二进制路径后运行 python3 tests/e2e-mihomo-xray/test_urltest.py，可在回环服务器验证请求重叠、失败节点和查询参数。
+
+实验窗口的 Core 页可查询已注册服务和请求启停。Windows 的 UWP 入口只列出豁免，其他系统显示不支持。断连、清空两类日志、停止或切换内核、重启、写入或删除服务配置及服务启停均需在窗口中确认。命令行 --action 和 RPC 仍直接执行。
+
+TUN 页读取 settings.yaml 中的 tun_mtu，未指定时为 1500。通过 patch_verge_config 可保存 1280 至 9000 的整数，修改不影响 enable_tun 和运行中的接口。也可用 daili-desktop --action PORT TOKEN save_mtu 1444 保存，再用 get_verge_config 查询。

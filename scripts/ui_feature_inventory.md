@@ -123,7 +123,7 @@
 | `settings.system_proxy_tun` | 系统代理 / 代理守护 / TUN 设置入口 | `enabled`, `disabled`, `applying`, `error` | `get_verge_config`, `patch_verge_config`, `get_sys_proxy`, `get_auto_proxy` | `daili_config_store / daili_feat_actions` | `partial` | 关联 modal_sysproxy_tun_guard；OS 代理写入与 TUN 拉起依赖宿主 Shell/CoreService。 |
 | `settings.clash_ports_network` | 混合/SOCKS/HTTP 端口与 Clash 基础配置入口 | `valid`, `port_collision`, `saving`, `saved`, `error` | `get_clash_info`, `patch_clash_config`, `patch_verge_config` | `daili_config_store` | `implemented` | has_port_collision 在后端强校验；关联 modal_network_ports。 |
 | `settings.dns_override` | DNS 覆写配置入口 | `enabled`, `disabled`, `invalid_dns`, `saved` | `get_dns_config`, `update_dns_config` | `daili_config_store / daili_ipc_router` | `implemented` | 关联 modal_dns_config；token 不会写入 DNS 配置。 |
-| `settings.core_service` | Clash 内核选择与系统服务管理 | `running`, `stopped`, `switching`, `unavailable` | `change_clash_core`, `install_service`, `uninstall_service`, `restart_core` | `daili_cli (ipc-serve) / daili_core_lifecycle` | `partial` | 托管进程可启停、重启和切换预配置的 Mihomo 版本。系统服务仍需宿主注册。 |
+| `settings.core_service` | Clash 内核选择与系统服务管理 | `running`, `stopped`, `switching`, `unavailable` | `change_clash_core`, `install_service`, `uninstall_service`, `restart_core` | `daili_cli (ipc-serve) / daili_core_lifecycle` | `partial` | 托管进程可启停、重启和切换预配置的 Mihomo 版本。Core 页可查询、启停已注册服务并回读状态，注册仍需宿主完成。 |
 | `settings.appearance_lang` | 主题模式与界面语言设置 | `system`, `light`, `dark`, `locale_applied` | `get_verge_config`, `patch_verge_config` | `daili_desktop / daili_i18n_v2` | `implemented` | locales.blood 已内置 15 种语言：ar, de, en, es, fa, id, jp, ko, pt, ru, tr, tt, vi, zh, zhtw。 |
 | `settings.autolaunch_silent` | 开机自启与静默启动 | `enabled`, `disabled`, `invalid_path`, `applying` | `patch_verge_config` | `daili_platform_win32 / daili_feat_actions` | `partial` | 注册表值拼装与校验已实现；真实写入需 Windows Shell。 |
 | `settings.backup_webdav_local` | WebDAV 与本地备份入口 | `unconfigured`, `ready`, `backing_up`, `restoring`, `error` | `save_webdav_config`, `create_webdav_backup`, `list_webdav_backup`, `delete_webdav_backup`, `restore_webdav_backup`, `create_local_backup`, `list_local_backup` | `daili_webdav_backup / daili_ipc_router` | `implemented` | 关联 modal_webdav_backup 与 modal_local_backup。 |
@@ -202,8 +202,8 @@
 | 选项 ID | 功能/选项 | 状态枚举 | 后端 IPC 方法 | Blood 模块 | 实现状态 | 说明 |
 |---|---|---|---|---|---|---|
 | `modal_sysproxy_tun_guard.proxy_guard` | 系统代理守护开关与间隔（秒） | `enabled`, `disabled`, `saving`, `saved`, `error` | `get_auto_proxy`, `patch_verge_config` | `daili_config_store` | `implemented` | 配置 enable_proxy_guard 与 proxy_guard_duration_sec。 |
-| `modal_sysproxy_tun_guard.tun_mtu` | TUN 模式与 MTU 设置 | `valid_mtu`, `invalid_mtu`, `saved`, `error` | `get_verge_config`, `patch_verge_config` | `daili_sysproxy_tun` | `partial` | 后端当前硬编码 MTU=1500，尚未支持持久化自定义 MTU。 |
-| `modal_sysproxy_tun_guard.uwp_loopback` | Windows UWP 回环豁免工具入口 | `ready`, `unavailable`, `unsupported_os` | `invoke_uwp_tool` | `daili_ipc_router` | `partial` | ipc-serve 在 Windows 上调用 CheckNetIsolation LoopbackExempt -s 查询。尚未实现修改豁免，其他平台返回 unsupported_os。 |
+| `modal_sysproxy_tun_guard.tun_mtu` | TUN 模式与 MTU 设置 | `valid_mtu`, `invalid_mtu`, `saved`, `error` | `get_verge_config`, `patch_verge_config` | `daili_sysproxy_tun` | `implemented` | 原生 TUN 页面支持 1280–9000 校验、保存与回读，旧配置默认 1500。只更改配置，不修改运行中的网卡。 |
+| `modal_sysproxy_tun_guard.uwp_loopback` | Windows UWP 回环豁免工具入口 | `ready`, `unavailable`, `unsupported_os` | `invoke_uwp_tool` | `daili_ipc_router` | `partial` | 桌面 Core 页通过 ipc-serve 在 Windows 上调用 CheckNetIsolation LoopbackExempt -s 查询。尚未实现修改豁免，其他平台返回 unsupported_os。 |
 
 ### DNS 覆写设置弹窗（DNS Config Modal） (`modal_dns_config` · `implemented`)
 
@@ -267,70 +267,70 @@
 
 | 选项 ID | 功能/选项 | 状态枚举 | 后端 IPC 方法 | Blood 模块 | 实现状态 | 说明 |
 |---|---|---|---|---|---|---|
-| `modal_confirm_danger.action_confirm` | 确认 / 取消操作按钮 | `open`, `confirmed`, `cancelled`, `executing`, `done`, `error` | `delete_profile`, `clear_logs`, `restart_core` | `daili_desktop` | `partial` | delete_profile/clear_logs 已实现；restart_core 后端返回 -32003 Unavailable；关闭全部连接暂无后端 IPC。 |
+| `modal_confirm_danger.action_confirm` | 确认 / 取消操作按钮 | `open`, `confirmed`, `cancelled`, `executing`, `done`, `error` | `delete_profile`, `clear_logs`, `restart_core`, `stop_core`, `close_connection`, `close_all_connections`, `change_clash_core`, `install_service`, `uninstall_service` | `daili_desktop` | `partial` | 原生窗口已确认单条与全部断连、清空日志、内核停机/重启/切换、服务配置写入/删除与启停。删除订阅尚未接入。 |
 
 ## 6. 后端真实 JSON-RPC 方法映射审计（60 项）
 
 | 方法名 | 领域 | `jsonrpc_bridge.blood` 函数 | 行号 | 桥接状态 | 是否被 UI 清单映射 |
 |---|---|---|---:|---|---|
-| `change_clash_core` | `CoreService` | `dispatch_core` | 3047 | `unavailable` | 已映射 |
-| `check_disney_unlock` | `MediaUnlock` | `dispatch_media` | 2865 | `implemented` | 已映射 |
-| `check_media_unlock` | `MediaUnlock` | `dispatch_media` | 2853 | `implemented` | 已映射 |
-| `check_netflix_unlock` | `MediaUnlock` | `dispatch_media` | 2861 | `implemented` | 已映射 |
-| `check_update` | `SystemUpdater` | `dispatch_system` | 3107 | `implemented` | 已映射 |
-| `check_youtube_unlock` | `MediaUnlock` | `dispatch_media` | 2857 | `implemented` | 已映射 |
-| `clash_api_get_proxy_delay` | `Proxy` | `dispatch_proxy` | 2407 | `implemented` | 已映射 |
-| `clear_logs` | `Logging` | `dispatch_logging` | 2815 | `implemented` | 已映射 |
-| `close_all_connections` | `Proxy` | `dispatch_proxy` | 2490 | `implemented` | 已映射 |
-| `close_connection` | `Proxy` | `dispatch_proxy` | 2469 | `implemented` | 已映射 |
-| `copy_clash_env` | `UiNotice` | `dispatch_ui` | 3009 | `implemented` | 已映射 |
-| `create_local_backup` | `Backup` | `dispatch_backup` | 2628 | `implemented` | 已映射 |
-| `create_profile` | `Profile` | `dispatch_profiles` | 1926 | `implemented` | 已映射 |
-| `create_webdav_backup` | `Backup` | `dispatch_backup` | 2690 | `implemented` | 已映射 |
-| `delete_profile` | `Profile` | `dispatch_profiles_mutations` | 2150 | `implemented` | 已映射 |
-| `delete_webdav_backup` | `Backup` | `dispatch_backup` | 2730 | `implemented` | 已映射 |
-| `dismiss_notice` | `UiNotice` | `dispatch_ui` | 2984 | `implemented` | 已映射 |
-| `enhance_profiles` | `Profile` | `dispatch_profiles` | 1781 | `implemented` | 已映射 |
-| `export_diagnostic_info` | `Logging` | `dispatch_logging` | 2831 | `implemented` | 已映射 |
-| `get_app_dir` | `Logging` | `dispatch_logging` | 2796 | `implemented` | 已映射 |
-| `get_auto_proxy` | `SystemUpdater` | `dispatch_system` | 3083 | `implemented` | 已映射 |
+| `change_clash_core` | `CoreService` | `dispatch_core` | 3055 | `unavailable` | 已映射 |
+| `check_disney_unlock` | `MediaUnlock` | `dispatch_media` | 2873 | `implemented` | 已映射 |
+| `check_media_unlock` | `MediaUnlock` | `dispatch_media` | 2861 | `implemented` | 已映射 |
+| `check_netflix_unlock` | `MediaUnlock` | `dispatch_media` | 2869 | `implemented` | 已映射 |
+| `check_update` | `SystemUpdater` | `dispatch_system` | 3115 | `implemented` | 已映射 |
+| `check_youtube_unlock` | `MediaUnlock` | `dispatch_media` | 2865 | `implemented` | 已映射 |
+| `clash_api_get_proxy_delay` | `Proxy` | `dispatch_proxy` | 2415 | `implemented` | 已映射 |
+| `clear_logs` | `Logging` | `dispatch_logging` | 2823 | `implemented` | 已映射 |
+| `close_all_connections` | `Proxy` | `dispatch_proxy` | 2498 | `implemented` | 已映射 |
+| `close_connection` | `Proxy` | `dispatch_proxy` | 2477 | `implemented` | 已映射 |
+| `copy_clash_env` | `UiNotice` | `dispatch_ui` | 3017 | `implemented` | 已映射 |
+| `create_local_backup` | `Backup` | `dispatch_backup` | 2636 | `implemented` | 已映射 |
+| `create_profile` | `Profile` | `dispatch_profiles` | 1934 | `implemented` | 已映射 |
+| `create_webdav_backup` | `Backup` | `dispatch_backup` | 2698 | `implemented` | 已映射 |
+| `delete_profile` | `Profile` | `dispatch_profiles_mutations` | 2158 | `implemented` | 已映射 |
+| `delete_webdav_backup` | `Backup` | `dispatch_backup` | 2738 | `implemented` | 已映射 |
+| `dismiss_notice` | `UiNotice` | `dispatch_ui` | 2992 | `implemented` | 已映射 |
+| `enhance_profiles` | `Profile` | `dispatch_profiles` | 1789 | `implemented` | 已映射 |
+| `export_diagnostic_info` | `Logging` | `dispatch_logging` | 2839 | `implemented` | 已映射 |
+| `get_app_dir` | `Logging` | `dispatch_logging` | 2804 | `implemented` | 已映射 |
+| `get_auto_proxy` | `SystemUpdater` | `dispatch_system` | 3091 | `implemented` | 已映射 |
 | `get_clash_info` | `Config` | `dispatch_config` | 1460 | `implemented` | 已映射 |
-| `get_clash_logs` | `Logging` | `dispatch_logging` | 2802 | `implemented` | 已映射 |
-| `get_connections` | `Proxy` | `dispatch_proxy` | 2455 | `implemented` | 已映射 |
-| `get_dns_config` | `Config` | `dispatch_config` | 1747 | `implemented` | 已映射 |
-| `get_pending_notices` | `UiNotice` | `dispatch_ui` | 2974 | `implemented` | 已映射 |
-| `get_profiles` | `Profile` | `dispatch_profiles` | 1776 | `implemented` | 已映射 |
-| `get_providers_proxies` | `Proxy` | `dispatch_proxy` | 2356 | `implemented` | 已映射 |
-| `get_proxies` | `Proxy` | `dispatch_proxy` | 2342 | `implemented` | 已映射 |
-| `get_rule_providers` | `Proxy` | `dispatch_proxy` | 2515 | `implemented` | 已映射 |
-| `get_rules` | `Proxy` | `dispatch_proxy` | 2501 | `implemented` | 已映射 |
-| `get_runtime_logs` | `Logging` | `dispatch_logging` | 2802 | `implemented` | 已映射 |
-| `get_sys_proxy` | `SystemUpdater` | `dispatch_system` | 3064 | `implemented` | 已映射 |
-| `get_system_info` | `UiNotice` | `dispatch_ui` | 2967 | `implemented` | 已映射 |
-| `get_traffic_sample` | `Proxy` | `dispatch_proxy` | 2529 | `implemented` | 已映射 |
-| `get_unlock_items` | `MediaUnlock` | `dispatch_media` | 2849 | `implemented` | 已映射 |
+| `get_clash_logs` | `Logging` | `dispatch_logging` | 2810 | `implemented` | 已映射 |
+| `get_connections` | `Proxy` | `dispatch_proxy` | 2463 | `implemented` | 已映射 |
+| `get_dns_config` | `Config` | `dispatch_config` | 1755 | `implemented` | 已映射 |
+| `get_pending_notices` | `UiNotice` | `dispatch_ui` | 2982 | `implemented` | 已映射 |
+| `get_profiles` | `Profile` | `dispatch_profiles` | 1784 | `implemented` | 已映射 |
+| `get_providers_proxies` | `Proxy` | `dispatch_proxy` | 2364 | `implemented` | 已映射 |
+| `get_proxies` | `Proxy` | `dispatch_proxy` | 2350 | `implemented` | 已映射 |
+| `get_rule_providers` | `Proxy` | `dispatch_proxy` | 2523 | `implemented` | 已映射 |
+| `get_rules` | `Proxy` | `dispatch_proxy` | 2509 | `implemented` | 已映射 |
+| `get_runtime_logs` | `Logging` | `dispatch_logging` | 2810 | `implemented` | 已映射 |
+| `get_sys_proxy` | `SystemUpdater` | `dispatch_system` | 3072 | `implemented` | 已映射 |
+| `get_system_info` | `UiNotice` | `dispatch_ui` | 2975 | `implemented` | 已映射 |
+| `get_traffic_sample` | `Proxy` | `dispatch_proxy` | 2537 | `implemented` | 已映射 |
+| `get_unlock_items` | `MediaUnlock` | `dispatch_media` | 2857 | `implemented` | 已映射 |
 | `get_verge_config` | `Config` | `dispatch_config` | 1631 | `implemented` | 已映射 |
-| `import_profile` | `Profile` | `dispatch_profiles_mutations` | 2016 | `implemented` | 已映射 |
+| `import_profile` | `Profile` | `dispatch_profiles_mutations` | 2024 | `implemented` | 已映射 |
 | `install_service` | `CoreService` | `dispatch_core (fallback)` | fallback | `unavailable` | 已映射 |
-| `invoke_uwp_tool` | `SystemUpdater` | `dispatch_system` | 3122 | `unavailable` | 已映射 |
-| `list_local_backup` | `Backup` | `dispatch_backup` | 2672 | `implemented` | 已映射 |
-| `list_webdav_backup` | `Backup` | `dispatch_backup` | 2714 | `implemented` | 已映射 |
-| `open_devtools` | `SystemUpdater` | `dispatch_system` | 3103 | `implemented` | 已映射 |
-| `open_web_url` | `SystemUpdater` | `dispatch_system` | 3111 | `unavailable` | 已映射 |
+| `invoke_uwp_tool` | `SystemUpdater` | `dispatch_system` | 3130 | `unavailable` | 已映射 |
+| `list_local_backup` | `Backup` | `dispatch_backup` | 2680 | `implemented` | 已映射 |
+| `list_webdav_backup` | `Backup` | `dispatch_backup` | 2722 | `implemented` | 已映射 |
+| `open_devtools` | `SystemUpdater` | `dispatch_system` | 3111 | `implemented` | 已映射 |
+| `open_web_url` | `SystemUpdater` | `dispatch_system` | 3119 | `unavailable` | 已映射 |
 | `patch_clash_config` | `Config` | `dispatch_config` | 1486 | `implemented` | 已映射 |
 | `patch_clash_mode` | `Config` | `dispatch_config` | 1593 | `implemented` | 已映射 |
-| `patch_profiles_config` | `Profile` | `dispatch_profiles` | 1898 | `implemented` | 已映射 |
+| `patch_profiles_config` | `Profile` | `dispatch_profiles` | 1906 | `implemented` | 已映射 |
 | `patch_verge_config` | `Config` | `dispatch_config` | 1642 | `implemented` | 已映射 |
-| `proxy_delay_test` | `Proxy` | `dispatch_proxy` | 2407 | `implemented` | 已映射 |
-| `read_profile_file` | `Profile` | `dispatch_profiles_mutations` | 2189 | `implemented` | 已映射 |
-| `restart_core` | `CoreService` | `dispatch_core` | 3056 | `unavailable` | 已映射 |
-| `restore_webdav_backup` | `Backup` | `dispatch_backup` | 2743 | `implemented` | 已映射 |
-| `save_webdav_config` | `Backup` | `dispatch_backup` | 2593 | `implemented` | 已映射 |
-| `select_node_for_group` | `Proxy` | `dispatch_proxy` | 2370 | `implemented` | 已映射 |
+| `proxy_delay_test` | `Proxy` | `dispatch_proxy` | 2415 | `implemented` | 已映射 |
+| `read_profile_file` | `Profile` | `dispatch_profiles_mutations` | 2197 | `implemented` | 已映射 |
+| `restart_core` | `CoreService` | `dispatch_core` | 3064 | `unavailable` | 已映射 |
+| `restore_webdav_backup` | `Backup` | `dispatch_backup` | 2751 | `implemented` | 已映射 |
+| `save_webdav_config` | `Backup` | `dispatch_backup` | 2601 | `implemented` | 已映射 |
+| `select_node_for_group` | `Proxy` | `dispatch_proxy` | 2378 | `implemented` | 已映射 |
 | `start_core` | `CoreService` | `dispatch_core (fallback)` | fallback | `unavailable` | 已映射 |
-| `stop_core` | `CoreService` | `dispatch_core` | 3056 | `unavailable` | 已映射 |
+| `stop_core` | `CoreService` | `dispatch_core` | 3064 | `unavailable` | 已映射 |
 | `uninstall_service` | `CoreService` | `dispatch_core (fallback)` | fallback | `unavailable` | 已映射 |
-| `update_dns_config` | `Config` | `dispatch_config` | 1754 | `implemented` | 已映射 |
-| `update_proxy_chain_config_in_runtime` | `Proxy` | `dispatch_proxy` | 2329 | `implemented` | 已映射 |
-| `update_ui_stage` | `UiNotice` | `dispatch_ui` | 3017 | `implemented` | 已映射 |
+| `update_dns_config` | `Config` | `dispatch_config` | 1762 | `implemented` | 已映射 |
+| `update_proxy_chain_config_in_runtime` | `Proxy` | `dispatch_proxy` | 2337 | `implemented` | 已映射 |
+| `update_ui_stage` | `UiNotice` | `dispatch_ui` | 3025 | `implemented` | 已映射 |
 

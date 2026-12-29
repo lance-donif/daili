@@ -325,6 +325,7 @@ test "verify: render and parse yaml roundtrip preserves valid VergeSettings" {
         let s = VergeSettings {
             theme: theme,
             language: "en",
+            tun_mtu: 1280u64 + (raw_dur % 7721u64),
             enable_tun: (raw_flags % 2u64) == 1u64,
             enable_sys_proxy: ((raw_flags / 2u64) % 2u64) == 1u64,
             enable_proxy_guard: ((raw_flags / 4u64) % 2u64) == 1u64,
@@ -362,6 +363,7 @@ test "verify: checked_settings rejects port collisions and blank language" {
             theme: base.theme,
             language: "   ",
             enable_tun: base.enable_tun,
+            tun_mtu: base.tun_mtu,
             enable_sys_proxy: base.enable_sys_proxy,
             enable_proxy_guard: base.enable_proxy_guard,
             proxy_guard_duration_sec: base.proxy_guard_duration_sec,

@@ -500,6 +500,23 @@ class IpcServeTests(unittest.TestCase):
                               f"get_verge_config must return a structured config object, got {result!r}")
         self.assertGreaterEqual(len(result), 1, "get_verge_config returned an empty object")
 
+    def test_tun_mtu_roundtrip_and_rejection(self):
+        original = self._rpc("get_verge_config")["result"]
+        self.assertEqual(original["tun_mtu"], 1500)
+        try:
+            for mtu in (1280, 9000, 1432):
+                reply = self._rpc("patch_verge_config", {"tun_mtu": mtu})
+                self.assertEqual(reply["result"]["tun_mtu"], mtu)
+                current = self._rpc("get_verge_config")["result"]
+                self.assertEqual(current["tun_mtu"], mtu)
+                self.assertEqual(current["enable_tun"], original["enable_tun"])
+            for invalid in (1279, 9001, "bad", False, -1):
+                reply = self._rpc("patch_verge_config", {"tun_mtu": invalid})
+                self.assertEqual(reply["error"]["code"], -32602)
+                self.assertEqual(self._rpc("get_verge_config")["result"]["tun_mtu"], 1432)
+        finally:
+            self._rpc("patch_verge_config", {"tun_mtu": original["tun_mtu"]})
+
     def test_known_unimplemented_route_is_not_a_bare_true_stub(self):
         resp = self._rpc("get_clash_info")
         if "error" in resp:
@@ -605,6 +622,51 @@ rules:
 
 
 class DesktopCheckTests(unittest.TestCase):
+    def test_service_option_rejected(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = subprocess.run(
+                [DESKTOP, "--service", "--system"], cwd=home, env=clean_env(Path(home)),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Unknown service action", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Linux/macOS UWP degradation")
+    def test_desktop_clear_and_uwp(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            env = clean_env(root)
+            (root / "logs").mkdir(exist_ok=True)
+            log = root / "logs" / "runtime.log"
+            log.write_text("fixture")
+            with subprocess.Popen([CLI, "ipc-serve", "--clients", "4", "--port", "0"],
+                                  env=env, cwd=home, stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    hello = json.loads(proc.stdout.readline())
+                    def action(method):
+                        return subprocess.run(
+                            [DESKTOP, "--action", str(hello["port"]), hello["token"], method],
+                            env=env, cwd=home, capture_output=True, text=True, timeout=10,
+                        )
+                    result = subprocess.run(
+                        [DESKTOP, "--action", str(hello["port"]), hello["token"], "save_mtu", "1444"],
+                        env=env, cwd=home, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('"tun_mtu":1444', action("get_verge_config").stdout)
+                    self.assertIn("tun_mtu: 1444", (root / "settings.yaml").read_text())
+                    result = action("invoke_uwp_tool")
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("unsupported_os", result.stdout)
+                    self.assertEqual(log.read_text(), "fixture")
+                    result = action("clear_logs")
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(log.read_text(), "")
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
     def test_desktop_check_mode(self):
         tmp = tempfile.TemporaryDirectory(prefix="daili-desktop-")
         self.addCleanup(tmp.cleanup)

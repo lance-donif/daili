@@ -2,6 +2,7 @@ namespace daili_desktop
 
 pub enum LiveMsg {
     Select { method: str, value: str }
+    Mtu { change: ui.FieldChange }
     Target { change: ui.FieldChange }
     Url { change: ui.FieldChange }
     Search { change: ui.FieldChange }
@@ -9,7 +10,7 @@ pub enum LiveMsg {
     Refresh
     Dismiss
     Page { next: bool }
-    ConfirmClose
+    ConfirmAction
     ToggleLogs
 }
 
@@ -17,13 +18,14 @@ pub struct LivePanel {
     page: str = "get_connections"
     pending: str = ""
     value: str = ""
+    mtu: ui.TextField = ui.TextField {}
     target: ui.TextField = ui.TextField {}
     url: ui.TextField = ui.TextField {}
     query: ui.TextField = ui.TextField {}
     body: str = ""
     dialog: str = ""
     offset: u64 = 0u64
-    confirming: bool = false
+    confirmation: str = ""
     paused: bool = false
     uploads: Vec<u64> = []
     downloads: Vec<u64> = []
@@ -36,6 +38,13 @@ fn live_shell(_s: LivePanel, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) {
 fn live_diagnostic(method: str, raw: str) -> str {
     let doc = std.json.Doc.parse(raw.clone()) catch { _ => return raw.clone() }
     let .Some(result) = doc.root().get("result") else { return raw.clone() }
+    if method == "save_mtu" {
+        let mtu = (result.get("tun_mtu") ?? result).as_u64() ?? 0u64
+        return "Saved MTU ${mtu}. Live network settings unchanged."
+    }
+    if method == "invoke_uwp_tool" {
+        return (result.get("output") ?? result).as_str() ?? "No UWP response"
+    }
     if method == "check_update" {
         let version = (result.get("current_version") ?? result).as_str() ?? "unknown"
         if (result.get("remote_checked") ?? result).as_bool() is .Some(false) {
@@ -52,6 +61,27 @@ fn live_diagnostic(method: str, raw: str) -> str {
     result.encode()
 }
 
+fn action_question(method: str, value: str) -> str {
+    if method == "close_connection" { return "Close connection ${value}?" }
+    if method == "close_all_connections" { return "Close all active connections?" }
+    if method == "clear_logs" { return "Clear core and application logs?" }
+    if method == "stop_core" { return "Stop the managed core?" }
+    if method == "restart_core" { return "Restart the managed core?" }
+    if method == "change_clash_core" { return "Switch the managed core to ${value}?" }
+    if method == "install_service" { return "Write or replace the local service manifest?" }
+    if method == "uninstall_service" { return "Remove the local service manifest?" }
+    if method == "host_service" && value != "status" { return "Request ${value} for the registered daili-core service?" }
+    ""
+}
+
+fn resolve_confirmation(mut s: LivePanel, accept: bool) {
+    if s.confirmation == "" { return }
+    s.pending = if accept { s.confirmation.clone() } else { "" }
+    if !accept { s.value = "" }
+    s.confirmation = ""
+    s.dialog = ""
+}
+
 fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
     match move msg {
         .Select { method, value } => {
@@ -62,9 +92,12 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
                 s.body = ""
                 return
             }
-            if method == "close_all_connections" {
-                s.confirming = true
-                s.dialog = "Close all active connections?"
+            let question = action_question(method.clone(), value.clone())
+            if question != "" {
+                s.pending = ""
+                s.confirmation = method
+                s.value = value
+                s.dialog = question
                 return
             }
             if method.starts_with("get_") {
@@ -75,6 +108,7 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
             s.pending = method
             s.value = value
         }
+        .Mtu { change } => { let _ = s.mtu.apply_change(change) }
         .Target { change } => {
             let _ = s.target.apply_change(change)
             s.body = ""
@@ -90,13 +124,7 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
         .Page { next } => {
             if next { s.offset += 12u64 } else if s.offset >= 12u64 { s.offset -= 12u64 }
         }
-        .ConfirmClose => {
-            if s.confirming {
-                s.confirming = false
-                s.dialog = ""
-                s.pending = "close_all_connections"
-            }
-        }
+        .ConfirmAction => { resolve_confirmation(mut s, true) }
         .Reply { body } => {
             if s.pending == "get_traffic_sample" {
                 let parsed = std.json.Doc.parse(body.clone()) catch { _ => {
@@ -127,13 +155,13 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
         }
         .Dismiss => {
             s.dialog = ""
-            s.confirming = false
+            resolve_confirmation(mut s, false)
         }
     }
 }
 
 fn live_button(mut v: ui.View<LiveMsg>, method: str, title: str, value: str) {
-    let key = if method == "change_clash_core" { value.clone() } else { method.clone() }
+    let key = if method == "change_clash_core" || method == "close_connection" || method == "host_service" { "${method}:${value}" } else { method.clone() }
     ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .Select { method: method.clone(), value: value.clone() })
 }
 
@@ -157,6 +185,13 @@ fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
     let .Some(result) = doc.root().get("result") else { return }
     if s.page == "get_clash_info" {
         v.text("status", core_status_text(result), ui.StyleId.none())
+        return
+    }
+    if s.page == "get_verge_config" {
+        let mtu = (result.get("tun_mtu") ?? result).as_u64() ?? 0u64
+        let enabled = (result.get("enable_tun") ?? result).as_bool() ?? false
+        v.text("saved", "Saved TUN configuration    Enabled: ${enabled}    MTU: ${mtu}", ui.StyleId.none())
+        v.text("hint", "Updates preferences only. Does not change live network interfaces.", ui.StyleId.none())
         return
     }
     if result.get("content") is .Some(content) {
@@ -278,16 +313,17 @@ fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
     v.col("panel", ui.Box { gap: 12.0 }) { mut v =>
         if s.dialog != "" {
             v.text("message", s.dialog.clone(), ui.StyleId.none())
-            if s.confirming {
-                ui.kit.button(mut v, "confirm", "Close all", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ConfirmClose)
+            if s.confirmation != "" {
+                ui.kit.button(mut v, "confirm", "Confirm", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ConfirmAction)
             }
-            ui.kit.button(mut v, "dismiss", if s.confirming { "Cancel" } else { "OK" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Dismiss)
+            ui.kit.button(mut v, "dismiss", if s.confirmation != "" { "Cancel" } else { "OK" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Dismiss)
         } else {
             v.row("views", ui.Box { gap: 8.0 }) { mut v =>
                 live_button(mut v, "get_clash_info", "Core", "")
                 live_button(mut v, "get_connections", "Connections", "")
                 live_button(mut v, "get_rules", "Rules", "")
                 live_button(mut v, "get_rule_providers", "Rule providers", "")
+                live_button(mut v, "get_verge_config", "TUN", "")
                 live_button(mut v, "url_test", "URLTest", "")
                 live_button(mut v, "get_traffic_sample", "Traffic", "")
                 live_button(mut v, "get_clash_logs", "Core logs", "")
@@ -306,8 +342,21 @@ fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
                 live_button(mut v, "install_service", "Write unit", "")
                 live_button(mut v, "uninstall_service", "Remove unit", "")
             }
+            if s.page == "get_clash_info" {
+                v.row("host", ui.Box { gap: 8.0 }) { mut v =>
+                    live_button(mut v, "host_service", "Service status", "status")
+                    live_button(mut v, "host_service", "Start service", "start")
+                    live_button(mut v, "host_service", "Stop service", "stop")
+                    live_button(mut v, "invoke_uwp_tool", "UWP exemptions", "")
+                }
+            }
+            if s.page == "get_runtime_logs" { live_button(mut v, "clear_logs", "Clear logs", "") }
             if s.page == "url_test" {
                 draw_url_test(s, mut v)
+            } else if s.page == "get_verge_config" {
+                live_rows(s, mut v)
+                ui.kit.field(mut v, "mtu", "New MTU (1280 to 9000)", s.mtu, .Dark, |move c| LiveMsg.Mtu { change: move c })
+                live_button(mut v, "save_mtu", "Save MTU", s.mtu.value.clone())
             } else {
                 if s.page != "get_clash_info" && s.page != "get_traffic_sample" {
                     ui.kit.field(mut v, "query", "Search", s.query, .Dark, |move c| LiveMsg.Search { change: move c })
@@ -338,6 +387,11 @@ fn run_live_panel(cfg: IpcClientConfig) -> u8 needs { std.sys.Process, std.sys.N
             let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Refresh, live_update)
         }
         if state.pending != "" {
+            if state.pending == "host_service" {
+                let detail = service_dialog(state.value.clone())
+                let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Reply { body: detail }, live_update)
+                continue
+            }
             if state.pending == "open_web_url" {
                 let detail = if open_web_url(state.value.clone()) { "Browser launch requested" } else { "Browser launcher unavailable" }
                 let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Reply { body: detail }, live_update)
@@ -399,4 +453,23 @@ test "desktop diagnostics preserve errors and report offline update status" {
     assert live_diagnostic("check_update", "RPC error") == "RPC error"
     let text = live_diagnostic("check_update", "{\"result\":{\"current_version\":\"0.1.0\",\"remote_checked\":false}}")
     assert text.contains("0.1.0") && text.contains("not checked")
+}
+
+
+test "dangerous actions require explicit confirmation with original target" {
+    assert action_question("host_service", "status") == ""
+    assert action_question("host_service", "stop") != ""
+    assert action_question("restart_core", "") != ""
+    assert action_question("clear_logs", "") != ""
+    let s = LivePanel { confirmation: "close_connection", value: "first" }
+    resolve_confirmation(mut s, false)
+    resolve_confirmation(mut s, true)
+    assert s.pending == "" && s.value == ""
+    s.confirmation = "change_clash_core"
+    s.value = "mihomo"
+    resolve_confirmation(mut s, true)
+    assert s.pending == "change_clash_core" && s.value == "mihomo"
+    s.pending = ""
+    resolve_confirmation(mut s, true)
+    assert s.pending == ""
 }
