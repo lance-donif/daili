@@ -8,8 +8,8 @@
     "total_modal_states": 144,
     "total_states": 417,
     "option_status_breakdown": {
-      "implemented": 65,
-      "partial": 32
+      "implemented": 69,
+      "partial": 28
     },
     "per_page_summary": [
       {
@@ -26,7 +26,7 @@
         "key": "proxies",
         "name": "代理（Proxies）",
         "in_desktop_page_enum": true,
-        "status": "partial",
+        "status": "implemented",
         "option_count": 8,
         "state_count": 34
       },
@@ -71,7 +71,7 @@
         "key": "tests",
         "name": "测试 / 解锁检测（Tests / Media Unlock）",
         "in_desktop_page_enum": false,
-        "status": "partial",
+        "status": "implemented",
         "option_count": 6,
         "state_count": 29
       },
@@ -417,8 +417,8 @@
             "stop_core"
           ],
           "blood_module": "daili_core_lifecycle",
-          "status": "partial",
-          "notes": "托管 ipc-serve 支持启停与重启，独立桥接无受管进程。"
+          "status": "implemented",
+          "notes": "实验窗口 Core 视图显示托管进程名称、PID、运行状态和控制器版本。"
         },
         {
           "id": "home.notices_banner",
@@ -478,7 +478,7 @@
       "key": "proxies",
       "name": "代理（Proxies）",
       "in_desktop_page_enum": true,
-      "status": "partial",
+      "status": "implemented",
       "options": [
         {
           "id": "proxies.group_list",
@@ -548,8 +548,8 @@
             "proxy_delay_test"
           ],
           "blood_module": "daili_ipc_router",
-          "status": "partial",
-          "notes": "已接入 loopback Mihomo controller（proxy_delay_request），依赖受管内核控制器可达。"
+          "status": "implemented",
+          "notes": "实测 Mihomo 分组并发测速经 Xray 到达回环目标，按节点展示控制器返回的延迟。"
         },
         {
           "id": "proxies.fuzzy_search",
@@ -1038,7 +1038,7 @@
       "key": "tests",
       "name": "测试 / 解锁检测（Tests / Media Unlock）",
       "in_desktop_page_enum": false,
-      "status": "partial",
+      "status": "implemented",
       "options": [
         {
           "id": "tests.unlock_items",
@@ -1144,8 +1144,8 @@
             "proxy_delay_test"
           ],
           "blood_module": "daili_ipc_router",
-          "status": "partial",
-          "notes": "proxy_delay_test 已接入 loopback Mihomo controller（proxy_delay_request），依赖受管内核控制器可达。"
+          "status": "implemented",
+          "notes": "实验窗口 URLTest 支持自定义 HTTP 或 HTTPS 目标，手动触发单节点或分组测速。"
         }
       ]
     },
@@ -1728,8 +1728,8 @@
             "restart_core"
           ],
           "blood_module": "daili_cli (ipc-serve) / daili_core_lifecycle",
-          "status": "partial",
-          "notes": "ipc-serve 托管模式下已实测通过 start_core/stop_core/restart_core（线性 IoChild 管理）。"
+          "status": "implemented",
+          "notes": "实测停止、启动及重启，通过 get_clash_info 回读 PID 和控制器版本。"
         }
       ]
     },
@@ -2204,336 +2204,336 @@
       "name": "get_clash_info",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1454,
+      "line": 1460,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_clash_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1480,
+      "line": 1486,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_clash_mode",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1587,
+      "line": 1593,
       "bridge_status": "implemented"
     },
     {
       "name": "get_verge_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1625,
+      "line": 1631,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_verge_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1636,
+      "line": 1642,
       "bridge_status": "implemented"
     },
     {
       "name": "get_dns_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1741,
+      "line": 1747,
       "bridge_status": "implemented"
     },
     {
       "name": "update_dns_config",
       "domain": "Config",
       "dispatch_fn": "dispatch_config",
-      "line": 1748,
+      "line": 1754,
       "bridge_status": "implemented"
     },
     {
       "name": "get_profiles",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1770,
+      "line": 1776,
       "bridge_status": "implemented"
     },
     {
       "name": "enhance_profiles",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1775,
+      "line": 1781,
       "bridge_status": "implemented"
     },
     {
       "name": "patch_profiles_config",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1892,
+      "line": 1898,
       "bridge_status": "implemented"
     },
     {
       "name": "create_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles",
-      "line": 1920,
+      "line": 1926,
       "bridge_status": "implemented"
     },
     {
       "name": "import_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2010,
+      "line": 2016,
       "bridge_status": "implemented"
     },
     {
       "name": "delete_profile",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2144,
+      "line": 2150,
       "bridge_status": "implemented"
     },
     {
       "name": "read_profile_file",
       "domain": "Profile",
       "dispatch_fn": "dispatch_profiles_mutations",
-      "line": 2183,
+      "line": 2189,
       "bridge_status": "implemented"
     },
     {
       "name": "get_proxies",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2336,
+      "line": 2342,
       "bridge_status": "implemented"
     },
     {
       "name": "get_providers_proxies",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2350,
+      "line": 2356,
       "bridge_status": "implemented"
     },
     {
       "name": "select_node_for_group",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2364,
+      "line": 2370,
       "bridge_status": "implemented"
     },
     {
       "name": "clash_api_get_proxy_delay",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2401,
+      "line": 2407,
       "bridge_status": "implemented"
     },
     {
       "name": "proxy_delay_test",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2401,
+      "line": 2407,
       "bridge_status": "implemented"
     },
     {
       "name": "update_proxy_chain_config_in_runtime",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2323,
+      "line": 2329,
       "bridge_status": "implemented"
     },
     {
       "name": "get_connections",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2449,
+      "line": 2455,
       "bridge_status": "implemented"
     },
     {
       "name": "close_connection",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2463,
+      "line": 2469,
       "bridge_status": "implemented"
     },
     {
       "name": "close_all_connections",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2484,
+      "line": 2490,
       "bridge_status": "implemented"
     },
     {
       "name": "get_rules",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2495,
+      "line": 2501,
       "bridge_status": "implemented"
     },
     {
       "name": "get_rule_providers",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2509,
+      "line": 2515,
       "bridge_status": "implemented"
     },
     {
       "name": "get_traffic_sample",
       "domain": "Proxy",
       "dispatch_fn": "dispatch_proxy",
-      "line": 2523,
+      "line": 2529,
       "bridge_status": "implemented"
     },
     {
       "name": "save_webdav_config",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2587,
+      "line": 2593,
       "bridge_status": "implemented"
     },
     {
       "name": "create_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2684,
+      "line": 2690,
       "bridge_status": "implemented"
     },
     {
       "name": "list_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2708,
+      "line": 2714,
       "bridge_status": "implemented"
     },
     {
       "name": "delete_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2724,
+      "line": 2730,
       "bridge_status": "implemented"
     },
     {
       "name": "restore_webdav_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2737,
+      "line": 2743,
       "bridge_status": "implemented"
     },
     {
       "name": "create_local_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2622,
+      "line": 2628,
       "bridge_status": "implemented"
     },
     {
       "name": "list_local_backup",
       "domain": "Backup",
       "dispatch_fn": "dispatch_backup",
-      "line": 2666,
+      "line": 2672,
       "bridge_status": "implemented"
     },
     {
       "name": "get_clash_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2796,
+      "line": 2802,
       "bridge_status": "implemented"
     },
     {
       "name": "clear_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2809,
+      "line": 2815,
       "bridge_status": "implemented"
     },
     {
       "name": "get_app_dir",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2790,
+      "line": 2796,
       "bridge_status": "implemented"
     },
     {
       "name": "export_diagnostic_info",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2825,
+      "line": 2831,
       "bridge_status": "implemented"
     },
     {
       "name": "get_runtime_logs",
       "domain": "Logging",
       "dispatch_fn": "dispatch_logging",
-      "line": 2796,
+      "line": 2802,
       "bridge_status": "implemented"
     },
     {
       "name": "get_unlock_items",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2843,
+      "line": 2849,
       "bridge_status": "implemented"
     },
     {
       "name": "check_media_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2847,
+      "line": 2853,
       "bridge_status": "implemented"
     },
     {
       "name": "check_youtube_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2851,
+      "line": 2857,
       "bridge_status": "implemented"
     },
     {
       "name": "check_netflix_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2855,
+      "line": 2861,
       "bridge_status": "implemented"
     },
     {
       "name": "check_disney_unlock",
       "domain": "MediaUnlock",
       "dispatch_fn": "dispatch_media",
-      "line": 2859,
+      "line": 2865,
       "bridge_status": "implemented"
     },
     {
       "name": "get_system_info",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2961,
+      "line": 2967,
       "bridge_status": "implemented"
     },
     {
       "name": "get_pending_notices",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2968,
+      "line": 2974,
       "bridge_status": "implemented"
     },
     {
       "name": "dismiss_notice",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 2978,
+      "line": 2984,
       "bridge_status": "implemented"
     },
     {
       "name": "copy_clash_env",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 3003,
+      "line": 3009,
       "bridge_status": "implemented"
     },
     {
       "name": "update_ui_stage",
       "domain": "UiNotice",
       "dispatch_fn": "dispatch_ui",
-      "line": 3011,
+      "line": 3017,
       "bridge_status": "implemented"
     },
     {
@@ -2547,21 +2547,21 @@
       "name": "stop_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3050,
+      "line": 3056,
       "bridge_status": "unavailable"
     },
     {
       "name": "restart_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3050,
+      "line": 3056,
       "bridge_status": "unavailable"
     },
     {
       "name": "change_clash_core",
       "domain": "CoreService",
       "dispatch_fn": "dispatch_core",
-      "line": 3041,
+      "line": 3047,
       "bridge_status": "unavailable"
     },
     {
@@ -2582,42 +2582,42 @@
       "name": "get_sys_proxy",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3058,
+      "line": 3064,
       "bridge_status": "implemented"
     },
     {
       "name": "get_auto_proxy",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3077,
+      "line": 3083,
       "bridge_status": "implemented"
     },
     {
       "name": "open_web_url",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3105,
+      "line": 3111,
       "bridge_status": "unavailable"
     },
     {
       "name": "open_devtools",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3097,
+      "line": 3103,
       "bridge_status": "implemented"
     },
     {
       "name": "check_update",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3101,
+      "line": 3107,
       "bridge_status": "implemented"
     },
     {
       "name": "invoke_uwp_tool",
       "domain": "SystemUpdater",
       "dispatch_fn": "dispatch_system",
-      "line": 3116,
+      "line": 3122,
       "bridge_status": "unavailable"
     }
   ]

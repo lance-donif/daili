@@ -404,3 +404,25 @@ test "pbt validate_ipc_config never allows retries above hard limit" (seed: u64,
         assert res is .Some(.InvalidRetryLimit { .. })
     }
 }
+
+pub fn url_test_params(group: bool, selector: str, url: str) -> Option<str> {
+    let name = selector.trim()
+    if name == "" || name.len() > 512u64 || url == "" || !browser_url_allowed(url.clone(), false) { return .None }
+    let field = if group { "group" } else { "name" }
+    .Some("{\"${field}\":${ipc_json_escape(name)},\"url\":${ipc_json_escape(url)},\"timeout_ms\":4000}")
+}
+
+pub fn rpc_url_test(cfg: IpcClientConfig, group: bool, selector: str, url: str) -> IpcCallOutcome needs { std.sys.Net } {
+    let .Some(params) = url_test_params(group, selector, url) else {
+        return .Err { err: .RpcFailed { code: -32602i64, message: "Enter a name and an HTTP or HTTPS URL" } }
+    }
+    ipc_call(cfg, 1u64, "proxy_delay_test", params)
+}
+
+test "URLTest escapes node names and rejects invalid targets before RPC" {
+    let json = url_test_params(true, "a\"b", "https://example.org/test") ?? ""
+    assert json.contains("\"group\":\"a\\\"b\"")
+    assert !json.contains("\"name\"")
+    assert url_test_params(false, "", "https://example.org") is .None
+    assert url_test_params(false, "node", "file:///etc/hosts") is .None
+}

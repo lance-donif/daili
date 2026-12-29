@@ -136,8 +136,8 @@ PAGES: list[dict[str, Any]] = [
                 ["running", "stopped", "restarting", "unavailable", "error"],
                 ["get_clash_info", "restart_core", "start_core", "stop_core"],
                 "daili_core_lifecycle",
-                "partial",
-                "托管 ipc-serve 支持启停与重启，独立桥接无受管进程。",
+                "implemented",
+                "实验窗口 Core 视图显示托管进程名称、PID、运行状态和控制器版本。",
             ),
             opt(
                 "home.notices_banner",
@@ -176,7 +176,7 @@ PAGES: list[dict[str, Any]] = [
         "key": "proxies",
         "name": "代理（Proxies）",
         "in_desktop_page_enum": True,
-        "status": "partial",
+        "status": "implemented",
         "options": [
             opt(
                 "proxies.group_list",
@@ -215,8 +215,8 @@ PAGES: list[dict[str, Any]] = [
                 ["idle", "testing", "fast", "medium", "slow", "timeout", "unavailable"],
                 ["clash_api_get_proxy_delay", "proxy_delay_test"],
                 "daili_ipc_router",
-                "partial",
-                "已接入 loopback Mihomo controller（proxy_delay_request），依赖受管内核控制器可达。",
+                "implemented",
+                "实测 Mihomo 分组并发测速经 Xray 到达回环目标，按节点展示控制器返回的延迟。",
             ),
             opt(
                 "proxies.fuzzy_search",
@@ -521,7 +521,7 @@ PAGES: list[dict[str, Any]] = [
         "key": "tests",
         "name": "测试 / 解锁检测（Tests / Media Unlock）",
         "in_desktop_page_enum": False,
-        "status": "partial",
+        "status": "implemented",
         "options": [
             opt(
                 "tests.unlock_items",
@@ -580,8 +580,8 @@ PAGES: list[dict[str, Any]] = [
                 ["idle", "testing", "reachable", "timeout"],
                 ["proxy_delay_test"],
                 "daili_ipc_router",
-                "partial",
-                "proxy_delay_test 已接入 loopback Mihomo controller（proxy_delay_request），依赖受管内核控制器可达。",
+                "implemented",
+                "实验窗口 URLTest 支持自定义 HTTP 或 HTTPS 目标，手动触发单节点或分组测速。",
             ),
         ],
     },
@@ -931,8 +931,8 @@ MODALS: list[dict[str, Any]] = [
                 ["running", "stopped", "restarting", "unavailable"],
                 ["start_core", "stop_core", "restart_core"],
                 "daili_cli (ipc-serve) / daili_core_lifecycle",
-                "partial",
-                "ipc-serve 托管模式下已实测通过 start_core/stop_core/restart_core（线性 IoChild 管理）。",
+                "implemented",
+                "实测停止、启动及重启，通过 get_clash_info 回读 PID 和控制器版本。",
             ),
         ],
     },

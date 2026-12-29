@@ -298,3 +298,21 @@ test "verify: sort_items DelayAsc preserves length and ranks alive non-zero dela
         sorted.len() == items.len() && check_delay_order(sorted)
     }
 }
+
+test "verify: group URLTest ignores unavailable nodes and ordering" {
+    verify.property(seed: 8241, trials: 100) { mut t =>
+        let a = t.draw<u64>() % 1000u64
+        let b = t.draw<u64>() % 1000u64
+        let expected = if a == 0u64 { b } else if b == 0u64 || a < b { a } else { b }
+        let count = (if a > 0u64 { 1u64 } else { 0u64 }) + (if b > 0u64 { 1u64 } else { 0u64 })
+        let left = parse_group_delays("{\"a\":${a},\"b\":${b},\"missing\":0}")
+        let right = parse_group_delays("{\"b\":${b},\"a\":${a}}")
+        match left {
+            .Some(l) => match right {
+                .Some(r) => l.best_ms == expected && r.best_ms == expected && l.successes == count && r.successes == count
+                .None => false
+            }
+            .None => false
+        }
+    }
+}

@@ -1370,9 +1370,15 @@ priv fn proxy_delay_request(
     if !daili_proxy_view.api_response_ok(resp.clone()) {
         return proxy_status_failure(route_name, resp.status)
     }
+    let common = "\"url\":${bridge_json_string(url)},\"timeout_ms\":${timeout_ms}"
+    if use_group {
+        let .Some(group) = daili_proxy_view.parse_group_delays(resp.body) else {
+            return proxy_api_failure(route_name, .BadResponse)
+        }
+        return route_ok("{\"group\":${bridge_json_string(selector)},${common},\"ok\":${bjson(group.successes > 0u64)},\"delay_ms\":${group.best_ms},\"success_count\":${group.successes},\"delays\":${group.samples_json}}")
+    }
     let outcome = daili_proxy_view.parse_delay_payload(resp.body)
-    let selector_key = if use_group { "group" } else { "name" }
-    route_ok("{\"${selector_key}\":${bridge_json_string(selector)},\"url\":${bridge_json_string(url)},\"timeout_ms\":${timeout_ms},\"ok\":${bjson(outcome.ok)},\"delay_ms\":${outcome.delay_ms}}")
+    route_ok("{\"name\":${bridge_json_string(selector)},${common},\"ok\":${bjson(outcome.ok)},\"delay_ms\":${outcome.delay_ms}}")
 }
 
 // ---------------------------------------------------------------------------

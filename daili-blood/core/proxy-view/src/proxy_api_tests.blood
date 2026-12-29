@@ -121,3 +121,20 @@ test "xray adapter builds stats query and decodes stats response" {
     let e = try { let _ = parse_xray_stats_response("{}")?; "ok" } catch { ApiError.BadResponse => "bad", _ => "other" }
     assert e == "bad"
 }
+
+test "group URLTest preserves per-node data and excludes zero from the minimum" {
+    let .Some(group) = parse_group_delays("{\"delay\":99,\"Z\":0,\"Tokyo\":21}") else {
+        assert false
+        return
+    }
+    assert group.best_ms == 21u64 && group.successes == 2u64
+    assert group.samples_json.contains("\"Z\":0")
+    assert parse_group_delays("{\"message\":\"error\"}") is .None
+    assert parse_group_delays("{\"bad\":-1}") is .None
+    assert parse_group_delays("[]") is .None
+    let .Some(empty) = parse_group_delays("{}") else {
+        assert false
+        return
+    }
+    assert empty.best_ms == 0u64 && empty.successes == 0u64
+}

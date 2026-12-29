@@ -86,3 +86,9 @@ Linux 运行 tests/test_managed_switch.py 时，DAILI_CLI_BIN 指向编译后的
 ### 托管日志
 
 ipc-serve 收到已鉴权的请求时，限量读取受管内核的标准输出和错误输出。get_clash_logs 返回最近 8 KiB 的完整日志行，每行最多保留 4096 字节，clear_logs 同时清空内存记录和本地日志。实验窗口的 Core logs 每秒刷新，最新记录在上方，可暂停或按关键词过滤。App logs 读取运行时文件。当前是按请求轮询，未实现后台推送，长时间没有请求时不会持续排空管道。
+
+### 内核状态和并发测速
+
+在已连接的实验窗口中，Core 显示受管进程的 PID、名称和控制器版本。进程存活但未取得版本时显示 Controller unavailable。启动和重启在配置了控制器时等待健康检查。
+
+URLTest 接受单节点或策略组名称和自定义 HTTP(S) 地址，只在点击测试按钮后发起请求。分组测试由 Mihomo 并发执行，界面逐页列出返回的节点，每页 12 项。控制器可能省略超时节点，成功数只统计正延迟样本，delay_ms 为其中的最小值。设置上述三个二进制路径后运行 python3 tests/e2e-mihomo-xray/test_urltest.py，可在回环服务器验证请求重叠、失败节点和查询参数。

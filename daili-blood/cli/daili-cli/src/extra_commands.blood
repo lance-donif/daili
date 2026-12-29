@@ -448,6 +448,7 @@ fn handle_managed_core_rpc(
     mut spawned_core: Option<std.sys.IoChild>,
     config_path: str,
     primary: str,
+    controller_configured: bool,
 ) -> Option<str> needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let m = meta.method.clone()
     // Authenticated transport diagnostics, separate from the UI route list.
@@ -528,75 +529,39 @@ fn handle_managed_core_rpc(
             }
         }
     }
-    if m == "start_core" {
+    if m == "start_core" || m == "restart_core" {
         let prev = move spawned_core
         match prev {
             .Some(ch) => {
-                spawned_core = .Some(ch)
-                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"detail\":\"already running\",\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
-            }
-            .None => {
-                let child = daili_runtime.start_core_sidecar(mut svc, config_path) catch {
-                    daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
-                        spawned_core = .None
-                        return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "start_core: empty binary path"))
-                    }
-                    daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
-                        spawned_core = .None
-                        return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "start_core: disallowed binary"))
-                    }
-                    daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
-                        spawned_core = .None
-                        return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "start_core: invalid config path"))
-                    }
-                    daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
-                        spawned_core = .None
-                        return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "start_core: spawn failed"))
-                    }
-                    daili_core_lifecycle.CoreLaunchError.WaitFailed => {
-                        spawned_core = .None
-                        return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "start_core: wait failed"))
-                    }
+                if m == "start_core" {
+                    spawned_core = .Some(ch)
+                    return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"detail\":\"already running\",\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
                 }
-                spawned_core = .Some(child)
-                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"detail\":\"started\",\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
-            }
-        }
-    }
-    if m == "restart_core" {
-        let prev = move spawned_core
-        match prev {
-            .Some(ch) => {
                 let _ = daili_runtime.stop_core_sidecar(mut svc, move ch)
             }
             .None => {}
         }
-        let child = daili_runtime.start_core_sidecar(mut svc, config_path) catch {
-            daili_core_lifecycle.CoreLaunchError.EmptyBinaryPath => {
+        let next: Option<std.sys.IoChild> = if controller_configured {
+            start_checked_core(mut svc, config_path)
+        } else {
+            try { .Some(daili_runtime.start_core_sidecar(mut svc, config_path)?) } catch { _ => .None }
+        }
+        match next {
+            .None => {
                 spawned_core = .None
-                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "restart_core: empty binary path"))
+                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "${m}: launch or controller readiness failed"))
             }
-            daili_core_lifecycle.CoreLaunchError.DisallowedBinary => {
-                spawned_core = .None
-                return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "restart_core: disallowed binary"))
-            }
-            daili_core_lifecycle.CoreLaunchError.InvalidConfigPath => {
-                spawned_core = .None
-                return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "restart_core: invalid config path"))
-            }
-            daili_core_lifecycle.CoreLaunchError.SpawnFailed => {
-                spawned_core = .None
-                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "restart_core: spawn failed"))
-            }
-            daili_core_lifecycle.CoreLaunchError.WaitFailed => {
-                spawned_core = .None
-                return .Some(core_jsonrpc_err(meta.id_json, -32603i64, "restart_core: wait failed"))
+            .Some(child) => {
+                spawned_core = .Some(child)
+                let restarted = if m == "restart_core" { "true" } else { "false" }
+                return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"detail\":\"started\",\"restarted\":${restarted},\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
             }
         }
-        spawned_core = .Some(child)
-        return .Some(core_jsonrpc_ok(meta.id_json, "{\"running\":true,\"restarted\":true,\"binary\":${json_escape(svc.core_binary_path.clone())}}"))
     }
     if m == "change_clash_core" {
+        if !controller_configured {
+            return .Some(core_jsonrpc_err(meta.id_json, -32003i64, "core switching requires a loopback controller"))
+        }
         let target = meta.core_param.trim().clone()
         if target.is_empty() {
             return .Some(core_jsonrpc_err(meta.id_json, -32602i64, "missing or invalid core name"))
@@ -658,6 +623,14 @@ fn handle_managed_core_rpc(
     .None
 }
 
+fn current_core_version(svc: daili_runtime.RuntimeServices) -> Option<str> needs { std.sys.Net } {
+    let resp = daili_proxy_view.fetch_version(daili_runtime.mihomo_client(svc)) catch { _ => return .None }
+    if !daili_proxy_view.api_response_ok(resp.clone()) { return .None }
+    let doc = std.json.Doc.parse(resp.body) catch { _ => return .None }
+    let .Some(node) = doc.root().get("version") else { return .None }
+    node.as_str()
+}
+
 fn send_response(
     conn: std.os.Fd,
     home: str,
@@ -696,21 +669,37 @@ fn send_response(
         .None => {},
     }
     if !config_path.is_empty() && !svc.core_binary_path.is_empty() {
+        let pid = 0u32
         let prev = move spawned_core
         match prev {
             .Some(ch) => {
                 drain_core_logs(mut logs, mut ch)
-                spawned_core = .Some(ch)
+                let status = ch.try_wait() catch { _ => .None }
+                if status is .Some(_) {
+                    let _ = daili_runtime.stop_core_sidecar(mut svc, move ch)
+                    spawned_core = .None
+                } else {
+                    pid = ch.pid()
+                    spawned_core = .Some(ch)
+                }
             }
             .None => { spawned_core = .None }
         }
-        if meta.method == "get_clash_logs" || meta.method == "clear_logs" {
+        if meta.method == "get_clash_logs" || meta.method == "clear_logs" || meta.method == "get_clash_info" {
             let validated = daili_ipc_router.dispatch_line_with_controller(home, tok, trimmed, ctrl_port, ctrl_secret)
             let .Some(wire) = validated else { return true }
             let envelope = std.json.Doc.parse(wire.clone()) catch {
                 _ => return send_frame_checked(conn, wire, "ipc-serve")
             }
-            if envelope.root().get("result") is .Some(_) {
+            if envelope.root().get("result") is .Some(result) {
+                if meta.method == "get_clash_info" && result.is_object() {
+                    let version = if pid != 0u32 && ctrl_port != 0u16 { current_core_version(svc.clone()) ?? "" } else { "".clone() }
+                    let running = if pid != 0u32 { "true" } else { "false" }
+                    let name = daili_core_lifecycle.basename_of(svc.core_binary_path.clone())
+                    let base = result.encode()
+                    let body = "${base[0..(base.len() - 1u64)]},\"managed_core\":{\"name\":${json_escape(name)},\"running\":${running},\"pid\":${pid},\"version\":${json_escape(version)}}}"
+                    return send_frame_checked(conn, core_jsonrpc_ok(meta.id_json, body), "ipc-serve")
+                }
                 if meta.method == "clear_logs" {
                     logs = ManagedLogs {}
                 } else {
@@ -725,7 +714,7 @@ fn send_response(
             logs.stderr.clear()
         }
     }
-    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path, primary) {
+    match handle_managed_core_rpc(meta, mut svc, mut spawned_core, config_path, primary, ctrl_port > 0u16) {
         .Some(resp) => return send_frame_checked(conn, resp, "ipc-serve"),
         .None => {},
     }

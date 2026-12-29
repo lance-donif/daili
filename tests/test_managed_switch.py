@@ -56,6 +56,13 @@ class ManagedSwitch(unittest.TestCase):
                                 time.sleep(.05)
                         else:
                             self.fail("initial controller did not start")
+                        def state():
+                            return rpc("get_clash_info")["result"]["managed_core"]
+
+                        initial = state()
+                        self.assertTrue(initial["running"])
+                        self.assertGreater(initial["pid"], 0)
+                        self.assertEqual(initial["version"], original)
                         logs = rpc("get_clash_logs")["result"]
                         self.assertEqual(logs["source"], "managed-core")
                         self.assertIn(str(port), logs["content"])
@@ -67,12 +74,23 @@ class ManagedSwitch(unittest.TestCase):
                         self.assertEqual(switch("xray")["error"]["code"], -32003)
                         self.assertTrue(switch("verge-mihomo")["result"]["changed"])
                         other = version()
+                        self.assertEqual(state()["version"], other)
+                        self.assertNotEqual(state()["pid"], initial["pid"])
                         self.assertIn(str(port), rpc("get_clash_logs")["result"]["content"])
                         self.assertNotEqual(original, other)
                         self.assertEqual(switch("verge-mihomo-alpha")["error"]["code"], -32603)
                         self.assertEqual(version(), other)
                         self.assertTrue(switch("mihomo")["result"]["changed"])
                         self.assertEqual(version(), original)
+                        self.assertFalse(rpc("stop_core")["result"]["running"])
+                        self.assertFalse(state()["running"])
+                        self.assertEqual(state()["pid"], 0)
+                        self.assertTrue(rpc("start_core")["result"]["running"])
+                        fresh = state()
+                        self.assertEqual(fresh["version"], original)
+                        self.assertTrue(rpc("restart_core")["result"]["restarted"])
+                        self.assertNotEqual(state()["pid"], fresh["pid"])
+                        self.assertEqual(state()["version"], original)
                         print(f"{original} -> {other} -> failed launch -> {other} -> {original}")
                     self.assertEqual(proc.wait(timeout=5), 0)
                 finally:

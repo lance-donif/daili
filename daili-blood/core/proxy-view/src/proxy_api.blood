@@ -350,12 +350,39 @@ pub fn proxy_delay(c: MihomoClient, name: str, url: str, timeout_ms: u64) -> Pro
     parse_delay_payload(resp.body)
 }
 
+// /group/{name}/delay returns a name -> milliseconds map. Failed nodes
+// can be omitted by Mihomo, so report the count of positive samples only.
+pub struct GroupDelay {
+    pub samples_json: str
+    pub successes: u64
+    pub best_ms: u64
+}
+
+pub fn parse_group_delays(body: str) -> Option<GroupDelay> {
+    let doc = std.json.Doc.parse(body.clone()) catch { _ => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let it = root.fields()
+    let count = 0u64
+    let best = 0u64
+    while it.next(root.clone()) is .Some(entry) {
+        if entry.key_str().trim().is_empty() { return .None }
+        let .Some(ms) = entry.value.as_u64() else { return .None }
+        if ms > 0u64 {
+            if best == 0u64 || ms < best { best = ms }
+            count += 1u64
+        }
+    }
+    .Some(GroupDelay { samples_json: root.encode(), successes: count, best_ms: best })
+}
+
 pub fn group_delay(c: MihomoClient, group: str, url: str, timeout_ms: u64) -> ProxyDelayOutcome needs { std.sys.Net } fails { ApiError } {
     let resp = api_request(c, "GET", build_group_delay_path(group, url, timeout_ms), "")?
     if !api_response_ok(resp.clone()) {
         return ProxyDelayOutcome { ok: false, delay_ms: 0u64 }
     }
-    parse_delay_payload(resp.body)
+    let .Some(group) = parse_group_delays(resp.body) else { fail .BadResponse }
+    ProxyDelayOutcome { ok: group.successes > 0u64, delay_ms: group.best_ms }
 }
 
 // ---------------------------------------------------------------------------

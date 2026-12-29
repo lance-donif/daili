@@ -2,6 +2,8 @@ namespace daili_desktop
 
 pub enum LiveMsg {
     Select { method: str, value: str }
+    Target { change: ui.FieldChange }
+    Url { change: ui.FieldChange }
     Search { change: ui.FieldChange }
     Reply { body: str }
     Refresh
@@ -15,6 +17,8 @@ pub struct LivePanel {
     page: str = "get_connections"
     pending: str = ""
     value: str = ""
+    target: ui.TextField = ui.TextField {}
+    url: ui.TextField = ui.TextField {}
     query: ui.TextField = ui.TextField {}
     body: str = ""
     dialog: str = ""
@@ -51,6 +55,13 @@ fn live_diagnostic(method: str, raw: str) -> str {
 fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
     match move msg {
         .Select { method, value } => {
+            if method == "test_node" || method == "test_group" || method == "url_test" { s.offset = 0u64 }
+            if method == "url_test" {
+                s.page = method
+                s.pending = ""
+                s.body = ""
+                return
+            }
             if method == "close_all_connections" {
                 s.confirming = true
                 s.dialog = "Close all active connections?"
@@ -63,6 +74,14 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
             }
             s.pending = method
             s.value = value
+        }
+        .Target { change } => {
+            let _ = s.target.apply_change(change)
+            s.body = ""
+        }
+        .Url { change } => {
+            let _ = s.url.apply_change(change)
+            s.body = ""
         }
         .Search { change } => {
             let _ = s.query.apply_change(change)
@@ -94,7 +113,7 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
                     }
                 }
             }
-            if s.pending == s.page { s.body = body } else { s.dialog = live_diagnostic(s.pending.clone(), body) }
+            if s.pending == s.page || s.pending == "test_group" || s.pending == "test_node" { s.body = body } else { s.dialog = live_diagnostic(s.pending.clone(), body) }
             s.pending = ""
         }
         .ToggleLogs => { s.paused = !s.paused }
@@ -103,7 +122,7 @@ fn live_update(mut s: LivePanel, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) 
                 cmds.after(std.time.seconds(1), .Refresh)
                 return
             }
-            if s.pending == "" && s.dialog == "" { s.pending = s.page.clone() }
+            if s.page != "url_test" && s.pending == "" && s.dialog == "" { s.pending = s.page.clone() }
             cmds.after(std.time.seconds(1), .Refresh)
         }
         .Dismiss => {
@@ -118,6 +137,16 @@ fn live_button(mut v: ui.View<LiveMsg>, method: str, title: str, value: str) {
     ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .Select { method: method.clone(), value: value.clone() })
 }
 
+fn core_status_text(result: std.json.DocNode) -> str {
+    let .Some(core) = result.get("managed_core") else { return "No managed core" }
+    let name = (core.get("name") ?? core).as_str() ?? "Unknown"
+    if (core.get("running") ?? core).as_bool() is .Some(false) { return "${name}    Stopped" }
+    let version = (core.get("version") ?? core).as_str() ?? ""
+    let pid = (core.get("pid") ?? core).as_u64() ?? 0u64
+    if version == "" { return "${name}    PID ${pid}    Controller unavailable" }
+    "${name}    ${version}    Running    PID ${pid}"
+}
+
 fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
     let doc = std.json.Doc.parse(s.body.clone()) catch {
         _ => {
@@ -126,6 +155,10 @@ fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
         }
     }
     let .Some(result) = doc.root().get("result") else { return }
+    if s.page == "get_clash_info" {
+        v.text("status", core_status_text(result), ui.StyleId.none())
+        return
+    }
     if result.get("content") is .Some(content) {
         let lines = (content.as_str() ?? "").lines()
         let filter = s.query.value.lower()
@@ -190,6 +223,10 @@ fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
             }
         }
     }
+    live_pages(s, shown, matched, mut v)
+}
+
+fn live_pages(s: LivePanel, shown: u64, matched: u64, mut v: ui.View<LiveMsg>) {
     v.row("pages", ui.Box { gap: 8.0 }) { mut v =>
         if s.offset > 0u64 {
             ui.kit.button(mut v, "prev", "Previous", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Page { next: false })
@@ -198,6 +235,42 @@ fn live_rows(s: LivePanel, mut v: ui.View<LiveMsg>) {
         if matched > s.offset + shown {
             ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Page { next: true })
         }
+    }
+}
+
+fn draw_url_test(s: LivePanel, mut v: ui.View<LiveMsg>) {
+    ui.kit.field(mut v, "target", "Proxy or group name", s.target, .Dark, |move c| LiveMsg.Target { change: move c })
+    ui.kit.field(mut v, "url", "Test URL (HTTP or HTTPS)", s.url, .Dark, |move c| LiveMsg.Url { change: move c })
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        live_button(mut v, "test_node", "Test node", "")
+        live_button(mut v, "test_group", "Test group", "")
+    }
+    if s.body == "" { return }
+    let doc = std.json.Doc.parse(s.body.clone()) catch {
+        _ => {
+            v.text("error", s.body.clone(), ui.StyleId.none())
+            return
+        }
+    }
+    let .Some(result) = doc.root().get("result") else { return }
+    if result.get("delays") is .Some(delays) {
+        let count = (result.get("success_count") ?? result).as_u64() ?? 0u64
+        v.text("summary", "${count} reachable. Mihomo may omit timed-out nodes.", ui.StyleId.none())
+        let it = delays.fields()
+        let i = 0u64
+        let shown = 0u64
+        while it.next(delays.clone()) is .Some(entry) {
+            i += 1u64
+            if i <= s.offset || shown >= 12u64 { continue }
+            shown += 1u64
+            let ms = entry.value.as_u64() ?? 0u64
+            let label = if ms == 0u64 { "Unavailable" } else { "${ms} ms" }
+            v.text("sample${i}", "${entry.key_str()}    ${label}", ui.StyleId.none())
+        }
+        live_pages(s, shown, i, mut v)
+    } else {
+        let ms = (result.get("delay_ms") ?? result).as_u64() ?? 0u64
+        v.text("latency", if ms == 0u64 { "Unavailable" } else { "${ms} ms" }, ui.StyleId.none())
     }
 }
 
@@ -211,14 +284,17 @@ fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
             ui.kit.button(mut v, "dismiss", if s.confirming { "Cancel" } else { "OK" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Dismiss)
         } else {
             v.row("views", ui.Box { gap: 8.0 }) { mut v =>
+                live_button(mut v, "get_clash_info", "Core", "")
                 live_button(mut v, "get_connections", "Connections", "")
                 live_button(mut v, "get_rules", "Rules", "")
                 live_button(mut v, "get_rule_providers", "Rule providers", "")
+                live_button(mut v, "url_test", "URLTest", "")
                 live_button(mut v, "get_traffic_sample", "Traffic", "")
                 live_button(mut v, "get_clash_logs", "Core logs", "")
                 live_button(mut v, "get_runtime_logs", "App logs", "")
                 live_button(mut v, "open_devtools", "Inspector", "")
                 live_button(mut v, "check_update", "Updates", "")
+                live_button(mut v, "open_web_url", "Releases", "https://github.com/lance-donif/daili/releases")
             }
             v.row("core", ui.Box { gap: 8.0 }) { mut v =>
                 live_button(mut v, "start_core", "Start", "")
@@ -230,21 +306,27 @@ fn live_draw(_id: ui.app.Main, s: LivePanel, mut v: ui.View<LiveMsg>) {
                 live_button(mut v, "install_service", "Write unit", "")
                 live_button(mut v, "uninstall_service", "Remove unit", "")
             }
-            ui.kit.field(mut v, "query", "Search", s.query, .Dark, |move c| LiveMsg.Search { change: move c })
-            if s.page == "get_clash_logs" || s.page == "get_runtime_logs" {
-                ui.kit.button(mut v, "pause", if s.paused { "Resume" } else { "Pause" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ToggleLogs)
+            if s.page == "url_test" {
+                draw_url_test(s, mut v)
+            } else {
+                if s.page != "get_clash_info" && s.page != "get_traffic_sample" {
+                    ui.kit.field(mut v, "query", "Search", s.query, .Dark, |move c| LiveMsg.Search { change: move c })
+                }
+                if s.page == "get_clash_logs" || s.page == "get_runtime_logs" {
+                    ui.kit.button(mut v, "pause", if s.paused { "Resume" } else { "Pause" }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ToggleLogs)
+                }
+                if s.page == "get_connections" { live_button(mut v, "close_all_connections", "Close all", "") }
+                if s.page == "get_traffic_sample" {
+                    v.text("up", "Upload Δ bytes (log₈)  ${traffic_plot(s.uploads)}", ui.StyleId.none())
+                    v.text("down", "Download Δ bytes (log₈)  ${traffic_plot(s.downloads)}", ui.StyleId.none())
+                }
+                live_rows(s, mut v)
             }
-            if s.page == "get_connections" { live_button(mut v, "close_all_connections", "Close all", "") }
-            if s.page == "get_traffic_sample" {
-                v.text("up", "Upload Δ bytes (log₈)  ${traffic_plot(s.uploads)}", ui.StyleId.none())
-                v.text("down", "Download Δ bytes (log₈)  ${traffic_plot(s.downloads)}", ui.StyleId.none())
-            }
-            live_rows(s, mut v)
         }
     }
 }
 
-fn run_live_panel(cfg: IpcClientConfig) -> u8 needs { std.sys.Net, ui.WindowHost } {
+fn run_live_panel(cfg: IpcClientConfig) -> u8 needs { std.sys.Process, std.sys.Net, ui.WindowHost } {
     let runner = ui.app.Runner.open<ui.app.Main, LiveMsg>()
     defer runner.close()
     let state = LivePanel {}
@@ -256,7 +338,17 @@ fn run_live_panel(cfg: IpcClientConfig) -> u8 needs { std.sys.Net, ui.WindowHost
             let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Refresh, live_update)
         }
         if state.pending != "" {
-            let body = match desktop_action(cfg.clone(), state.pending.clone(), state.value.clone()) {
+            if state.pending == "open_web_url" {
+                let detail = if open_web_url(state.value.clone()) { "Browser launch requested" } else { "Browser launcher unavailable" }
+                let _ = runner.send(mut state, ui.app.MAIN, LiveMsg.Reply { body: detail }, live_update)
+                continue
+            }
+            let outcome = if state.pending == "test_group" || state.pending == "test_node" {
+                rpc_url_test(cfg.clone(), state.pending == "test_group", state.target.value.clone(), state.url.value.clone())
+            } else {
+                desktop_action(cfg.clone(), state.pending.clone(), state.value.clone())
+            }
+            let body = match outcome {
                 .Ok { result_json, .. } => result_json
                 .Err { err } => "RPC error: ${err}"
             }
